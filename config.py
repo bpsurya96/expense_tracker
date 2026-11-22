@@ -1,29 +1,67 @@
 """
 Expense Tracker — Configuration
-Fill in your credentials before running the worker.
+Loads credentials and runtime settings securely from environment variables or .env file.
 """
 
-# === Google Service Account ===
-SERVICE_ACCOUNT_FILE = "/home/bpsurya96/projects/Expense_tracker/service_account.json"
+import os
+from pathlib import Path
 
-# === Google Sheet ===
-SHEET_ID = "1ByFJ9kqETVFrJiLktHx9H1ztC26UvZjXey8HIufZ4nQ"
+# Repository base path
+REPO_ROOT = Path(__file__).resolve().parent
+
+# Simple .env loader
+def load_env_file(env_path: Path):
+    if env_path.exists():
+        with open(env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, val = line.split("=", 1)
+                    key = key.strip()
+                    val = val.strip().strip('"').strip("'")
+                    if key not in os.environ:
+                        os.environ[key] = val
+
+load_env_file(REPO_ROOT / ".env")
+
+# === Database ===
+DB_PATH = os.getenv("EXPENSE_DB_PATH", str(REPO_ROOT / "data" / "expense_tracker.db"))
+
+# === Google Service Account ===
+SERVICE_ACCOUNT_FILE = os.getenv(
+    "SERVICE_ACCOUNT_FILE",
+    str(REPO_ROOT / "service_account.json")
+)
+
+# === Google Sheet Configuration ===
+# Default active sheet ID
+SHEET_ID = os.getenv("SHEET_ID", "1ByFJ9kqETVFrJiLktHx9H1ztC26UvZjXey8HIufZ4nQ")
+
+# Two-Tab Sheet Architecture
+INBOX_SHEET_NAME = os.getenv("INBOX_SHEET_NAME", "Inbox Queue")
+APPROVED_SHEET_NAME = os.getenv("APPROVED_SHEET_NAME", "Approved")
+LEGACY_INBOX_SHEET_NAME = "Inbox_Queue"
+LEGACY_APPROVED_SHEET_NAME = "Approved_Expenses"
 
 # === Google Drive Folder IDs ===
-BILLS_ROOT_FOLDER_ID = "14An1CZrXMP9NraIKLa_oJNYxcdqAEO90"       # The "Bills" folder
-BILLS_INBOX_FOLDER_ID = "1-frXZkvtBodGGORRklNSNvMQ4HMgk4LC"     # The "Inbox" subfolder inside Bills
+BILLS_ROOT_FOLDER_ID = os.getenv("BILLS_ROOT_FOLDER_ID", "14An1CZrXMP9NraIKLa_oJNYxcdqAEO90")
+BILLS_INBOX_FOLDER_ID = os.getenv("BILLS_INBOX_FOLDER_ID", "1-frXZkvtBodGGORRklNSNvMQ4HMgk4LC")
 
 # === Google Apps Script Web App URL ===
-APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxWlsW0JbbHiyEl0VVRTosAobl1s0U-qMAtEmcBjqEdERBMxA6Djw_IkoQVRLv1D_Ir8Q/exec"
+APPS_SCRIPT_URL = os.getenv("APPS_SCRIPT_URL", "")
 
-# === Shared Secret (must match Apps Script CONFIG.SMS_SECRET) ===
-SMS_SECRET = "exp_sec_9f7a2d8b4c1e0a"
+# === Shared Secret ===
+SMS_SECRET = os.getenv("SMS_SECRET", "")
+
+# === Telegram Bot Configuration ===
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
 # === Ollama ===
-OLLAMA_MODEL = "qwen3.5:4b"
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 
 # === Worker Tuning ===
-POLL_INTERVAL_SECONDS = 180       # Check Drive/Sheets every 3 minutes
-AUTO_TIMEOUT_HOURS = 24           # Auto-parse un-replied SMS after 24 h
-STUCK_LOCK_MINUTES = 10           # Recover rows interrupted by sudden shutdown
-
+POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "180"))
+AUTO_TIMEOUT_HOURS = int(os.getenv("AUTO_TIMEOUT_HOURS", "24"))
+STUCK_LOCK_MINUTES = int(os.getenv("STUCK_LOCK_MINUTES", "10"))

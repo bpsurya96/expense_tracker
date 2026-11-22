@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-Expense Tracker — Local Ollama Worker
-Polls Google Sheets for READY_FOR_AI rows, runs local AI inference via Ollama,
-writes results back, and optionally triggers a Telegram checklist.
+Expense Tracker — Local Ollama Worker (Two-Tab & SQLite Architecture)
+Polls 'Inbox Queue' Google Sheet for READY_FOR_AI rows, persists state in SQLite,
+runs local AI inference via Ollama, logs extraction history, saves line items into SQLite,
+writes results back to Google Sheets, and triggers Telegram notifications.
 
-Runs entirely on your local machine (WSL + RTX 4050).
+Runs locally (WSL + RTX 4050).
 """
 
 import io
@@ -13,7 +14,7 @@ import sys
 import time
 import tempfile
 from datetime import datetime, timezone, timedelta
-from typing import Literal, Optional
+from typing import Literal, Optional, List, Dict, Any
 
 import gspread
 import ollama
@@ -34,27 +35,39 @@ from config import (
     POLL_INTERVAL_SECONDS,
     AUTO_TIMEOUT_HOURS,
     STUCK_LOCK_MINUTES,
+    INBOX_SHEET_NAME,
+    APPROVED_SHEET_NAME,
+    DB_PATH
 )
+from database.connection import get_db_connection, init_db
+from database.repositories.transaction_repository import TransactionRepository
+from database.repositories.bill_item_repository import BillItemRepository
+from database.repositories.extraction_repository import ExtractionRepository
+from database.repositories.audit_repository import AuditRepository
+from services.google_sheets_service import GoogleSheetsService
+from services.sync_service import SyncService, parse_iso
 
-# ── Column indices (1-based, matching Inbox_Queue headers) ──────────────────
+# ── Column indices (1-based, matching Inbox Queue headers) ──────────────────
 class COL:
-    TXN_ID      = 1
-    TIMESTAMP   = 2
-    RAW_SMS     = 3
-    MODE        = 4
-    SMS_AMT     = 5
-    TG_MSG_ID   = 6
-    USER_NOTE   = 7
+    TXN_ID       = 1
+    TIMESTAMP    = 2
+    RAW_SMS      = 3
+    MODE         = 4
+    SMS_AMT      = 5
+    TG_MSG_ID    = 6
+    USER_NOTE    = 7
     BILL_FILE_ID = 8
-    BILL_URL    = 9
-    MERCHANT    = 10
-    BILL_AMT    = 11
-    CATEGORY    = 12
-    SUMMARY     = 13
-    IS_SPEND    = 14
-    PARSE_CHECK = 15
-    STATUS      = 16
-    LOCKED_AT   = 17
+    BILL_URL     = 9
+    MERCHANT     = 10
+    BILL_AMT     = 11
+    CATEGORY     = 12
+    SUMMARY      = 13
+    IS_SPEND     = 14
+    PARSE_CHECK  = 15
+    STATUS       = 16
+    LOCKED_AT    = 17
+    CREATED_AT   = 18
+    UPDATED_AT   = 19
 
 # ── Pydantic schema for structured Ollama output ────────────────────────────
 CATEGORIES = Literal[
@@ -99,22 +112,25 @@ def get_clients():
     creds = Credentials.from_service_account_file(SERVICE_ACCOUNT_FILE, scopes=SCOPES)
     gc = gspread.authorize(creds)
     drive = build("drive", "v3", credentials=creds)
-    return gc.open_by_key(SHEET_ID), drive
+    sheets_svc = GoogleSheetsService(SERVICE_ACCOUNT_FILE)
+    wb = sheets_svc.get_spreadsheet(SHEET_ID)
+    return wb, drive
 
-# ── Category Rules ──────────────────────────────────────────────────────────
-def load_rules(workbook):
-    """Load keyword → category mapping from Category_Rules sheet."""
-    ws = workbook.worksheet("Category_Rules")
-    rules = []
-    for r in ws.get_all_records():
+# ── Category Rules (Loaded from SQLite) ────────────────────────────────────
+def load_rules_from_db(conn) -> List[Dict[str, Any]]:
+    """Load keyword -> category mapping from SQLite category_rules table."""
+    audit_repo = AuditRepository(conn)
+    rules = audit_repo.get_category_rules(enabled_only=True)
+    formatted = []
+    for r in rules:
         kw = str(r.get("keyword_or_vpa", "")).strip().lower()
         if kw:
-            rules.append({
+            formatted.append({
                 "kw": kw,
                 "category": r.get("default_category", "Misc"),
-                "auto_ignore": str(r.get("auto_ignore", "")).upper() == "TRUE",
+                "auto_ignore": bool(r.get("auto_ignore", False)),
             })
-    return rules
+    return formatted
 
 # ── Bill Image Handling ─────────────────────────────────────────────────────
 def download_and_resize_bill(drive, file_id: str) -> str:
@@ -135,7 +151,6 @@ def download_and_resize_bill(drive, file_id: str) -> str:
     tmp.close()
     return tmp.name
 
-
 def get_or_create_subfolder(drive, parent_id: str, folder_name: str) -> str:
     """Find or create a subfolder inside parent_id."""
     q = (
@@ -152,7 +167,6 @@ def get_or_create_subfolder(drive, parent_id: str, folder_name: str) -> str:
     }
     return drive.files().create(body=meta, fields="id").execute()["id"]
 
-
 def archive_bill_in_drive(drive, file_id: str, date_str: str, amount: float, merchant: str):
     """
     Move bill from Inbox into hierarchical Google Drive folders:
@@ -163,24 +177,27 @@ def archive_bill_in_drive(drive, file_id: str, date_str: str, amount: float, mer
     month_str = dt.strftime("%m-%b")
     week_str = f"Week_{dt.isocalendar()[1]:02d}"
 
-    # Build or find hierarchy: Root -> Year -> Month -> Week
-    year_folder_id = get_or_create_subfolder(drive, BILLS_ROOT_FOLDER_ID, year_str)
-    month_folder_id = get_or_create_subfolder(drive, year_folder_id, month_str)
-    week_folder_id = get_or_create_subfolder(drive, month_folder_id, week_str)
+    try:
+        # Build or find hierarchy: Root -> Year -> Month -> Week
+        year_folder_id = get_or_create_subfolder(drive, BILLS_ROOT_FOLDER_ID, year_str)
+        month_folder_id = get_or_create_subfolder(drive, year_folder_id, month_str)
+        week_folder_id = get_or_create_subfolder(drive, month_folder_id, week_str)
 
-    safe_merch = "".join(c if c.isalnum() else "_" for c in merchant)[:25].strip("_")
-    new_name = f"{dt.strftime('%Y-%m-%d')}_{int(round(amount))}_{safe_merch}.jpg"
+        safe_merch = "".join(c if c.isalnum() else "_" for c in merchant)[:25].strip("_")
+        new_name = f"{dt.strftime('%Y-%m-%d')}_{int(round(amount))}_{safe_merch}.jpg"
 
-    file_meta = drive.files().get(fileId=file_id, fields="parents").execute()
-    prev_parents = ",".join(file_meta.get("parents", []))
-    drive.files().update(
-        fileId=file_id,
-        addParents=week_folder_id,
-        removeParents=prev_parents,
-        body={"name": new_name},
-        fields="id, parents",
-    ).execute()
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] Filed receipt to Drive: Bills/{year_str}/{month_str}/{week_str}/{new_name}")
+        file_meta = drive.files().get(fileId=file_id, fields="parents").execute()
+        prev_parents = ",".join(file_meta.get("parents", []))
+        drive.files().update(
+            fileId=file_id,
+            addParents=week_folder_id,
+            removeParents=prev_parents,
+            body={"name": new_name},
+            fields="id, parents",
+        ).execute()
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] Filed receipt to Drive: Bills/{year_str}/{month_str}/{week_str}/{new_name}")
+    except Exception as drive_err:
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] Drive archive note: {drive_err}")
 
 # ── Ollama AI Inference ─────────────────────────────────────────────────────
 def analyze_with_ollama(
@@ -188,8 +205,11 @@ def analyze_with_ollama(
     sms_amount: float,
     user_note: str,
     image_path: Optional[str],
-) -> ExpenseExtraction:
-    """Send SMS + optional bill image to local Ollama for structured extraction."""
+) -> tuple[ExpenseExtraction, str, int]:
+    """
+    Send SMS + optional bill image to local Ollama for structured extraction.
+    Returns (extracted_model, raw_response_text, execution_time_ms).
+    """
     prompt = (
         "Extract Indian UPI/Card expense details into JSON matching the schema.\n"
         f"Bank SMS: {raw_sms}\n"
@@ -207,7 +227,7 @@ def analyze_with_ollama(
     if image_path:
         msg["images"] = [image_path]
 
-    # think=False keeps reasoning models from routing output away from JSON content
+    t0 = time.time()
     response = ollama.chat(
         model=OLLAMA_MODEL,
         messages=[msg],
@@ -215,148 +235,45 @@ def analyze_with_ollama(
         think=False,
         options={"temperature": 0},
     )
-    return ExpenseExtraction.model_validate_json(response.message.content)
+    elapsed_ms = int((time.time() - t0) * 1000)
+    raw_content = response.message.content
+    extracted = ExpenseExtraction.model_validate_json(raw_content)
+    return extracted, raw_content, elapsed_ms
 
-# ── Sheet Hierarchy & Dashboard Helpers ─────────────────────────────────────
-BILL_ITEMS_HEADERS = [
-    "item_id", "txn_id", "date", "merchant", "item_name",
-    "micro_category", "quantity", "unit", "line_price", "bill_link", "created_at"
-]
-
-def ensure_bill_items_sheet(workbook):
-    """Ensure the Bill_Items worksheet exists for micro-item tracking."""
-    try:
-        return workbook.worksheet("Bill_Items")
-    except gspread.WorksheetNotFound:
-        ws = workbook.add_worksheet(title="Bill_Items", rows=1500, cols=12)
-        ws.append_row(BILL_ITEMS_HEADERS)
-        print(f"[{datetime.now().strftime('%H:%M:%S')}] Created 'Bill_Items' tab in Google Sheets.")
-        return ws
-
-
-def ensure_dashboard_sheet(workbook):
-    """Ensure the visual Dashboard worksheet exists and has dynamic KPI & query cards."""
-    try:
-        return workbook.worksheet("Dashboard")
-    except gspread.WorksheetNotFound:
-        pass
-
-    ws = workbook.add_worksheet(title="Dashboard", rows=60, cols=10)
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] Creating 'Dashboard' tab with live analytics...")
-
-    updates = [
-        {"range": "A1:H1", "values": [["📊 EXPENSE ANALYTICS & SPEND DASHBOARD", "", "", "", "", "", "", ""]]},
-        {"range": "A3:H3", "values": [["📅 ACTIVE MONTH", "", "💰 THIS MONTH'S SPEND", "", "🗓️ THIS WEEK'S SPEND", "", "📈 TOTAL ALL-TIME SPEND", ""]]},
-        {"range": "A4:H4", "values": [[
-            '=TEXT(TODAY(), "YYYY-MM")',
-            "",
-            '=IFERROR(SUMIFS(Approved_Expenses!C2:C, Approved_Expenses!K2:K, A4), 0)',
-            "",
-            '=IFERROR(SUMIFS(Approved_Expenses!C2:C, Approved_Expenses!L2:L, "W"&TEXT(WEEKNUM(TODAY()),"00")&"-"&YEAR(TODAY())), 0)',
-            "",
-            '=IFERROR(SUM(Approved_Expenses!C2:C), 0)',
-            ""
-        ]]},
-        {"range": "A6:H6", "values": [["📊 SPEND BY CATEGORY (This Month)", "", "", "", "🏬 TOP MERCHANTS (This Month)", "", "", ""]]},
-        {"range": "A7", "values": [[
-            '=IFERROR(QUERY(Approved_Expenses!A2:M, "SELECT F, SUM(C), COUNT(C) WHERE K = \'"&A4&"\' GROUP BY F ORDER BY SUM(C) DESC LABEL F \'Category\', SUM(C) \'Total Spent (₹)\', COUNT(C) \'Transactions\'"), "No data for this month yet")'
-        ]]},
-        {"range": "E7", "values": [[
-            '=IFERROR(QUERY(Approved_Expenses!A2:M, "SELECT E, SUM(C), COUNT(C) WHERE K = \'"&A4&"\' GROUP BY E ORDER BY SUM(C) DESC LIMIT 10 LABEL E \'Merchant\', SUM(C) \'Total Spent (₹)\', COUNT(C) \'Transactions\'"), "No data yet")'
-        ]]},
-        {"range": "A20:H20", "values": [["📈 WEEK-OVER-WEEK SPEND TREND", "", "", "", "🛒 MOST ORDERED ITEMS (from Bills)", "", "", ""]]},
-        {"range": "A21", "values": [[
-            '=IFERROR(QUERY(Approved_Expenses!A2:M, "SELECT L, SUM(C), COUNT(C) WHERE C IS NOT NULL GROUP BY L ORDER BY L DESC LIMIT 8 LABEL L \'Week\', SUM(C) \'Total (₹)\', COUNT(C) \'Transactions\'"), "No weekly data yet")'
-        ]]},
-        {"range": "E21", "values": [[
-            '=IFERROR(QUERY(Bill_Items!A2:K, "SELECT E, F, COUNT(A), SUM(I) WHERE E IS NOT NULL GROUP BY E, F ORDER BY COUNT(A) DESC LIMIT 10 LABEL E \'Item Name\', F \'Micro-Category\', COUNT(A) \'Times Ordered\', SUM(I) \'Total (₹)\'"), "Upload bill photos to track line items")'
-        ]]},
-    ]
-
-    for item in updates:
-        ws.update(range_name=item["range"], values=item["values"], value_input_option="USER_ENTERED")
-
-    return ws
-
-
+# ── Ensure Approved Tab Headers ─────────────────────────────────────────────
 def ensure_approved_columns(workbook):
-    """Ensure Approved_Expenses has year, month, week, day_of_week headers in cols J-M."""
-    try:
-        ws = workbook.worksheet("Approved_Expenses")
-        all_vals = ws.get_all_values()
-        if not all_vals:
-            return
-        row1 = all_vals[0]
-        time_headers = ["year", "month", "week", "day_of_week"]
-        if len(row1) < 13:
-            ws.update(range_name="J1:M1", values=[time_headers])
-            if len(all_vals) > 1:
-                backfill = []
-                for r_idx in range(2, len(all_vals) + 1):
-                    backfill.append([
-                        f'=YEAR(B{r_idx})',
-                        f'=TEXT(B{r_idx}, "YYYY-MM")',
-                        f'="W"&TEXT(WEEKNUM(B{r_idx}), "00")&"-"&YEAR(B{r_idx})',
-                        f'=TEXT(B{r_idx}, "dddd")'
-                    ])
-                ws.update(range_name=f"J2:M{len(all_vals)}", values=backfill, value_input_option="USER_ENTERED")
-                print(f"[{datetime.now().strftime('%H:%M:%S')}] Enhanced Approved_Expenses with dynamic Year, Month, Week tags.")
-    except Exception as e:
-        print(f"Note on Approved_Expenses setup: {e}")
+    """Ensure Approved worksheet has standard headers."""
+    sheets_svc = GoogleSheetsService(SERVICE_ACCOUNT_FILE)
+    ws = sheets_svc.get_approved_sheet(workbook)
+    all_vals = ws.get_all_values()
+    if not all_vals:
+        from services.google_sheets_service import APPROVED_HEADERS
+        ws.append_row(APPROVED_HEADERS)
 
-# ── Timestamp Helpers ───────────────────────────────────────────────────────
-def parse_iso(ts_str: str) -> Optional[datetime]:
-    if not ts_str:
-        return None
-    try:
-        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
-
-# ── Main Processing Loop ───────────────────────────────────────────────────
+# ── Main Processing Pass ────────────────────────────────────────────────────
 def process_queue_once():
-    """One pass over Inbox_Queue: pick up ready rows, run AI, write results."""
+    """One pass over Inbox Queue: ingest into SQLite, run AI for pending items, write results."""
+    init_db(DB_PATH)
+    conn = get_db_connection(DB_PATH)
+    txn_repo = TransactionRepository(conn)
+    item_repo = BillItemRepository(conn)
+    ext_repo = ExtractionRepository(conn)
+    audit_repo = AuditRepository(conn)
+    sync_svc = SyncService(DB_PATH)
+    sheets_svc = GoogleSheetsService(SERVICE_ACCOUNT_FILE)
+
     wb, drive = get_clients()
-    ws = wb.worksheet("Inbox_Queue")
-    rules = load_rules(wb)
-    rows = ws.get_all_values()
-    now = datetime.now(timezone.utc)
-    processed_count = 0
+    ws = sheets_svc.get_inbox_sheet(wb)
+    rules = load_rules_from_db(conn)
 
-    # 1. Gather all rows that need processing
-    target_items = []
-    for idx in range(1, len(rows)):
-        row = rows[idx]
-        if len(row) < 17:
-            row += [""] * (17 - len(row))
-
-        status = row[15]            # COL.STATUS - 1
-        locked_at = parse_iso(row[16])  # COL.LOCKED_AT - 1
-        sms_dt = parse_iso(row[1])      # COL.TIMESTAMP - 1
-
-        should_process = False
-        if status == "READY_FOR_AI":
-            should_process = True
-        elif (
-            status == "WAITING_INPUT"
-            and sms_dt
-            and (now - sms_dt) > timedelta(hours=AUTO_TIMEOUT_HOURS)
-        ):
-            should_process = True
-        elif status == "PROCESSING" and (
-            not locked_at
-            or (now - locked_at) > timedelta(minutes=STUCK_LOCK_MINUTES)
-        ):
-            should_process = True
-
-        if should_process:
-            target_items.append((idx, row))
+    # 1. Synchronize Inbox from Sheet into SQLite & detect rows needing AI
+    target_items = sync_svc.sync_inbox_from_sheet(wb)
 
     if not target_items:
+        conn.close()
         return
 
-    # 2. If processing a backlog (> 1 item), ping Telegram immediately for user visibility
+    # 2. If processing a backlog (> 1 item), ping Telegram
     total_count = len(target_items)
     if total_count > 1:
         print(f"[{datetime.now().strftime('%H:%M:%S')}] 🚀 Batch of {total_count} transactions detected. Notifying Telegram...")
@@ -374,21 +291,24 @@ def process_queue_once():
         except Exception as e:
             print(f"Batch start notification failed: {e}")
 
-    # 3. Process each item sequentially with clear progress output
-    for seq, (idx, row) in enumerate(target_items, 1):
-        sheet_row = idx + 1
+    processed_count = 0
+    now = datetime.now(timezone.utc)
 
-        # Lock row before inference so a crash can recover
-        ws.update(range_name=f"P{sheet_row}:Q{sheet_row}", values=[["PROCESSING", now.isoformat()]])
-
-        raw_sms = row[2]
-        sms_amount = float(row[4] or 0)
-        user_note = row[6]
-        bill_file_id = row[7]
+    # 3. Process each item sequentially
+    for seq, (sheet_row, row) in enumerate(target_items, 1):
+        txn_id = row.get("txn_id")
+        raw_sms = row.get("raw_sms", "")
+        sms_amount = float(row.get("sms_amount") or 0)
+        user_note = row.get("user_note", "")
+        bill_file_id = row.get("bill_file_id", "")
         tmp_img = None
 
+        # Lock row in Google Sheet and SQLite
+        sync_svc.lock_row_for_processing(ws, sheet_row)
+        txn_repo.update_status(txn_id, "PROCESSING")
+
         try:
-            # Fast deterministic rule check (no AI needed if keyword matches & no bill/note)
+            # Check deterministic rule match from SQLite
             matched_rule = None
             haystack = f"{raw_sms} {user_note}".lower()
             for r in rules:
@@ -396,6 +316,7 @@ def process_queue_once():
                     matched_rule = r
                     break
 
+            t0 = time.time()
             if matched_rule and not bill_file_id and not user_note:
                 extracted = ExpenseExtraction(
                     merchant=matched_rule["kw"].title(),
@@ -404,12 +325,40 @@ def process_queue_once():
                     summary=f"Matched rule: {matched_rule['kw']}",
                     is_spend=not matched_rule["auto_ignore"],
                 )
+                raw_response = f"Matched rule: {matched_rule['kw']}"
+                elapsed_ms = int((time.time() - t0) * 1000)
+                model_used = "rule_engine"
+
+                # Log rule-based extraction in ai_extraction_logs
+                ext_repo.log_extraction(
+                    txn_id=txn_id,
+                    model_name=model_used,
+                    execution_status="SUCCESS",
+                    raw_response=raw_response,
+                    structured_output=extracted.model_dump(),
+                    confidence_score=1.0,
+                    execution_time_ms=elapsed_ms
+                )
             else:
                 if bill_file_id:
                     tmp_img = download_and_resize_bill(drive, bill_file_id)
-                extracted = analyze_with_ollama(raw_sms, sms_amount, user_note, tmp_img)
+                extracted, raw_response, elapsed_ms = analyze_with_ollama(
+                    raw_sms, sms_amount, user_note, tmp_img
+                )
+                model_used = OLLAMA_MODEL
 
-            # Amount verification
+                # Log AI model extraction in ai_extraction_logs
+                ext_repo.log_extraction(
+                    txn_id=txn_id,
+                    model_name=model_used,
+                    execution_status="SUCCESS",
+                    raw_response=raw_response,
+                    structured_output=extracted.model_dump(),
+                    confidence_score=0.95,
+                    execution_time_ms=elapsed_ms
+                )
+
+            # Verification of amounts
             if extracted.bill_total is not None:
                 diff = abs(extracted.bill_total - sms_amount)
                 parse_check = "OK" if diff <= 1.0 else "MISMATCH"
@@ -418,52 +367,63 @@ def process_queue_once():
             else:
                 parse_check = "OK (SMS Only)"
 
-            # Archive bill image into Bills/YYYY/MM-Month/Week_WW/
+            # Archive bill image in Drive
             if bill_file_id:
-                archive_bill_in_drive(
-                    drive, bill_file_id, row[1], sms_amount, extracted.merchant
-                )
+                sms_ts = row.get("sms_timestamp", "")
+                archive_bill_in_drive(drive, bill_file_id, sms_ts, sms_amount, extracted.merchant)
 
-            # If bill was uploaded and line items were extracted, save to Bill_Items tab
+            # Save parsed line items into SQLite bill_items table
             if bill_file_id and extracted.items:
-                try:
-                    items_ws = ensure_bill_items_sheet(wb)
-                    bill_drive_url = row[8]
-                    date_val = str(row[1])[:10]
-                    item_rows = []
-                    for itm_i, itm in enumerate(extracted.items, 1):
-                        item_rows.append([
-                            f"{row[0]}_i{itm_i}",
-                            row[0],
-                            date_val,
-                            extracted.merchant,
-                            itm.name,
-                            itm.category,
-                            itm.qty,
-                            itm.unit,
-                            itm.price,
-                            bill_drive_url or "",
-                            now.isoformat()
-                        ])
-                    if item_rows:
-                        items_ws.append_rows(item_rows, value_input_option="USER_ENTERED")
-                        print(f"[{datetime.now().strftime('%H:%M:%S')}] 🛒 Saved {len(item_rows)} line items to 'Bill_Items' tab.")
-                except Exception as itm_err:
-                    print(f"Warning: Failed to save bill items: {itm_err}")
+                bill_drive_url = row.get("bill_drive_url", "")
+                date_val = str(row.get("sms_timestamp", ""))[:10]
+                db_items = []
+                for itm_i, itm in enumerate(extracted.items, 1):
+                    db_items.append({
+                        "item_id": f"{txn_id}_i{itm_i}",
+                        "txn_id": txn_id,
+                        "item_name": itm.name,
+                        "micro_category": itm.category,
+                        "quantity": itm.qty,
+                        "unit": itm.unit,
+                        "line_price": itm.price,
+                        "bill_link": bill_drive_url or "",
+                        "created_at": now.isoformat()
+                    })
+                if db_items:
+                    item_repo.insert_batch(db_items)
+                    print(f"[{datetime.now().strftime('%H:%M:%S')}] 🛒 Saved {len(db_items)} line items to SQLite 'bill_items'.")
 
-            ws.update(
-                range_name=f"J{sheet_row}:Q{sheet_row}",
-                values=[[
-                    extracted.merchant,
-                    extracted.bill_total if extracted.bill_total is not None else "",
-                    extracted.category,
-                    extracted.summary,
-                    "TRUE" if extracted.is_spend else "FALSE",
-                    parse_check,
-                    "PENDING_APPROVAL",
-                    "",
-                ]],
+            # Update SQLite transactions table
+            txn_repo.upsert({
+                "txn_id": txn_id,
+                "merchant": extracted.merchant,
+                "bill_amount": extracted.bill_total,
+                "category": extracted.category,
+                "description": extracted.summary,
+                "is_spend": 1 if extracted.is_spend else 0,
+                "parse_check": parse_check,
+                "status": "PENDING_APPROVAL"
+            })
+
+            # Write results back to Google Sheet
+            sync_svc.write_ai_results_to_sheet(
+                ws, sheet_row,
+                merchant=extracted.merchant,
+                bill_amount=extracted.bill_total,
+                category=extracted.category,
+                summary=extracted.summary,
+                is_spend=extracted.is_spend,
+                parse_check=parse_check
             )
+
+            # Log sync
+            audit_repo.log_sync(
+                operation="AI_EXTRACTION_COMPLETE",
+                direction="SQLITE_TO_SHEETS",
+                status="SUCCESS",
+                txn_id=txn_id
+            )
+
             processed_count += 1
             print(
                 f"[{datetime.now().strftime('%H:%M:%S')}] "
@@ -472,12 +432,26 @@ def process_queue_once():
 
         except Exception as exc:
             print(f"Error on row {sheet_row} [{seq}/{total_count}]: {exc}")
+            ext_repo.log_extraction(
+                txn_id=txn_id,
+                model_name=OLLAMA_MODEL,
+                execution_status="FAILED",
+                error_message=str(exc)
+            )
             ws.update(range_name=f"P{sheet_row}:Q{sheet_row}", values=[["READY_FOR_AI", ""]])
+            txn_repo.update_status(txn_id, "READY_FOR_AI")
+            audit_repo.log_sync(
+                operation="AI_EXTRACTION_ERROR",
+                direction="SQLITE_TO_SHEETS",
+                status="ERROR",
+                txn_id=txn_id,
+                error_message=str(exc)
+            )
         finally:
             if tmp_img and os.path.exists(tmp_img):
                 os.remove(tmp_img)
 
-    # If the PC just drained an offline backlog, ping Telegram for immediate review
+    # If the PC drained a backlog, trigger Telegram digest
     if processed_count > 0:
         print(f"[{datetime.now().strftime('%H:%M:%S')}] Drained backlog of {processed_count} items. Sending digest to Telegram...")
         try:
@@ -493,18 +467,18 @@ def process_queue_once():
         except Exception as exc:
             print(f"Checklist ping failed (will still fire at 11 PM): {exc}")
 
+    conn.close()
 
 # ── Entry Point ─────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] Verifying Google Sheets structure (Dashboard, Bill_Items, Time tags)...")
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] Initializing database and Google Sheets structure...")
     try:
+        init_db(DB_PATH)
         init_wb, _ = get_clients()
         ensure_approved_columns(init_wb)
-        ensure_bill_items_sheet(init_wb)
-        ensure_dashboard_sheet(init_wb)
-        print(f"[{datetime.now().strftime('%H:%M:%S')}] ✅ Sheets & Dashboard initialized.")
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] ✅ SQLite Database & Two-Tab Sheets initialized.")
     except Exception as init_err:
-        print(f"Sheet setup note: {init_err}")
+        print(f"Setup note: {init_err}")
 
     print(
         f"Expense Worker started using Ollama ({OLLAMA_MODEL}). "
@@ -516,4 +490,3 @@ if __name__ == "__main__":
         except Exception as e:
             print(f"Loop error (will retry): {e}")
         time.sleep(POLL_INTERVAL_SECONDS)
-

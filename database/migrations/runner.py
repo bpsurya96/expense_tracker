@@ -1,0 +1,46 @@
+"""
+Database Migration Runner
+Applies sequential SQL or Python migrations in an ordered, idempotent fashion.
+"""
+
+import sqlite3
+from datetime import datetime, timezone
+from database.schema import SCHEMA_SQL
+
+MIGRATIONS = [
+    (1, "001_initial_schema", SCHEMA_SQL),
+]
+
+def run_migrations(db_path: str):
+    """Executes all pending migrations in order."""
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON;")
+        cursor = conn.cursor()
+
+        # Ensure schema_migrations exists
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            );
+        """)
+        conn.commit()
+
+        # Get list of applied migrations
+        cursor.execute("SELECT version FROM schema_migrations ORDER BY version ASC;")
+        applied_versions = {row[0] for row in cursor.fetchall()}
+
+        for version, name, script in MIGRATIONS:
+            if version not in applied_versions:
+                print(f"Applying migration {version}: {name}...")
+                cursor.executescript(script)
+                cursor.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?);",
+                    (version, name, datetime.now(timezone.utc).isoformat())
+                )
+                conn.commit()
+                print(f"Migration {version} applied successfully.")
+    finally:
+        conn.close()
