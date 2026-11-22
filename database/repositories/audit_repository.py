@@ -105,6 +105,10 @@ class AuditRepository:
         backup_spreadsheet_id: Optional[str],
         new_spreadsheet_id: Optional[str],
         rollover_status: str,
+        sqlite_backup_path: Optional[str] = None,
+        pending_copied_count: int = 0,
+        error_details: Optional[str] = None,
+        is_active: int = 0,
         completed_at: Optional[str] = None
     ) -> int:
         cur = self.conn.cursor()
@@ -112,17 +116,37 @@ class AuditRepository:
         cur.execute("""
             INSERT INTO monthly_sheet_history (
                 month_key, active_spreadsheet_id, backup_spreadsheet_id, new_spreadsheet_id,
+                sqlite_backup_path, pending_copied_count, error_details, is_active,
                 rollover_status, created_at, completed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(month_key) DO UPDATE SET
                 active_spreadsheet_id=excluded.active_spreadsheet_id,
                 backup_spreadsheet_id=excluded.backup_spreadsheet_id,
                 new_spreadsheet_id=excluded.new_spreadsheet_id,
+                sqlite_backup_path=COALESCE(excluded.sqlite_backup_path, monthly_sheet_history.sqlite_backup_path),
+                pending_copied_count=excluded.pending_copied_count,
+                error_details=excluded.error_details,
+                is_active=excluded.is_active,
                 rollover_status=excluded.rollover_status,
                 completed_at=excluded.completed_at
-        """, (month_key, active_spreadsheet_id, backup_spreadsheet_id, new_spreadsheet_id, rollover_status, now_iso, completed_at))
+        """, (
+            month_key, active_spreadsheet_id, backup_spreadsheet_id, new_spreadsheet_id,
+            sqlite_backup_path, pending_copied_count, error_details, is_active,
+            rollover_status, now_iso, completed_at
+        ))
         self.conn.commit()
         return cur.lastrowid
+
+    def set_active_sheet(self, sheet_id: str, month_key: str):
+        """Marks the specified sheet_id as active and others as inactive."""
+        cur = self.conn.cursor()
+        cur.execute("UPDATE monthly_sheet_history SET is_active = 0;")
+        cur.execute("""
+            UPDATE monthly_sheet_history
+            SET is_active = 1
+            WHERE month_key = ? OR new_spreadsheet_id = ? OR active_spreadsheet_id = ?;
+        """, (month_key, sheet_id, sheet_id))
+        self.conn.commit()
 
     def get_monthly_history(self) -> List[Dict[str, Any]]:
         cur = self.conn.cursor()

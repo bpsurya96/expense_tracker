@@ -143,6 +143,10 @@ CREATE TABLE IF NOT EXISTS monthly_sheet_history (
     active_spreadsheet_id TEXT NOT NULL,
     backup_spreadsheet_id TEXT,
     new_spreadsheet_id TEXT,
+    sqlite_backup_path TEXT,
+    pending_copied_count INTEGER DEFAULT 0,
+    error_details TEXT,
+    is_active INTEGER DEFAULT 0,
     rollover_status TEXT NOT NULL,
     created_at TEXT NOT NULL,
     completed_at TEXT

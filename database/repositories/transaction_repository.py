@@ -11,10 +11,16 @@ class TransactionRepository:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
 
-    def upsert(self, data: Dict[str, Any]) -> str:
+    def upsert(
+        self,
+        data: Dict[str, Any],
+        explicit_clear_fields: Optional[List[str]] = None
+    ) -> str:
         """
         Inserts or updates a transaction by txn_id.
-        Ensures existing values are not overridden by None/empty if not provided.
+        Ensures existing values are not overridden by None, empty, or whitespace strings.
+        Supports explicit clearing of fields when passed in explicit_clear_fields.
+        Protects APPROVED status and approved final_amount from being reverted.
         """
         txn_id = data["txn_id"]
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -50,16 +56,58 @@ class TransactionRepository:
             values = [row_data[f] for f in fields]
             cur.execute(f"INSERT INTO transactions ({cols}) VALUES ({placeholders})", values)
         else:
-            # Update non-null fields
+            # Update fields safely without overwriting populated data with blanks
+            existing_dict = dict(existing)
+            clear_set = set(explicit_clear_fields or [])
             update_fields = {}
+
             for k, v in data.items():
-                if k != "txn_id" and v is not None:
+                if k == "txn_id":
+                    continue
+
+                # 1. Explicit clearing requested
+                if k in clear_set:
                     update_fields[k] = v
+                    continue
+
+                # 2. None value: preserve existing DB value
+                if v is None:
+                    continue
+
+                # 3. Blank or whitespace-only string: do NOT overwrite populated existing value
+                if isinstance(v, str) and not v.strip():
+                    existing_val = existing_dict.get(k)
+                    if existing_val is not None and str(existing_val).strip():
+                        # Preserve existing non-empty value
+                        continue
+                    else:
+                        continue
+
+                # 4. Reconcile status transitions: once APPROVED, do not revert to pending
+                if k == "status":
+                    existing_status = existing_dict.get("status")
+                    if existing_status == "APPROVED" and v in [
+                        "WAITING_INPUT", "READY_FOR_AI", "PROCESSING", "PENDING_APPROVAL"
+                    ]:
+                        # Preserve APPROVED status
+                        continue
+
+                # 5. Final amount preservation for approved expenses
+                if k == "final_amount":
+                    existing_status = existing_dict.get("status")
+                    existing_amt = existing_dict.get("final_amount")
+                    if existing_status == "APPROVED" and existing_amt is not None and existing_amt > 0:
+                        if v is None or v == 0:
+                            continue
+
+                update_fields[k] = v
+
             update_fields["updated_at"] = now_iso
 
-            set_clause = ", ".join([f"{k} = ?" for k in update_fields.keys()])
-            values = list(update_fields.values()) + [txn_id]
-            cur.execute(f"UPDATE transactions SET {set_clause} WHERE txn_id = ?", values)
+            if update_fields:
+                set_clause = ", ".join([f"{k} = ?" for k in update_fields.keys()])
+                values = list(update_fields.values()) + [txn_id]
+                cur.execute(f"UPDATE transactions SET {set_clause} WHERE txn_id = ?", values)
 
         self.conn.commit()
         return txn_id
@@ -122,7 +170,7 @@ class TransactionRepository:
         return cur.rowcount > 0
 
     def get_approved_expenses(self, month_key: Optional[str] = None) -> List[Dict[str, Any]]:
-        query = "SELECT * FROM transactions WHERE status = 'APPROVED'"
+        query = "SELECT * FROM transactions WHERE status = 'APPROVED' AND is_spend = 1"
         params = []
         if month_key:
             query += " AND month_key = ?"

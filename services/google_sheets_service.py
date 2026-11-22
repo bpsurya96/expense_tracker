@@ -45,7 +45,14 @@ class GoogleSheetsService:
         self.drive = build("drive", "v3", credentials=self.creds)
 
     def get_spreadsheet(self, sheet_id: Optional[str] = None) -> gspread.Spreadsheet:
-        sid = sheet_id or SHEET_ID
+        if not sheet_id:
+            try:
+                from services.active_sheet_manager import ActiveSpreadsheetManager
+                sid = ActiveSpreadsheetManager().get_active_sheet_id()
+            except Exception:
+                sid = SHEET_ID
+        else:
+            sid = sheet_id
         return self.gc.open_by_key(sid)
 
     def get_inbox_sheet(self, wb: gspread.Spreadsheet) -> gspread.Worksheet:

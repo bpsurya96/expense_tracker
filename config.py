@@ -6,6 +6,8 @@ Loads credentials and runtime settings securely from environment variables or .e
 import os
 from pathlib import Path
 
+from typing import List, Optional
+
 # Repository base path
 REPO_ROOT = Path(__file__).resolve().parent
 
@@ -34,8 +36,8 @@ SERVICE_ACCOUNT_FILE = os.getenv(
 )
 
 # === Google Sheet Configuration ===
-# Default active sheet ID
-SHEET_ID = os.getenv("SHEET_ID", "1ByFJ9kqETVFrJiLktHx9H1ztC26UvZjXey8HIufZ4nQ")
+# Default active sheet ID (Loaded securely from environment, no hardcoded fallbacks)
+SHEET_ID = os.getenv("SHEET_ID", "")
 
 # Two-Tab Sheet Architecture
 INBOX_SHEET_NAME = os.getenv("INBOX_SHEET_NAME", "Inbox Queue")
@@ -44,8 +46,8 @@ LEGACY_INBOX_SHEET_NAME = "Inbox_Queue"
 LEGACY_APPROVED_SHEET_NAME = "Approved_Expenses"
 
 # === Google Drive Folder IDs ===
-BILLS_ROOT_FOLDER_ID = os.getenv("BILLS_ROOT_FOLDER_ID", "14An1CZrXMP9NraIKLa_oJNYxcdqAEO90")
-BILLS_INBOX_FOLDER_ID = os.getenv("BILLS_INBOX_FOLDER_ID", "1-frXZkvtBodGGORRklNSNvMQ4HMgk4LC")
+BILLS_ROOT_FOLDER_ID = os.getenv("BILLS_ROOT_FOLDER_ID", "")
+BILLS_INBOX_FOLDER_ID = os.getenv("BILLS_INBOX_FOLDER_ID", "")
 
 # === Google Apps Script Web App URL ===
 APPS_SCRIPT_URL = os.getenv("APPS_SCRIPT_URL", "")
@@ -65,3 +67,19 @@ OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "180"))
 AUTO_TIMEOUT_HOURS = int(os.getenv("AUTO_TIMEOUT_HOURS", "24"))
 STUCK_LOCK_MINUTES = int(os.getenv("STUCK_LOCK_MINUTES", "10"))
+
+def validate_config(required_keys: Optional[List[str]] = None) -> List[str]:
+    """
+    Validates that required configuration variables are present and non-empty.
+    Returns a list of missing configuration key names.
+    NEVER logs or echoes actual secret values.
+    """
+    if required_keys is None:
+        required_keys = ["SHEET_ID", "SERVICE_ACCOUNT_FILE"]
+    missing = []
+    for k in required_keys:
+        val = globals().get(k) or os.getenv(k, "")
+        if not val or not str(val).strip():
+            missing.append(k)
+    return missing
+

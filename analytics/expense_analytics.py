@@ -28,7 +28,7 @@ def load_analytics_data(db_path: str = DB_PATH) -> Tuple[pd.DataFrame, pd.DataFr
                 COALESCE(bill_link, '') as bill_link,
                 approved_at
             FROM transactions
-            WHERE status = 'APPROVED'
+            WHERE status = 'APPROVED' AND is_spend = 1
             ORDER BY COALESCE(transaction_date, SUBSTR(sms_timestamp, 1, 10)) DESC
         """
         df_exp = pd.read_sql_query(query_exp, conn)

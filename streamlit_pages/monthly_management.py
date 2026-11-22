@@ -105,23 +105,27 @@ def render_monthly_management_page():
     if status["pending_count"] > 0:
         st.warning(f"⚠️ Warning: There are currently **{status['pending_count']} pending transactions** waiting for review in the Inbox Queue. Carrying them over will ensure no pending items are lost.")
 
-    confirm_rollover = st.checkbox(f"I confirm that I want to initiate spreadsheet rollover for **{target_month_key}**")
+    c_conf1, c_conf2 = st.columns([2, 1])
+    with c_conf1:
+        confirm_rollover = st.checkbox(f"I confirm that I want to initiate spreadsheet rollover for **{target_month_key}**")
+    with c_conf2:
+        force_rerun_cb = st.checkbox("Force re-run (even if already completed)", value=False)
     
     if st.button("Proceed with Monthly Rollover", disabled=not confirm_rollover, type="primary"):
         with st.spinner(f"Executing rollover for {target_month_key}..."):
             rollover_result = rollover_svc.execute_monthly_rollover(
                 new_month_key=target_month_key,
                 copy_pending=copy_pending_cb,
-                force=True
+                force=force_rerun_cb
             )
-            if rollover_result["ok"]:
+            if rollover_result.get("ok"):
                 st.success(f"🎉 Rollover to {target_month_key} completed successfully!")
-                st.markdown(f"- Previous Sheet ID: `{rollover_result['previous_sheet_id']}`")
-                st.markdown(f"- Active Sheet ID: `{rollover_result['new_sheet_id']}`")
-                st.markdown(f"- Carried over pending items: **{rollover_result['copied_pending_count']}**")
+                st.markdown(f"- Previous Sheet ID: `{rollover_result.get('previous_sheet_id')}`")
+                st.markdown(f"- Active Sheet ID: `{rollover_result.get('new_sheet_id')}`")
+                st.markdown(f"- Carried over pending items: **{rollover_result.get('copied_pending_count')}**")
                 st.rerun()
             else:
-                st.error(f"Rollover note: {rollover_result.get('message')}")
+                st.error(f"Rollover note: {rollover_result.get('message') or rollover_result.get('error')}")
 
     # ── History Table ───────────────────────────────────────────────────────
     st.markdown("<hr style='border:none; border-top:1px dashed #e8e0d2; margin:20px 0;'>", unsafe_allow_html=True)

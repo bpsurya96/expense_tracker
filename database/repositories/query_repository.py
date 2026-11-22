@@ -1,18 +1,71 @@
 """
 AI Query Repository
 Stores natural language queries, generated SQL, execution metrics, and results.
-Provides strictly validated analytical SELECT execution.
+Provides strictly validated, engine-level read-only analytical SELECT execution with SQLite authorizer.
 """
 
 import json
 import sqlite3
 import uuid
+import time
+from pathlib import Path
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any, Tuple, Union
+
+BLOCKED_INTERNAL_TABLES = {
+    "schema_migrations", "application_logs", "ai_query_logs",
+    "sync_logs", "monthly_sheet_history"
+}
+DANGEROUS_FUNCTIONS = {
+    "readfile", "writefile", "edit", "load_extension", "eval", "char"
+}
 
 class QueryRepository:
-    def __init__(self, conn: sqlite3.Connection):
+    def __init__(self, conn: sqlite3.Connection, db_path: Optional[str] = None):
         self.conn = conn
+        self.db_path = db_path
+
+    def _get_read_only_conn(self) -> sqlite3.Connection:
+        """
+        Creates an isolated, engine-level read-only connection with authorizer protection.
+        """
+        if self.db_path and Path(self.db_path).exists():
+            clean_path = Path(self.db_path).resolve().as_posix()
+            uri = f"file:{clean_path}?mode=ro"
+            ro_conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
+        else:
+            # Fallback to existing connection with PRAGMA query_only
+            ro_conn = self.conn
+
+        try:
+            ro_conn.execute("PRAGMA query_only = ON;")
+        except Exception:
+            pass
+
+        def authorizer(action_code, arg1, arg2, db_name, trigger_name):
+            # Strictly block access to internal / schema tables
+            if action_code == sqlite3.SQLITE_READ:
+                if arg1:
+                    t_lower = str(arg1).lower()
+                    if t_lower in BLOCKED_INTERNAL_TABLES or t_lower.startswith("sqlite_"):
+                        return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            # Strictly block dangerous functions
+            if action_code == sqlite3.SQLITE_FUNCTION:
+                if arg2 and str(arg2).lower() in DANGEROUS_FUNCTIONS:
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            # Strictly allow SELECT
+            if action_code == sqlite3.SQLITE_SELECT:
+                return sqlite3.SQLITE_OK
+
+            # Deny all mutations, DDL, PRAGMA, ATTACH, DETACH
+            return sqlite3.SQLITE_DENY
+
+        ro_conn.set_authorizer(authorizer)
+        return ro_conn
 
     def log_query(
         self,
@@ -86,13 +139,35 @@ class QueryRepository:
         row = cur.fetchone()
         return dict(row) if row else None
 
-    def execute_read_only_query(self, sql: str, params: Tuple = ()) -> Tuple[List[str], List[Dict[str, Any]]]:
+    def execute_read_only_query(
+        self,
+        sql: str,
+        params: Union[Tuple, Dict[str, Any]] = (),
+        max_rows: int = 100
+    ) -> Tuple[List[str], List[Dict[str, Any]]]:
         """
-        Executes a validated read-only SQL query against SQLite.
+        Executes a validated read-only SQL query against SQLite using engine-level authorizer.
+        Limits results to at most max_rows (default 100).
+        Halts queries that take longer than 5 seconds.
         Returns (columns, list_of_dict_rows).
         """
-        cur = self.conn.cursor()
-        cur.execute(sql, params)
-        columns = [d[0] for d in cur.description] if cur.description else []
-        rows = [dict(zip(columns, row)) for row in cur.fetchall()]
-        return columns, rows
+        ro_conn = self._get_read_only_conn()
+        try:
+            start_time = time.time()
+
+            def progress_handler():
+                if (time.time() - start_time) > 5.0:
+                    return 1  # Interrupts query execution
+                return 0
+
+            ro_conn.set_progress_handler(progress_handler, 1000)
+
+            cur = ro_conn.cursor()
+            cur.execute(sql, params)
+            columns = [d[0] for d in cur.description] if cur.description else []
+            raw_rows = cur.fetchmany(max_rows + 1)
+            rows = [dict(zip(columns, row)) for row in raw_rows[:max_rows]]
+            return columns, rows
+        finally:
+            if ro_conn is not self.conn:
+                ro_conn.close()
