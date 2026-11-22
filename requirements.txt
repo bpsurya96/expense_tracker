@@ -1,0 +1,11 @@
+ollama
+pydantic
+gspread
+google-api-python-client
+google-auth
+Pillow
+requests
+streamlit
+pandas
+plotly
+

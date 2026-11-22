@@ -1,0 +1,823 @@
+With an **RTX 4050 Laptop GPU (6 GB VRAM)** and 16 GB RAM, **`qwen3.5:4b`** (~3.4 GB download: 2.74 GB quantized weights + 0.67 GB vision projector) is the best fit—it handles receipt images, text notes, and strict JSON schemas natively while leaving ~2 GB of VRAM free for context and Windows. If you later want a purely vision-tuned alternative for low-light or crumpled receipts, **`qwen3-vl:4b`** (~3.3 GB) is a drop-in swap.
+
+---
+
+## Step 1: Set Up Ollama on Windows (RTX 4050 6 GB)
+
+1. Install **Ollama for Windows** from `ollama.com` (make sure you have the latest version so structured JSON works cleanly with Qwen 3.5).
+2. Open **PowerShell** and set two environment variables to keep KV-cache memory compact on your 6 GB GPU:
+```powershell
+[System.Environment]::SetEnvironmentVariable("OLLAMA_FLASH_ATTENTION", "1", "User")
+[System.Environment]::SetEnvironmentVariable("OLLAMA_KV_CACHE_TYPE", "q8_0", "User")
+
+```
+
+
+3. Restart Ollama from the Windows system tray, then pull and test the model:
+```powershell
+ollama pull qwen3.5:4b
+ollama run qwen3.5:4b "Reply OK"
+
+```
+
+
+4. While it is loaded, run `ollama ps` in a second terminal and confirm the **PROCESSOR** column shows **`100% GPU`** (no CPU spillover).
+
+---
+
+## Step 2: Create Telegram Bot, Google Drive Folders & Sheet
+
+1. **Telegram Bot:**
+* Message `@BotFather` on Telegram → `/newbot` → copy your **`BOT_TOKEN`**.
+* Message `@userinfobot` → copy your numeric **`CHAT_ID`**.
+* Open your new bot and tap **Start**.
+
+
+2. **Google Drive Layout:**
+* Create a folder named `ExpenseTracker`.
+* Inside it, create a subfolder `Bills`, and inside `Bills`, create `Inbox`.
+* Copy the folder IDs from their URLs (`[drive.google.com/drive/folders/](https://drive.google.com/drive/folders/)<FOLDER_ID>`): you need `BILLS_ROOT_FOLDER_ID` (`Bills`) and `BILLS_INBOX_FOLDER_ID` (`Inbox`).
+
+
+3. **Google Sheet:**
+* Inside `ExpenseTracker`, create a Google Sheet named `Expense_Ledger` and copy its `SHEET_ID` from the URL.
+* Create three tabs with these exact names and row-1 headers:
+* **`Inbox_Queue`:** `txn_id` | `sms_timestamp` | `raw_sms` | `payment_mode` | `sms_amount` | `telegram_msg_id` | `user_note` | `bill_file_id` | `bill_drive_url` | `ai_merchant` | `ai_bill_amount` | `ai_category` | `ai_summary` | `ai_is_spend` | `parse_check` | `status` | `locked_at`
+* **`Approved_Expenses`:** `txn_id` | `date` | `amount` | `payment_mode` | `merchant` | `category` | `description` | `bill_link` | `approved_at`
+* **`Category_Rules`:** `keyword_or_vpa` | `default_category` | `auto_ignore` *(add examples like `CREDIT CARD BILL | Not a Spend / Transfer | TRUE` or `SWIGGY | Food | FALSE`)*
+
+
+
+
+4. **Google Cloud Service Account (for your Windows PC worker):**
+* In Google Cloud Console, create a project → enable **Google Sheets API** and **Google Drive API** → create a **Service Account** → download its JSON key and save it as `service_account.json`.
+* Share the **`ExpenseTracker` folder** (Editor access) with that Service Account's `...@...iam.gserviceaccount.com` email so your PC can read/write the Sheet and move bill images.
+
+
+
+---
+
+## Step 3: Deploy the Always-On Relay (Google Apps Script)
+
+Open `Expense_Ledger` → **Extensions → Apps Script**. Set the project timezone in **Project Settings** to **`Asia/Kolkata`**, then paste the code below into `Code.gs`:
+
+```javascript
+// === CONFIGURATION (Store in Script Properties or replace here) ===
+const CONFIG = {
+  BOT_TOKEN: "YOUR_TELEGRAM_BOT_TOKEN",
+  CHAT_ID: "YOUR_TELEGRAM_CHAT_ID",
+  SMS_SECRET: "CREATE_A_RANDOM_LONG_SECRET_KEY",
+  SHEET_ID: "YOUR_GOOGLE_SHEET_ID",
+  BILLS_INBOX_FOLDER_ID: "YOUR_BILLS_INBOX_FOLDER_ID"
+};
+
+const COL = {
+  TXN_ID: 1, TIMESTAMP: 2, RAW_SMS: 3, MODE: 4, SMS_AMT: 5,
+  TG_MSG_ID: 6, USER_NOTE: 7, BILL_FILE_ID: 8, BILL_URL: 9,
+  MERCHANT: 10, BILL_AMT: 11, CATEGORY: 12, SUMMARY: 13,
+  IS_SPEND: 14, PARSE_CHECK: 15, STATUS: 16, LOCKED_AT: 17
+};
+
+function doPost(e) {
+  try {
+    const data = JSON.parse(e.postData.contents);
+
+    // 1. Incoming SMS from Android MacroDroid
+    if (data.source === "android_sms") {
+      if (data.secret !== CONFIG.SMS_SECRET) return jsonResp({ error: "unauthorized" });
+      handleIncomingSms(data);
+      return jsonResp({ ok: true });
+    }
+
+    // 2. Catch-up checklist trigger from Windows PC worker after draining offline backlog
+    if (data.source === "pc_worker" && data.action === "trigger_checklist") {
+      if (data.secret !== CONFIG.SMS_SECRET) return jsonResp({ error: "unauthorized" });
+      sendDailyChecklist(true);
+      return jsonResp({ ok: true });
+    }
+
+    // 3. Telegram 1-Click Inline Button Callback
+    if (data.callback_query) {
+      if (String(data.callback_query.message.chat.id) !== String(CONFIG.CHAT_ID)) return jsonResp({ ok: true });
+      handleCallbackQuery(data.callback_query);
+      return jsonResp({ ok: true });
+    }
+
+    // 4. Telegram Reply (Bill Photo or Text Description)
+    if (data.message) {
+      if (String(data.message.chat.id) !== String(CONFIG.CHAT_ID)) return jsonResp({ ok: true });
+      handleTelegramMessage(data.message);
+      return jsonResp({ ok: true });
+    }
+
+    return jsonResp({ ok: true });
+  } catch (err) {
+    Logger.log(err);
+    return jsonResp({ error: String(err) });
+  }
+}
+
+function handleIncomingSms(data) {
+  const body = (data.body || "").trim();
+  const ts = data.timestamp || new Date().toISOString();
+
+  // Hard guard against OTPs or failed alerts slipping through
+  if (/\b(otp|one time password|cvv|declined|failed|insufficient|verification code)\b/i.test(body)) return;
+
+  const amount = extractSmsAmount(body);
+  if (!amount) return; // Ignore non-monetary bank promos
+
+  const mode = /upi|vpa|@/i.test(body) ? "UPI" : "Card";
+  const txnId = makeShortHash(body + "|" + ts.slice(0, 16));
+
+  const sheet = getSheet("Inbox_Queue");
+  if (findRowByCol(sheet, COL.TXN_ID, txnId) !== -1) return; // Deduplicate retries
+
+  const promptText =
+    `💳 *Payment Detected — ₹${amount} (${mode})*\n` +
+    `_${escapeMd(body.slice(0, 160))}_\n\n` +
+    `↩️ *Reply to this message* with:\n` +
+    `📷 A bill photo, OR\n` +
+    `✍️ What you paid for (e.g. "auto from Velachery to Guindy")`;
+
+  const replyMarkup = {
+    inline_keyboard: [[
+      { text: "🚫 Not a Spend", callback_data: `ign:${txnId}` },
+      { text: "⏭️ Parse SMS Only", callback_data: `skip:${txnId}` }
+    ]]
+  };
+
+  const sent = tgApi("sendMessage", {
+    chat_id: CONFIG.CHAT_ID,
+    text: promptText,
+    parse_mode: "Markdown",
+    reply_markup: replyMarkup
+  });
+
+  const msgId = sent && sent.result ? String(sent.result.message_id) : "";
+
+  sheet.appendRow([
+    txnId, ts, body, mode, amount, msgId,
+    "", "", "", "", "", "", "", "", "", "WAITING_INPUT", ""
+  ]);
+}
+
+function handleTelegramMessage(msg) {
+  const sheet = getSheet("Inbox_Queue");
+  let rowIdx = -1;
+
+  // Match exact transaction if user replied to a specific payment prompt
+  if (msg.reply_to_message) {
+    rowIdx = findRowByCol(sheet, COL.TG_MSG_ID, String(msg.reply_to_message.message_id));
+  }
+  // Fallback: attach to the most recent WAITING_INPUT row
+  if (rowIdx === -1) {
+    rowIdx = findLatestWaitingRow(sheet);
+  }
+  if (rowIdx === -1) {
+    tgApi("sendMessage", { chat_id: CONFIG.CHAT_ID, text: "ℹ️ No pending payment found to attach that to." });
+    return;
+  }
+
+  const txnId = sheet.getRange(rowIdx, COL.TXN_ID).getValue();
+
+  // Case A: User sent a bill photo (or document image)
+  if (msg.photo || (msg.document && (msg.document.mime_type || "").startsWith("image/"))) {
+    const fileId = msg.photo ? msg.photo[msg.photo.length - 1].file_id : msg.document.file_id;
+    const saved = saveTelegramFileToDrive(fileId, `${txnId}.jpg`);
+    sheet.getRange(rowIdx, COL.BILL_FILE_ID).setValue(saved.id);
+    sheet.getRange(rowIdx, COL.BILL_URL).setValue(saved.url);
+    if (msg.caption) sheet.getRange(rowIdx, COL.USER_NOTE).setValue(msg.caption);
+    sheet.getRange(rowIdx, COL.STATUS).setValue("READY_FOR_AI");
+
+    tgApi("sendMessage", {
+      chat_id: CONFIG.CHAT_ID,
+      reply_to_message_id: msg.message_id,
+      text: "📥 Bill saved to Drive Inbox. Queued for local Ollama parsing."
+    });
+    return;
+  }
+
+  // Case B: User typed a plain-text description ("auto from X to Y")
+  if (msg.text && !msg.text.startsWith("/")) {
+    sheet.getRange(rowIdx, COL.USER_NOTE).setValue(msg.text.trim());
+    sheet.getRange(rowIdx, COL.STATUS).setValue("READY_FOR_AI");
+
+    tgApi("sendMessage", {
+      chat_id: CONFIG.CHAT_ID,
+      reply_to_message_id: msg.message_id,
+      text: "✍️ Note saved. Queued for local Ollama categorization."
+    });
+  }
+}
+
+function handleCallbackQuery(cb) {
+  const parts = (cb.data || "").split(":");
+  const action = parts[0];
+  const txnId = parts[1] || "";
+  const sheet = getSheet("Inbox_Queue");
+
+  if (action === "ok_all") {
+    const count = approveAllClean(sheet);
+    tgApi("answerCallbackQuery", { callback_query_id: cb.id, text: `Approved ${count} clean item(s)` });
+    tgApi("editMessageReplyMarkup", {
+      chat_id: CONFIG.CHAT_ID,
+      message_id: cb.message.message_id,
+      reply_markup: { inline_keyboard: [] }
+    });
+    tgApi("sendMessage", { chat_id: CONFIG.CHAT_ID, text: `✅ Batch approved ${count} clean expense(s) to ledger.` });
+    return;
+  }
+
+  const rowIdx = findRowByCol(sheet, COL.TXN_ID, txnId);
+  if (rowIdx === -1) {
+    tgApi("answerCallbackQuery", { callback_query_id: cb.id, text: "Transaction not found" });
+    return;
+  }
+
+  if (action === "skip") {
+    sheet.getRange(rowIdx, COL.STATUS).setValue("READY_FOR_AI");
+    updateButtonMessage(cb, "⏭️ Queued for SMS-only Ollama parsing.");
+  } else if (action === "ign") {
+    sheet.getRange(rowIdx, COL.STATUS).setValue("IGNORED");
+    updateButtonMessage(cb, "🚫 Marked as Not a Spend (Ignored).");
+  } else if (action === "ok" || action === "bill") {
+    const useBillAmt = (action === "bill");
+    commitRowToApproved(sheet, rowIdx, useBillAmt);
+    updateButtonMessage(cb, "✅ Approved & added to Approved_Expenses.");
+  }
+}
+
+// === DAILY 11:00 PM IST CHECKLIST ===
+function sendDailyChecklist(isCatchUp) {
+  const sheet = getSheet("Inbox_Queue");
+  const rows = sheet.getDataRange().getValues();
+  const pendingApproval = [];
+  let waitingPcCount = 0;
+
+  for (let i = 1; i < rows.length; i++) {
+    const st = rows[i][COL.STATUS - 1];
+    if (st === "PENDING_APPROVAL") {
+      pendingApproval.push(rows[i]);
+    } else if (st === "READY_FOR_AI" || st === "WAITING_INPUT" || st === "PROCESSING") {
+      waitingPcCount++;
+    }
+  }
+
+  if (pendingApproval.length === 0 && waitingPcCount === 0) {
+    if (!isCatchUp) {
+      tgApi("sendMessage", { chat_id: CONFIG.CHAT_ID, text: "📋 *11 PM Checklist:* No unapproved expenses today." , parse_mode: "Markdown" });
+    }
+    return;
+  }
+
+  const title = isCatchUp ? "🔄 *PC Back Online — Backlog Parsed Checklist*" : "📋 *Daily Expense Checklist (11:00 PM)*";
+  const header = `${title}\nReady for 1-click approval: *${pendingApproval.length}*` +
+    (waitingPcCount > 0 ? `\n⏳ Still queued (waiting for PC / your reply): *${waitingPcCount}*` : "");
+
+  tgApi("sendMessage", { chat_id: CONFIG.CHAT_ID, text: header, parse_mode: "Markdown" });
+
+  let cleanCount = 0;
+
+  pendingApproval.forEach((r) => {
+    const txnId = r[COL.TXN_ID - 1];
+    const smsAmt = r[COL.SMS_AMT - 1];
+    const billAmt = r[COL.BILL_AMT - 1];
+    const merchant = r[COL.MERCHANT - 1] || "Unknown";
+    const category = r[COL.CATEGORY - 1] || "Misc";
+    const summary = r[COL.SUMMARY - 1] || "";
+    const check = r[COL.PARSE_CHECK - 1] || "OK";
+    const isSpend = String(r[COL.IS_SPEND - 1]).toUpperCase() !== "FALSE";
+    const billUrl = r[COL.BILL_URL - 1];
+
+    const checkIcon = check === "MISMATCH" ? `⚠️ MISMATCH (SMS ₹${smsAmt} vs Bill ₹${billAmt})` : `✅ ${check}`;
+    const spendTag = isSpend ? "" : "\n🔁 *AI flagged as likely Transfer / Non-Spend*";
+    const billLine = billUrl ? `\n🧾 [View Bill](${billUrl})` : "";
+
+    const itemText =
+      `*₹${smsAmt}* — *${escapeMd(merchant)}* | \`${category}\`\n` +
+      `${escapeMd(summary)}\n` +
+      `Check: ${checkIcon}${spendTag}${billLine}`;
+
+    let buttons;
+    if (check === "MISMATCH" && billAmt) {
+      buttons = [
+        [
+          { text: `✅ Add SMS ₹${smsAmt}`, callback_data: `ok:${txnId}` },
+          { text: `✅ Use Bill ₹${billAmt}`, callback_data: `bill:${txnId}` }
+        ],
+        [{ text: "🚫 Not a Spend", callback_data: `ign:${txnId}` }]
+      ];
+    } else if (!isSpend) {
+      buttons = [[
+        { text: "🚫 Confirm Ignore", callback_data: `ign:${txnId}` },
+        { text: "✅ Add as Spend", callback_data: `ok:${txnId}` }
+      ]];
+    } else {
+      cleanCount++;
+      buttons = [[
+        { text: "✅ Add Spend", callback_data: `ok:${txnId}` },
+        { text: "🚫 Not a Spend", callback_data: `ign:${txnId}` }
+      ]];
+    }
+
+    tgApi("sendMessage", {
+      chat_id: CONFIG.CHAT_ID,
+      text: itemText,
+      parse_mode: "Markdown",
+      disable_web_page_preview: true,
+      reply_markup: { inline_keyboard: buttons }
+    });
+  });
+
+  if (cleanCount > 1) {
+    tgApi("sendMessage", {
+      chat_id: CONFIG.CHAT_ID,
+      text: `⚡ *${cleanCount} items* passed amount & spend checks cleanly.`,
+      parse_mode: "Markdown",
+      reply_markup: {
+        inline_keyboard: [[{ text: `✅ Approve All ${cleanCount} Clean Items`, callback_data: "ok_all" }]]
+      }
+    });
+  }
+}
+
+function commitRowToApproved(inboxSheet, rowIdx, useBillAmt) {
+  const row = inboxSheet.getRange(rowIdx, 1, 1, 17).getValues()[0];
+  if (row[COL.STATUS - 1] === "APPROVED") return;
+
+  const finalAmt = (useBillAmt && row[COL.BILL_AMT - 1]) ? row[COL.BILL_AMT - 1] : row[COL.SMS_AMT - 1];
+  const approvedSheet = getSheet("Approved_Expenses");
+  approvedSheet.appendRow([
+    row[COL.TXN_ID - 1],
+    String(row[COL.TIMESTAMP - 1]).slice(0, 10),
+    finalAmt,
+    row[COL.MODE - 1],
+    row[COL.MERCHANT - 1] || "Unknown",
+    row[COL.CATEGORY - 1] || "Misc",
+    row[COL.SUMMARY - 1] || row[COL.USER_NOTE - 1] || "",
+    row[COL.BILL_URL - 1] || "",
+    new Date().toISOString()
+  ]);
+
+  inboxSheet.getRange(rowIdx, COL.STATUS).setValue("APPROVED");
+}
+
+function approveAllClean(sheet) {
+  const rows = sheet.getDataRange().getValues();
+  let count = 0;
+  for (let i = 1; i < rows.length; i++) {
+    const st = rows[i][COL.STATUS - 1];
+    const check = rows[i][COL.PARSE_CHECK - 1];
+    const isSpend = String(rows[i][COL.IS_SPEND - 1]).toUpperCase() !== "FALSE";
+    if (st === "PENDING_APPROVAL" && check !== "MISMATCH" && isSpend) {
+      commitRowToApproved(sheet, i + 1, false);
+      count++;
+    }
+  }
+  return count;
+}
+
+// === HELPERS & ONE-TIME SETUP ===
+function setTelegramWebhook() {
+  const webAppUrl = "PASTE_YOUR_DEPLOYED_WEB_APP_URL_HERE";
+  const res = tgApi("setWebhook", { url: webAppUrl });
+  Logger.log(JSON.stringify(res));
+}
+
+function create11PMTrigger() {
+  ScriptApp.newTrigger("sendDailyChecklist")
+    .timeBased()
+    .everyDays(1)
+    .atHour(23) // 11:00 PM IST (matches Project Timezone Asia/Kolkata)
+    .nearMinute(0)
+    .create();
+}
+
+function extractSmsAmount(text) {
+  const m = text.match(/(?:rs\.?|inr|₹)\s*([0-9,]+(?:\.[0-9]{1,2})?)/i);
+  return m ? parseFloat(m[1].replace(/,/g, "")) : null;
+}
+
+function saveTelegramFileToDrive(fileId, fileName) {
+  const info = tgApi("getFile", { file_id: fileId });
+  const fileUrl = `https://api.telegram.org/file/bot${CONFIG.BOT_TOKEN}/${info.result.file_path}`;
+  const blob = UrlFetchApp.fetch(fileUrl).getBlob().setName(fileName);
+  const file = DriveApp.getFolderById(CONFIG.BILLS_INBOX_FOLDER_ID).createFile(blob);
+  return { id: file.getId(), url: file.getUrl() };
+}
+
+function updateButtonMessage(cb, statusLine) {
+  tgApi("answerCallbackQuery", { callback_query_id: cb.id, text: statusLine });
+  tgApi("editMessageText", {
+    chat_id: CONFIG.CHAT_ID,
+    message_id: cb.message.message_id,
+    text: `${cb.message.text}\n\n${statusLine}`
+  });
+}
+
+function tgApi(method, payload) {
+  const res = UrlFetchApp.fetch(`https://api.telegram.org/bot${CONFIG.BOT_TOKEN}/${method}`, {
+    method: "post",
+    contentType: "application/json",
+    payload: JSON.stringify(payload),
+    muteHttpExceptions: true
+  });
+  return JSON.parse(res.getContentText());
+}
+
+function getSheet(name) {
+  return SpreadsheetApp.openById(CONFIG.SHEET_ID).getSheetByName(name);
+}
+
+function findRowByCol(sheet, colNum, target) {
+  const vals = sheet.getRange(1, colNum, sheet.getLastRow(), 1).getValues();
+  for (let i = 1; i < vals.length; i++) {
+    if (String(vals[i][0]) === String(target)) return i + 1;
+  }
+  return -1;
+}
+
+function findLatestWaitingRow(sheet) {
+  const vals = sheet.getRange(1, COL.STATUS, sheet.getLastRow(), 1).getValues();
+  for (let i = vals.length - 1; i >= 1; i--) {
+    if (vals[i][0] === "WAITING_INPUT") return i + 1;
+  }
+  return -1;
+}
+
+function makeShortHash(str) {
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, str);
+  return bytes.slice(0, 6).map(b => ("0" + (b & 0xff).toString(16)).slice(-2)).join("");
+}
+
+function escapeMd(s) {
+  return String(s || "").replace(/[_*[\]()~`>#+=|{}.!-]/g, "");
+}
+
+function jsonResp(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+```
+
+### Activate the Apps Script Relay
+
+1. Click **Deploy → New Deployment → Web App** → Execute as **Me**, Who has access: **Anyone** → copy the **Web App URL**.
+2. Paste that Web App URL into `setTelegramWebhook()`, save, and run **`setTelegramWebhook`** once from the toolbar.
+3. Run **`create11PMTrigger`** once from the toolbar to schedule the daily **11:00 PM IST** notification.
+
+---
+
+## Step 4: Configure Android SMS Forwarding (MacroDroid)
+
+Install **MacroDroid** from the Play Store and create one macro:
+
+1. **Trigger:** `SMS Received` → Select Contact: `Any Number` → Text Content: `Matches Regex`:
+```regex
+(?i)(debited|spent|paid|sent|withdrawn|txn).*(rs\.?|inr|₹|upi|card)
+
+```
+
+
+2. **Constraints (Add 1):** `Trigger Fired` / `Compare Values` (or add an `If` action at the top checking `[sms_message]` does **NOT** match regex `(?i)(otp|verification|cvv|declined|failed|due)`).
+3. **Action:** `HTTP Request`
+* **Method:** `POST`
+* **URL:** Your Google Apps Script Web App URL
+* **Content Type:** `application/json`
+* **Body:**
+```json
+{
+  "source": "android_sms",
+  "secret": "YOUR_SMS_SECRET",
+  "sender": "[sms_number]",
+  "body": "[sms_message]",
+  "timestamp": "[year]-[month_digit]-[dayofmonth]T[hour]:[minute]:[second]+05:30"
+}
+
+```
+
+
+* **Enable:** *Retry on failure* (so payments made in low-signal basements or elevators still sync once mobile data returns).
+
+
+4. **Verify:** Send yourself a test SMS containing `Debited Rs.150.00 via UPI to TEST MERCHANT` — within 3 seconds, your Telegram bot should ping you asking for a bill photo or note.
+
+---
+
+## Step 5: Set Up the Local Windows Python + Ollama Worker
+
+Create a folder `C:\ExpenseWorker`, copy your `service_account.json` into it, and install the dependencies:
+
+```powershell
+cd C:\ExpenseWorker
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install ollama pydantic gspread google-api-python-client google-auth pillow requests
+
+```
+
+Save the following as `C:\ExpenseWorker\worker.py`:
+
+```python
+import io
+import os
+import time
+import tempfile
+from datetime import datetime, timezone, timedelta
+from typing import Literal, Optional
+
+import gspread
+import ollama
+import requests
+from PIL import Image
+from pydantic import BaseModel, Field
+from google.oauth2.service_account import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseDownload
+
+# === CONFIGURATION ===
+SERVICE_ACCOUNT_FILE = r"C:\ExpenseWorker\service_account.json"
+SHEET_ID = "YOUR_GOOGLE_SHEET_ID"
+BILLS_ROOT_FOLDER_ID = "YOUR_BILLS_ROOT_FOLDER_ID"
+APPS_SCRIPT_URL = "YOUR_DEPLOYED_WEB_APP_URL"
+SMS_SECRET = "YOUR_SMS_SECRET"
+
+OLLAMA_MODEL = "qwen3.5:4b"      # Fits 100% in RTX 4050 6GB VRAM
+POLL_INTERVAL_SECONDS = 180      # Check Drive/Sheets every 3 minutes
+AUTO_TIMEOUT_HOURS = 24          # Auto-parse un-replied SMS after 24h
+STUCK_LOCK_MINUTES = 10          # Recover rows interrupted by sudden PC shutdown
+
+CATEGORIES = Literal[
+    "Food", "Groceries", "Travel", "Utilities", "Shopping",
+    "Health", "Entertainment", "Bills & Subscriptions",
+    "Personal / Family", "Misc", "Not a Spend / Transfer"
+]
+
+class ExpenseExtraction(BaseModel):
+    merchant: str = Field(description="Clean merchant or payee name")
+    bill_total: Optional[float] = Field(default=None, description="Grand total printed on bill image, or null if no bill")
+    category: CATEGORIES
+    summary: str = Field(description="Concise 1-line summary of what was bought or paid for")
+    is_spend: bool = Field(description="False if credit card bill payment, self-transfer, or refund")
+
+SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive"
+]
+
+def get_clients():
+    creds = Credentials.from_service_account_file(SERVICE_ACCOUNT_FILE, scopes=SCOPES)
+    gc = gspread.authorize(creds)
+    drive = build("drive", "v3", credentials=creds)
+    return gc.open_by_key(SHEET_ID), drive
+
+def load_rules(workbook):
+    ws = workbook.worksheet("Category_Rules")
+    rules = []
+    for r in ws.get_all_records():
+        kw = str(r.get("keyword_or_vpa", "")).strip().lower()
+        if kw:
+            rules.append({
+                "kw": kw,
+                "category": r.get("default_category", "Misc"),
+                "auto_ignore": str(r.get("auto_ignore", "")).upper() == "TRUE"
+            })
+    return rules
+
+def download_and_resize_bill(drive, file_id: str) -> str:
+    req = drive.files().get_media(fileId=file_id)
+    buf = io.BytesIO()
+    downloader = MediaIoBaseDownload(buf, req)
+    done = False
+    while not done:
+        _, done = downloader.next_chunk()
+    buf.seek(0)
+
+    # Resize large phone photos to keep vision token footprint small on 6GB VRAM
+    img = Image.open(buf).convert("RGB")
+    img.thumbnail((1280, 1280))
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
+    img.save(tmp.name, format="JPEG", quality=88)
+    tmp.close()
+    return tmp.name
+
+def get_or_create_month_folder(drive, year_month: str) -> str:
+    q = (
+        f"name='{year_month}' and '{BILLS_ROOT_FOLDER_ID}' in parents "
+        f"and mimeType='application/vnd.google-apps.folder' and trashed=false"
+    )
+    res = drive.files().list(q=q, fields="files(id)").execute().get("files", [])
+    if res:
+        return res[0]["id"]
+    meta = {
+        "name": year_month,
+        "mimeType": "application/vnd.google-apps.folder",
+        "parents": [BILLS_ROOT_FOLDER_ID]
+    }
+    return drive.files().create(body=meta, fields="id").execute()["id"]
+
+def archive_bill_in_drive(drive, file_id: str, date_str: str, amount: float, merchant: str):
+    ym = date_str[:7] if len(date_str) >= 7 else datetime.now().strftime("%Y-%m")
+    month_folder_id = get_or_create_month_folder(drive, ym)
+    safe_merch = "".join(c if c.isalnum() else "_" for c in merchant)[:25].strip("_")
+    new_name = f"{date_str[:10]}_{int(round(amount))}_{safe_merch}.jpg"
+
+    file_meta = drive.files().get(fileId=file_id, fields="parents").execute()
+    prev_parents = ",".join(file_meta.get("parents", []))
+    drive.files().update(
+        fileId=file_id,
+        addParents=month_folder_id,
+        removeParents=prev_parents,
+        body={"name": new_name},
+        fields="id, parents"
+    ).execute()
+
+def analyze_with_ollama(raw_sms: str, sms_amount: float, user_note: str, image_path: Optional[str]) -> ExpenseExtraction:
+    prompt = (
+        "Extract Indian UPI/Card expense details into JSON matching the schema.\n"
+        f"Bank SMS: {raw_sms}\n"
+        f"SMS Debited Amount (INR): {sms_amount}\n"
+        f"User Note: {user_note or 'None'}\n"
+        "Rules:\n"
+        "- If a bill image is attached, read the exact printed grand total into bill_total and summarize key items.\n"
+        "- If no bill image is attached, set bill_total to null and rely on User Note + Bank SMS.\n"
+        "- Mark is_spend=false for credit card bill payments, own-account transfers, or investment/broker transfers."
+    )
+
+    msg = {"role": "user", "content": prompt}
+    if image_path:
+        msg["images"] = [image_path]
+
+    # think=False prevents reasoning models from routing output away from JSON content
+    response = ollama.chat(
+        model=OLLAMA_MODEL,
+        messages=[msg],
+        format=ExpenseExtraction.model_json_schema(),
+        think=False,
+        options={"temperature": 0}
+    )
+    return ExpenseExtraction.model_validate_json(response.message.content)
+
+def parse_iso(ts_str: str) -> Optional[datetime]:
+    if not ts_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+def process_queue_once():
+    wb, drive = get_clients()
+    ws = wb.worksheet("Inbox_Queue")
+    rules = load_rules(wb)
+    rows = ws.get_all_values()
+    now = datetime.now(timezone.utc)
+    processed_count = 0
+
+    for idx in range(1, len(rows)):
+        row = rows[idx]
+        if len(row) < 17:
+            row += [""] * (17 - len(row))
+
+        sheet_row = idx + 1
+        status = row[15]
+        locked_at = parse_iso(row[16])
+        sms_dt = parse_iso(row[1])
+
+        should_process = False
+        if status == "READY_FOR_AI":
+            should_process = True
+        elif status == "WAITING_INPUT" and sms_dt and (now - sms_dt) > timedelta(hours=AUTO_TIMEOUT_HOURS):
+            should_process = True
+        elif status == "PROCESSING" and (not locked_at or (now - locked_at) > timedelta(minutes=STUCK_LOCK_MINUTES)):
+            should_process = True
+
+        if not should_process:
+            continue
+
+        # Lock row before inference so sudden PC shutdown can recover safely
+        ws.update(f"P{sheet_row}:Q{sheet_row}", [["PROCESSING", now.isoformat()]])
+
+        raw_sms = row[2]
+        sms_amount = float(row[4] or 0)
+        user_note = row[6]
+        bill_file_id = row[7]
+        tmp_img = None
+
+        try:
+            # Fast deterministic rule check when there is no bill photo or custom note
+            matched_rule = None
+            haystack = f"{raw_sms} {user_note}".lower()
+            for r in rules:
+                if r["kw"] in haystack:
+                    matched_rule = r
+                    break
+
+            if matched_rule and not bill_file_id and not user_note:
+                extracted = ExpenseExtraction(
+                    merchant=matched_rule["kw"].title(),
+                    bill_total=None,
+                    category=matched_rule["category"],
+                    summary=f"Matched rule: {matched_rule['kw']}",
+                    is_spend=not matched_rule["auto_ignore"]
+                )
+            else:
+                if bill_file_id:
+                    tmp_img = download_and_resize_bill(drive, bill_file_id)
+                extracted = analyze_with_ollama(raw_sms, sms_amount, user_note, tmp_img)
+
+            # Amount verification check
+            if extracted.bill_total is not None:
+                diff = abs(extracted.bill_total - sms_amount)
+                parse_check = "OK" if diff <= 1.0 else "MISMATCH"
+            elif user_note:
+                parse_check = "OK (From Note)"
+            else:
+                parse_check = "OK (SMS Only)"
+
+            # Organize processed bill image into /Bills/YYYY-MM/
+            if bill_file_id:
+                archive_bill_in_drive(drive, bill_file_id, row[1], sms_amount, extracted.merchant)
+
+            ws.update(
+                f"J{sheet_row}:Q{sheet_row}",
+                [[
+                    extracted.merchant,
+                    extracted.bill_total if extracted.bill_total is not None else "",
+                    extracted.category,
+                    extracted.summary,
+                    "TRUE" if extracted.is_spend else "FALSE",
+                    parse_check,
+                    "PENDING_APPROVAL",
+                    ""
+                ]]
+            )
+            processed_count += 1
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Parsed ₹{sms_amount} -> {extracted.merchant} ({extracted.category})")
+
+        except Exception as exc:
+            print(f"Error on row {sheet_row}: {exc}")
+            ws.update(f"P{sheet_row}:Q{sheet_row}", [["READY_FOR_AI", ""]])
+        finally:
+            if tmp_img and os.path.exists(tmp_img):
+                os.remove(tmp_img)
+
+    # If the PC just drained an offline backlog, notify Telegram for immediate 1-click review
+    if processed_count > 0:
+        try:
+            requests.post(
+                APPS_SCRIPT_URL,
+                json={"source": "pc_worker", "action": "trigger_checklist", "secret": SMS_SECRET},
+                timeout=15
+            )
+        except Exception as exc:
+            print(f"Checklist ping failed (will still fire at 11 PM): {exc}")
+
+if __name__ == "__main__":
+    print(f"Expense Worker started using Ollama ({OLLAMA_MODEL}). Polling every {POLL_INTERVAL_SECONDS}s...")
+    while True:
+        try:
+            process_queue_once()
+        except Exception as e:
+            print(f"Loop error (will retry): {e}")
+        time.sleep(POLL_INTERVAL_SECONDS)
+
+```
+
+*(Note on `think=False`: Ollama supports disabling thinking traces per request so structured JSON lands cleanly in `message.content` instead of being swallowed by reasoning output.)*
+
+---
+
+## Step 6: Auto-Start on Windows Boot (Silent Background Runner)
+
+So the worker automatically catches up on unprocessed bills every time you switch on your laptop:
+
+1. Create a small launcher `C:\ExpenseWorker\run_worker.bat`:
+```bat
+@echo off
+timeout /t 20 /nobreak >nul
+C:\ExpenseWorker\.venv\Scripts\pythonw.exe C:\ExpenseWorker\worker.py
+
+```
+
+
+*(Using `pythonw.exe` runs it silently without a console window; the 20-second delay ensures Wi-Fi and Ollama have started.)*
+2. Open **Task Scheduler** → **Create Task**:
+* **General:** Name it `ExpenseTrackerWorker`, select *Run whether user is logged on or not* (or *Run only when user is logged on* if you want it tied to your normal session).
+* **Triggers:** New → **At log on** (plus a second trigger **On workstation unlock** if you mostly use Sleep/Hibernate instead of full shutdowns).
+* **Actions:** Start a program → `C:\ExpenseWorker\run_worker.bat`.
+* **Conditions:** Uncheck *Start the task only if the computer is on AC power* so it still drains the queue on battery.
+* **Settings:** Check *If the task is already running, do not start a new instance*.
+
+
+
+---
+
+## Quick Verification Checklist
+
+1. **Test SMS-to-Telegram (PC OFF):** Turn off or don't start `worker.py` yet. Send a mock bank SMS or POST to your Apps Script URL → confirm the row lands in `Inbox_Queue` as `WAITING_INPUT` and Telegram asks for a bill photo or note.
+2. **Test Both Input Modes:** Reply to one alert with a bill photo (confirm it appears inside Google Drive `/Bills/Inbox/`) and reply to a second alert with `"auto from Velachery to Guindy"`.
+3. **Test Offline Catch-Up:** Run `python C:\ExpenseWorker\worker.py` → confirm Ollama parses both rows on your RTX 4050, moves the photo to `/Bills/2026-11/`, marks them `PENDING_APPROVAL`, and pings Telegram with the 1-click `[✅ Add Spend]` / `[🚫 Not a Spend]` buttons.
+4. **Test 1-Click Approval:** Tap `[✅ Add Spend]` in Telegram and verify the clean entry appears in `Approved_Expenses`.
