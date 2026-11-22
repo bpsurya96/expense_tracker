@@ -83,15 +83,29 @@ class SyncService:
                 pass
 
             txn_date = sms_ts[:10] if sms_ts else datetime.now().strftime("%Y-%m-%d")
-            is_spend = str(row.get("ai_is_spend", "TRUE")).upper() != "FALSE"
+            raw_is_spend = str(row.get("ai_is_spend", "TRUE")).upper() != "FALSE"
+            # If status is APPROVED, it has been confirmed as a spend. If IGNORED, not a spend.
+            if status == "APPROVED":
+                is_spend_val = 1
+            elif status == "IGNORED":
+                is_spend_val = 0
+            else:
+                is_spend_val = 1 if raw_is_spend else 0
 
             # Check existing SQLite state
             existing = self.txn_repo.get_by_id(txn_id)
 
             # Reconcile status changes (e.g. from Telegram approval)
+            final_amount_to_save = sms_amount
             if existing:
                 prev_status = existing.get("status")
-                if status in ["APPROVED", "IGNORED"] and prev_status != status:
+                if prev_status == "APPROVED":
+                    status = "APPROVED"
+                    is_spend_val = 1
+                    # Preserve authoritative approved amount
+                    if existing.get("final_amount") is not None and existing.get("final_amount") > 0:
+                        final_amount_to_save = existing.get("final_amount")
+                elif status in ["APPROVED", "IGNORED"] and prev_status != status:
                     self.audit_repo.log_approval(
                         txn_id=txn_id,
                         previous_status=prev_status,
@@ -105,6 +119,8 @@ class SyncService:
                         status="SUCCESS",
                         txn_id=txn_id
                     )
+            elif status == "APPROVED" and bill_amount:
+                final_amount_to_save = bill_amount
 
             # Ingest / Upsert into SQLite
             self.txn_repo.upsert({
@@ -114,7 +130,7 @@ class SyncService:
                 "raw_sms": row.get("raw_sms", ""),
                 "payment_mode": row.get("payment_mode", "UPI"),
                 "sms_amount": sms_amount,
-                "final_amount": bill_amount if (status == "APPROVED" and bill_amount) else sms_amount,
+                "final_amount": final_amount_to_save,
                 "merchant": row.get("ai_merchant", ""),
                 "bill_amount": bill_amount,
                 "category": row.get("ai_category", ""),
@@ -122,7 +138,7 @@ class SyncService:
                 "user_note": row.get("user_note", ""),
                 "bill_file_id": row.get("bill_file_id", ""),
                 "bill_link": row.get("bill_drive_url", ""),
-                "is_spend": 1 if is_spend else 0,
+                "is_spend": is_spend_val,
                 "parse_check": row.get("parse_check", "OK"),
                 "status": status,
                 "telegram_msg_id": row.get("telegram_msg_id", ""),
@@ -183,3 +199,89 @@ class SyncService:
                 ""  # Clear locked_at
             ]]
         )
+
+    def sync_approved_from_sheet(self, wb: gspread.Spreadsheet) -> int:
+        """
+        Synchronizes the authoritative 'Approved' ledger sheet with SQLite.
+        Preserves user-approved amounts as final_amount without allowing
+        overwrites from SMS amounts.
+        """
+        ws = self.sheets_svc.get_approved_sheet(wb)
+        all_vals = ws.get_all_values()
+        if len(all_vals) <= 1:
+            return 0
+
+        header = [h.strip().lower() for h in all_vals[0]]
+        approved_count = 0
+
+        for r in all_vals[1:]:
+            if len(r) < len(header):
+                r += [""] * (len(header) - len(r))
+            row = dict(zip(header, r))
+            txn_id = row.get("txn_id", "").strip()
+            if not txn_id:
+                continue
+
+            final_amt = 0.0
+            try:
+                amt_str = str(row.get("amount", "")).replace(",", "").strip()
+                if amt_str:
+                    final_amt = float(amt_str)
+            except ValueError:
+                pass
+
+            txn_date = row.get("date", "").strip()
+            if not txn_date:
+                txn_date = datetime.now().strftime("%Y-%m-%d")
+
+            self.txn_repo.upsert({
+                "txn_id": txn_id,
+                "transaction_date": txn_date,
+                "payment_mode": row.get("payment_mode", "UPI"),
+                "final_amount": final_amt,
+                "merchant": row.get("merchant", "Unknown"),
+                "category": row.get("category", "Misc"),
+                "description": row.get("description", ""),
+                "bill_link": row.get("bill_link", ""),
+                "status": "APPROVED",
+                "is_spend": 1,
+                "approved_at": row.get("approved_at", datetime.now(timezone.utc).isoformat()),
+                "spreadsheet_id": wb.id,
+                "month_key": txn_date[:7]
+            })
+            approved_count += 1
+
+        return approved_count
+
+    def sync_all(self, wb: Optional[gspread.Spreadsheet] = None) -> Dict[str, Any]:
+        """
+        Full synchronization routine:
+        1. Syncs 'Approved' ledger first so approvals and final amounts are locked.
+        2. Syncs 'Inbox Queue' and identifies items needing AI extraction.
+        """
+        if wb is None:
+            wb = self.sheets_svc.get_spreadsheet()
+
+        approved_count = self.sync_approved_from_sheet(wb)
+        items_needing_ai = self.sync_inbox_from_sheet(wb)
+
+        return {
+            "spreadsheet_id": wb.id,
+            "approved_synced": approved_count,
+            "items_needing_ai_count": len(items_needing_ai),
+            "items_needing_ai": items_needing_ai
+        }
+
+    def close(self):
+        """Closes underlying SQLite connection."""
+        if hasattr(self, "conn") and self.conn:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()

@@ -13,18 +13,20 @@
 //   2. Run create11PMTrigger() once to schedule the daily checklist.
 // ============================================================================
 
-// === CONFIGURATION (Script Properties with Safe Fallbacks) ===
+// === CONFIGURATION (Script Properties Only - Safe & Production Ready) ===
 function getAppConfig() {
   const props = PropertiesService.getScriptProperties();
-  return {
-    BOT_TOKEN: props.getProperty("BOT_TOKEN") || "9009972039:AAGDofQUzmA18HK6ZvLnEpEjRCvpcr5qjjM",
-    CHAT_ID: props.getProperty("CHAT_ID") || "755598262",
-    SMS_SECRET: props.getProperty("SMS_SECRET") || "exp_sec_9f7a2d8b4c1e0a",
-    SHEET_ID: props.getProperty("SHEET_ID") || "1ByFJ9kqETVFrJiLktHx9H1ztC26UvZjXey8HIufZ4nQ",
-    BILLS_INBOX_FOLDER_ID: props.getProperty("BILLS_INBOX_FOLDER_ID") || "1-frXZkvtBodGGORRklNSNvMQ4HMgk4LC",
-    INBOX_SHEET_NAME: "Inbox Queue",
-    APPROVED_SHEET_NAME: "Approved"
+  const cfg = {
+    BOT_TOKEN: props.getProperty("BOT_TOKEN") || "",
+    CHAT_ID: props.getProperty("CHAT_ID") || "",
+    SMS_SECRET: props.getProperty("SMS_SECRET") || "",
+    SHEET_ID: props.getProperty("SHEET_ID") || "",
+    BILLS_INBOX_FOLDER_ID: props.getProperty("BILLS_INBOX_FOLDER_ID") || "",
+    WEBAPP_URL: props.getProperty("WEBAPP_URL") || "",
+    INBOX_SHEET_NAME: props.getProperty("INBOX_SHEET_NAME") || "Inbox Queue",
+    APPROVED_SHEET_NAME: props.getProperty("APPROVED_SHEET_NAME") || "Approved"
   };
+  return cfg;
 }
 
 const CONFIG = getAppConfig();
@@ -101,6 +103,14 @@ function doPost(e) {
         "year", "month", "week", "day_of_week"
       ]);
       return jsonResp({ ok: true, sheet_id: newSs.getId(), url: newSs.getUrl() });
+    }
+
+    // 2e. Update Active Spreadsheet ID requested by Python Monthly Rollover Service
+    if (data.source === "pc_worker" && data.action === "update_active_sheet_id") {
+      if (data.secret !== cfg.SMS_SECRET) return jsonResp({ error: "unauthorized" });
+      if (!data.sheet_id) return jsonResp({ ok: false, error: "Missing sheet_id" });
+      PropertiesService.getScriptProperties().setProperty("SHEET_ID", data.sheet_id);
+      return jsonResp({ ok: true, active_sheet_id: data.sheet_id });
     }
 
     // 3. Telegram 1-Click Inline Button Callback
@@ -501,11 +511,34 @@ function authorizeDriveAccess() {
   Logger.log("✅ Drive authorized successfully! Folder: " + folder.getName());
 }
 
-function setTelegramWebhook() {
+function setTelegramWebhook(customUrl) {
   const cfg = getAppConfig();
-  const webAppUrl = "https://script.google.com/macros/s/AKfycbxWlsW0JbbHiyEl0VVRTosAobl1s0U-qMAtEmcBjqEdERBMxA6Djw_IkoQVRLv1D_Ir8Q/exec";
+  const webAppUrl = customUrl || cfg.WEBAPP_URL || PropertiesService.getScriptProperties().getProperty("WEBAPP_URL");
+  if (!webAppUrl) {
+    Logger.log("❌ Error: No Web App URL provided. Please pass customUrl or set WEBAPP_URL in Script Properties.");
+    return { ok: false, error: "Missing WEBAPP_URL" };
+  }
   const res = tgApi("setWebhook", { url: webAppUrl }, cfg);
   Logger.log(JSON.stringify(res));
+  return res;
+}
+
+/**
+ * Convenience helper to set all script properties securely from the Apps Script editor.
+ * Replace placeholders with your values before running once, then clear or delete this function.
+ */
+function initializeScriptProperties() {
+  PropertiesService.getScriptProperties().setProperties({
+    BOT_TOKEN: "your_telegram_bot_token_here",
+    CHAT_ID: "your_telegram_chat_id_here",
+    SMS_SECRET: "your_sms_secret_here",
+    SHEET_ID: "your_google_sheet_id_here",
+    BILLS_INBOX_FOLDER_ID: "your_drive_inbox_folder_id_here",
+    WEBAPP_URL: "your_web_app_url_here",
+    INBOX_SHEET_NAME: "Inbox Queue",
+    APPROVED_SHEET_NAME: "Approved"
+  });
+  Logger.log("✅ Script properties initialized with placeholders. Update with actual values in Project Settings.");
 }
 
 function create11PMTrigger() {

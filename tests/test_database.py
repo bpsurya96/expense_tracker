@@ -32,9 +32,9 @@ class TestDatabase(unittest.TestCase):
 
     def test_schema_migrations(self):
         cur = self.conn.cursor()
-        cur.execute("SELECT version, name FROM schema_migrations;")
+        cur.execute("SELECT version, name FROM schema_migrations ORDER BY version ASC;")
         migrations = cur.fetchall()
-        self.assertEqual(len(migrations), 1)
+        self.assertGreaterEqual(len(migrations), 1)
         self.assertEqual(migrations[0]["version"], 1)
 
     def test_transaction_crud(self):

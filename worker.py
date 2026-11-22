@@ -108,12 +108,12 @@ SCOPES = [
 ]
 
 def get_clients():
-    """Return (gspread Workbook, Drive v3 service)."""
+    """Return (gspread Workbook, Drive v3 service) using authoritative active sheet."""
     creds = Credentials.from_service_account_file(SERVICE_ACCOUNT_FILE, scopes=SCOPES)
     gc = gspread.authorize(creds)
     drive = build("drive", "v3", credentials=creds)
     sheets_svc = GoogleSheetsService(SERVICE_ACCOUNT_FILE)
-    wb = sheets_svc.get_spreadsheet(SHEET_ID)
+    wb = sheets_svc.get_spreadsheet()
     return wb, drive
 
 # ── Category Rules (Loaded from SQLite) ────────────────────────────────────
@@ -255,6 +255,12 @@ def process_queue_once():
     """One pass over Inbox Queue: ingest into SQLite, run AI for pending items, write results."""
     init_db(DB_PATH)
     conn = get_db_connection(DB_PATH)
+    try:
+        _process_queue_internal(conn)
+    finally:
+        conn.close()
+
+def _process_queue_internal(conn):
     txn_repo = TransactionRepository(conn)
     item_repo = BillItemRepository(conn)
     ext_repo = ExtractionRepository(conn)
@@ -270,7 +276,6 @@ def process_queue_once():
     target_items = sync_svc.sync_inbox_from_sheet(wb)
 
     if not target_items:
-        conn.close()
         return
 
     # 2. If processing a backlog (> 1 item), ping Telegram
@@ -466,8 +471,6 @@ def process_queue_once():
             )
         except Exception as exc:
             print(f"Checklist ping failed (will still fire at 11 PM): {exc}")
-
-    conn.close()
 
 # ── Entry Point ─────────────────────────────────────────────────────────────
 if __name__ == "__main__":

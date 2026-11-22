@@ -1,14 +1,17 @@
 # Secrets
 service_account.json
 .env
+.env.local
 
 # Python
 .venv/
 __pycache__/
 *.pyc
 
-# Logs
+# Logs & Locks
 *.log
+*.lock
+data/*.lock
 
 # Database
 data/*.db

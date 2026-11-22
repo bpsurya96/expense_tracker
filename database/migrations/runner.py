@@ -7,8 +7,27 @@ import sqlite3
 from datetime import datetime, timezone
 from database.schema import SCHEMA_SQL
 
+def migration_002_monthly_history_details(conn: sqlite3.Connection):
+    """Adds sqlite_backup_path, pending_copied_count, error_details, is_active to monthly_sheet_history safely."""
+    cur = conn.cursor()
+    cur.execute("PRAGMA table_info(monthly_sheet_history);")
+    existing_cols = {row[1] for row in cur.fetchall()}
+
+    columns_to_add = [
+        ("sqlite_backup_path", "TEXT"),
+        ("pending_copied_count", "INTEGER DEFAULT 0"),
+        ("error_details", "TEXT"),
+        ("is_active", "INTEGER DEFAULT 0"),
+    ]
+
+    for col_name, col_type in columns_to_add:
+        if col_name not in existing_cols:
+            cur.execute(f"ALTER TABLE monthly_sheet_history ADD COLUMN {col_name} {col_type};")
+    conn.commit()
+
 MIGRATIONS = [
     (1, "001_initial_schema", SCHEMA_SQL),
+    (2, "002_monthly_history_details", migration_002_monthly_history_details),
 ]
 
 def run_migrations(db_path: str):
@@ -35,7 +54,10 @@ def run_migrations(db_path: str):
         for version, name, script in MIGRATIONS:
             if version not in applied_versions:
                 print(f"Applying migration {version}: {name}...")
-                cursor.executescript(script)
+                if callable(script):
+                    script(conn)
+                else:
+                    cursor.executescript(script)
                 cursor.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?);",
                     (version, name, datetime.now(timezone.utc).isoformat())

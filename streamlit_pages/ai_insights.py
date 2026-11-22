@@ -85,57 +85,112 @@ def render_ai_insights_page():
 
                 df_res = res["df"]
                 chart_rec = res.get("chart_rec", {})
+                feedback = res.get("feedback", {})
+                case = feedback.get("case")
 
-                # Visualizations
-                view_mode = "Auto"
-                if not df_res.empty:
-                    chart_type = chart_rec.get("type", "table")
-                    
-                    # Chart Tab vs Table Tab
-                    sub_chart, sub_table = st.tabs(["📊 Visualization", "📋 Data Table"])
-                    with sub_chart:
-                        if chart_type == "bar":
-                            fig = px.bar(
-                                df_res,
-                                x=chart_rec.get("x"),
-                                y=chart_rec.get("y"),
-                                title=chart_rec.get("title", "Spending Breakdown"),
-                                color=chart_rec.get("y"),
-                                color_continuous_scale=["#fed7aa", "#ea580c", "#9a3412"]
-                            )
-                            fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
-                            st.plotly_chart(fig, use_container_width=True)
-                        elif chart_type == "line":
-                            fig = px.line(
-                                df_res,
-                                x=chart_rec.get("x"),
-                                y=chart_rec.get("y"),
-                                title=chart_rec.get("title", "Spend Trend"),
-                                markers=True,
-                                color_discrete_sequence=["#c26d3d"]
-                            )
-                            fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
-                            st.plotly_chart(fig, use_container_width=True)
-                        elif chart_type == "pie":
-                            fig = px.pie(
-                                df_res,
-                                names=chart_rec.get("names"),
-                                values=chart_rec.get("values"),
-                                title=chart_rec.get("title", "Distribution"),
-                                hole=0.45,
-                                color_discrete_sequence=["#c26d3d", "#f59e0b", "#10b981", "#3b82f6", "#8b5cf6"]
-                            )
-                            fig.update_layout(paper_bgcolor="rgba(0,0,0,0)")
-                            st.plotly_chart(fig, use_container_width=True)
-                        elif chart_type == "metric":
-                            col_name = chart_rec.get("col")
-                            val = df_res.iloc[0][col_name]
-                            st.metric(label=col_name.replace("_", " ").title(), value=f"₹{val:,.2f}" if isinstance(val, (int, float)) else str(val))
-                        else:
-                            st.dataframe(df_res, use_container_width=True)
+                # Handle Case A: No matching transactions
+                if case == "CASE_A_NO_MATCHES":
+                    st.info(f"ℹ️ {feedback.get('message', 'No matching transactions found.')}")
+                    if feedback.get("alternate_suggestion"):
+                        st.markdown(f"**💡 Other Activity Found:**\n\n{feedback['alternate_suggestion']}")
 
-                    with sub_table:
+                # Handle Case B: Matches found but amounts are NULL
+                elif case == "CASE_B_NULL_AMOUNTS":
+                    st.warning(f"⚠️ {feedback.get('message', 'Matching transactions found, but final amounts are missing.')}")
+                    if not df_res.empty:
                         st.dataframe(df_res, use_container_width=True)
+
+                # Handle Case C: Valid matching spend
+                elif case == "CASE_C_VALID_SPEND":
+                    c_m1, c_m2, c_m3 = st.columns([2, 1, 1])
+                    with c_m1:
+                        st.metric(
+                            label=f"💰 Total Spend: {feedback.get('merchant', '')}",
+                            value=f"₹{feedback.get('total_spent', 0):,.2f}"
+                        )
+                    with c_m2:
+                        st.metric(label="Transactions", value=f"{feedback.get('match_count', 0)} approved")
+                    with c_m3:
+                        st.metric(label="Date Period", value=feedback.get('date_label', 'Today'))
+
+                    st.markdown(f"**Ledger Summary:** *{feedback.get('message', '')}*")
+
+                    # Fetch and display the itemized transactions for this merchant/date
+                    try:
+                        conn_drill = get_db_connection(DB_PATH)
+                        cur_drill = conn_drill.cursor()
+                        cur_drill.execute("""
+                            SELECT
+                                txn_id,
+                                COALESCE(transaction_date, SUBSTR(sms_timestamp, 1, 10)) as date,
+                                merchant,
+                                category,
+                                final_amount as amount,
+                                description,
+                                payment_mode
+                            FROM transactions
+                            WHERE (merchant COLLATE NOCASE = :m OR merchant LIKE :m_like)
+                              AND status = 'APPROVED'
+                              AND is_spend = 1
+                            ORDER BY date DESC LIMIT 10
+                        """, {"m": feedback.get("merchant", ""), "m_like": f"%{feedback.get('merchant', '')}%"})
+                        drill_rows = [dict(r) for r in cur_drill.fetchall()]
+                        conn_drill.close()
+                        if drill_rows:
+                            with st.expander(f"📑 View Transaction Records for {feedback.get('merchant')}", expanded=True):
+                                st.dataframe(pd.DataFrame(drill_rows), use_container_width=True)
+                    except Exception as drill_err:
+                        print(f"Drill-down note: {drill_err}")
+
+                # General Table or Chart Visualizations
+                else:
+                    if not df_res.empty:
+                        chart_type = chart_rec.get("type", "table")
+                        sub_chart, sub_table = st.tabs(["📊 Visualization", "📋 Data Table"])
+                        with sub_chart:
+                            if chart_type == "bar":
+                                fig = px.bar(
+                                    df_res,
+                                    x=chart_rec.get("x"),
+                                    y=chart_rec.get("y"),
+                                    title=chart_rec.get("title", "Spending Breakdown"),
+                                    color=chart_rec.get("y"),
+                                    color_continuous_scale=["#fed7aa", "#ea580c", "#9a3412"]
+                                )
+                                fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+                                st.plotly_chart(fig, use_container_width=True)
+                            elif chart_type == "line":
+                                fig = px.line(
+                                    df_res,
+                                    x=chart_rec.get("x"),
+                                    y=chart_rec.get("y"),
+                                    title=chart_rec.get("title", "Spend Trend"),
+                                    markers=True,
+                                    color_discrete_sequence=["#c26d3d"]
+                                )
+                                fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+                                st.plotly_chart(fig, use_container_width=True)
+                            elif chart_type == "pie":
+                                fig = px.pie(
+                                    df_res,
+                                    names=chart_rec.get("names"),
+                                    values=chart_rec.get("values"),
+                                    title=chart_rec.get("title", "Distribution"),
+                                    hole=0.45,
+                                    color_discrete_sequence=["#c26d3d", "#f59e0b", "#10b981", "#3b82f6", "#8b5cf6"]
+                                )
+                                fig.update_layout(paper_bgcolor="rgba(0,0,0,0)")
+                                st.plotly_chart(fig, use_container_width=True)
+                            elif chart_type == "metric":
+                                col_name = chart_rec.get("col")
+                                val = df_res.iloc[0][col_name]
+                                val_str = f"₹{val:,.2f}" if isinstance(val, (int, float)) and not pd.isna(val) else str(val)
+                                st.metric(label=col_name.replace("_", " ").title(), value=val_str)
+                            else:
+                                st.dataframe(df_res, use_container_width=True)
+
+                        with sub_table:
+                            st.dataframe(df_res, use_container_width=True)
             else:
                 st.error(f"Query Error ({res['status']}): {res.get('error', 'Execution failed')}")
                 if res.get("generated_sql"):

@@ -403,9 +403,11 @@ def load_data():
 
     # Fallback to Google Sheets if database has not been populated yet
     try:
+        from services.active_sheet_manager import ActiveSpreadsheetManager
+        active_sheet_id = ActiveSpreadsheetManager(DB_PATH).get_active_sheet_id()
         creds = Credentials.from_service_account_file(SERVICE_ACCOUNT_FILE, scopes=SCOPES)
         gc = gspread.authorize(creds)
-        wb = gc.open_by_key(SHEET_ID)
+        wb = gc.open_by_key(active_sheet_id)
         sheets_svc = GoogleSheetsService(SERVICE_ACCOUNT_FILE)
         ws_exp = sheets_svc.get_approved_sheet(wb)
         df_exp = pd.DataFrame(ws_exp.get_all_records())
