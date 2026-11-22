@@ -1,0 +1,18 @@
+[Unit]
+Description=Expense Tracker Worker (Ollama AI)
+After=network.target ollama.service
+Wants=ollama.service
+
+[Service]
+Type=simple
+User=bpsurya96
+WorkingDirectory=/home/bpsurya96/projects/Expense_tracker
+ExecStart=/home/bpsurya96/projects/Expense_tracker/.venv/bin/python3 /home/bpsurya96/projects/Expense_tracker/worker.py
+Restart=on-failure
+RestartSec=30
+StandardOutput=append:/home/bpsurya96/projects/Expense_tracker/worker.log
+StandardError=append:/home/bpsurya96/projects/Expense_tracker/worker.log
+
+[Install]
+WantedBy=multi-user.target
+
