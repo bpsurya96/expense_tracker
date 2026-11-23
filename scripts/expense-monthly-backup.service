@@ -1,0 +1,12 @@
+[Unit]
+Description=Expense Tracker Automated Monthly Backup & Archival
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=bpsurya96
+WorkingDirectory=/home/bpsurya96/projects/Expense_tracker
+ExecStart=/home/bpsurya96/projects/Expense_tracker/.venv/bin/python3 /home/bpsurya96/projects/Expense_tracker/scripts/monthly_backup_cli.py --auto
+StandardOutput=append:/home/bpsurya96/projects/Expense_tracker/data/backups/backup.log
+StandardError=append:/home/bpsurya96/projects/Expense_tracker/data/backups/backup.log

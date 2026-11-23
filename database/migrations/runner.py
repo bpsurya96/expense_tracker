@@ -25,9 +25,28 @@ def migration_002_monthly_history_details(conn: sqlite3.Connection):
             cur.execute(f"ALTER TABLE monthly_sheet_history ADD COLUMN {col_name} {col_type};")
     conn.commit()
 
+def migration_003_backup_drive_and_bills(conn: sqlite3.Connection):
+    """Adds bills_backup_path, bills_backup_drive_id, sqlite_backup_drive_id, backup_manifest to monthly_sheet_history safely."""
+    cur = conn.cursor()
+    cur.execute("PRAGMA table_info(monthly_sheet_history);")
+    existing_cols = {row[1] for row in cur.fetchall()}
+
+    columns_to_add = [
+        ("bills_backup_path", "TEXT"),
+        ("bills_backup_drive_id", "TEXT"),
+        ("sqlite_backup_drive_id", "TEXT"),
+        ("backup_manifest", "TEXT"),
+    ]
+
+    for col_name, col_type in columns_to_add:
+        if col_name not in existing_cols:
+            cur.execute(f"ALTER TABLE monthly_sheet_history ADD COLUMN {col_name} {col_type};")
+    conn.commit()
+
 MIGRATIONS = [
     (1, "001_initial_schema", SCHEMA_SQL),
     (2, "002_monthly_history_details", migration_002_monthly_history_details),
+    (3, "003_backup_drive_and_bills", migration_003_backup_drive_and_bills),
 ]
 
 def run_migrations(db_path: str):

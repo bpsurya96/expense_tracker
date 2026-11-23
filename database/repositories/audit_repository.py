@@ -109,31 +109,73 @@ class AuditRepository:
         pending_copied_count: int = 0,
         error_details: Optional[str] = None,
         is_active: int = 0,
-        completed_at: Optional[str] = None
+        completed_at: Optional[str] = None,
+        bills_backup_path: Optional[str] = None,
+        bills_backup_drive_id: Optional[str] = None,
+        sqlite_backup_drive_id: Optional[str] = None,
+        backup_manifest: Optional[str] = None
     ) -> int:
         cur = self.conn.cursor()
         now_iso = datetime.now(timezone.utc).isoformat()
-        cur.execute("""
-            INSERT INTO monthly_sheet_history (
-                month_key, active_spreadsheet_id, backup_spreadsheet_id, new_spreadsheet_id,
-                sqlite_backup_path, pending_copied_count, error_details, is_active,
-                rollover_status, created_at, completed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(month_key) DO UPDATE SET
-                active_spreadsheet_id=excluded.active_spreadsheet_id,
-                backup_spreadsheet_id=excluded.backup_spreadsheet_id,
-                new_spreadsheet_id=excluded.new_spreadsheet_id,
-                sqlite_backup_path=COALESCE(excluded.sqlite_backup_path, monthly_sheet_history.sqlite_backup_path),
-                pending_copied_count=excluded.pending_copied_count,
-                error_details=excluded.error_details,
-                is_active=excluded.is_active,
-                rollover_status=excluded.rollover_status,
-                completed_at=excluded.completed_at
-        """, (
+        
+        # Check available columns in monthly_sheet_history
+        cur.execute("PRAGMA table_info(monthly_sheet_history);")
+        cols = {row[1] for row in cur.fetchall()}
+        
+        insert_cols = [
+            "month_key", "active_spreadsheet_id", "backup_spreadsheet_id", "new_spreadsheet_id",
+            "sqlite_backup_path", "pending_copied_count", "error_details", "is_active",
+            "rollover_status", "created_at", "completed_at"
+        ]
+        insert_vals = [
             month_key, active_spreadsheet_id, backup_spreadsheet_id, new_spreadsheet_id,
             sqlite_backup_path, pending_copied_count, error_details, is_active,
             rollover_status, now_iso, completed_at
-        ))
+        ]
+
+        if "bills_backup_path" in cols:
+            insert_cols.append("bills_backup_path")
+            insert_vals.append(bills_backup_path)
+        if "bills_backup_drive_id" in cols:
+            insert_cols.append("bills_backup_drive_id")
+            insert_vals.append(bills_backup_drive_id)
+        if "sqlite_backup_drive_id" in cols:
+            insert_cols.append("sqlite_backup_drive_id")
+            insert_vals.append(sqlite_backup_drive_id)
+        if "backup_manifest" in cols:
+            insert_cols.append("backup_manifest")
+            insert_vals.append(backup_manifest)
+
+        cols_str = ", ".join(insert_cols)
+        placeholders = ", ".join(["?" for _ in insert_cols])
+
+        update_clauses = [
+            "active_spreadsheet_id=excluded.active_spreadsheet_id",
+            "backup_spreadsheet_id=excluded.backup_spreadsheet_id",
+            "new_spreadsheet_id=excluded.new_spreadsheet_id",
+            "sqlite_backup_path=COALESCE(excluded.sqlite_backup_path, monthly_sheet_history.sqlite_backup_path)",
+            "pending_copied_count=excluded.pending_copied_count",
+            "error_details=excluded.error_details",
+            "is_active=excluded.is_active",
+            "rollover_status=excluded.rollover_status",
+            "completed_at=excluded.completed_at"
+        ]
+        if "bills_backup_path" in cols:
+            update_clauses.append("bills_backup_path=COALESCE(excluded.bills_backup_path, monthly_sheet_history.bills_backup_path)")
+        if "bills_backup_drive_id" in cols:
+            update_clauses.append("bills_backup_drive_id=COALESCE(excluded.bills_backup_drive_id, monthly_sheet_history.bills_backup_drive_id)")
+        if "sqlite_backup_drive_id" in cols:
+            update_clauses.append("sqlite_backup_drive_id=COALESCE(excluded.sqlite_backup_drive_id, monthly_sheet_history.sqlite_backup_drive_id)")
+        if "backup_manifest" in cols:
+            update_clauses.append("backup_manifest=COALESCE(excluded.backup_manifest, monthly_sheet_history.backup_manifest)")
+
+        sql = f"""
+            INSERT INTO monthly_sheet_history ({cols_str})
+            VALUES ({placeholders})
+            ON CONFLICT(month_key) DO UPDATE SET
+                {', '.join(update_clauses)}
+        """
+        cur.execute(sql, insert_vals)
         self.conn.commit()
         return cur.lastrowid
 

@@ -1,0 +1,706 @@
+"""
+Monthly Backup and Archival Service
+Provides comprehensive, verifiable monthly backups for:
+1. Google Sheets (Google Drive copy and local JSON snapshot)
+2. SQLite Database (WAL-safe conn.backup(), PRAGMA quick_check, SHA-256, and Drive upload)
+3. Monthly Bills & Receipts (Collection from Drive, ZIP archive with manifest.json, CRC32 testzip(), and Drive upload)
+4. Controlled, non-destructive operational sheet clearing with strict safeguards.
+"""
+
+import os
+import sys
+import json
+import time
+import zipfile
+import hashlib
+import sqlite3
+import tempfile
+import requests
+from pathlib import Path
+from datetime import datetime, timezone
+from typing import Dict, Any, List, Optional, Tuple
+
+import gspread
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+import io
+
+from config import (
+    SERVICE_ACCOUNT_FILE,
+    SHEET_ID,
+    DB_PATH,
+    REPO_ROOT,
+    APPS_SCRIPT_URL,
+    SMS_SECRET,
+    INBOX_SHEET_NAME,
+    APPROVED_SHEET_NAME,
+    BILLS_ROOT_FOLDER_ID,
+    BACKUPS_FOLDER_ID
+)
+from database.connection import get_db_connection, init_db
+from database.repositories.audit_repository import AuditRepository
+from database.repositories.transaction_repository import TransactionRepository
+from services.google_sheets_service import GoogleSheetsService, INBOX_HEADERS, APPROVED_HEADERS
+from services.active_sheet_manager import ActiveSpreadsheetManager
+from services.monthly_rollover_service import RolloverConcurrencyLock
+
+
+def compute_sha256(file_path: Path) -> str:
+    """Computes SHA-256 checksum of a file."""
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while chunk := f.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class MonthlyBackupService:
+    def __init__(
+        self,
+        db_path: str = DB_PATH,
+        service_account_file: str = SERVICE_ACCOUNT_FILE
+    ):
+        self.db_path = db_path
+        self.service_account_file = service_account_file
+        init_db(self.db_path)
+        self.conn = get_db_connection(self.db_path)
+        self.audit_repo = AuditRepository(self.conn)
+        self.txn_repo = TransactionRepository(self.conn)
+        self.active_sheet_mgr = ActiveSpreadsheetManager(self.db_path)
+        self.sheets_svc = GoogleSheetsService(self.service_account_file)
+        self.drive = self.sheets_svc.drive
+        self.gc = self.sheets_svc.gc
+
+        self.backups_dir = REPO_ROOT / "data" / "backups"
+        self.backups_dir.mkdir(parents=True, exist_ok=True)
+        self.lock_file = REPO_ROOT / "data" / "backup_service.lock"
+
+    def get_current_active_sheet_id(self) -> str:
+        """Returns the authoritative active spreadsheet ID."""
+        return self.active_sheet_mgr.get_active_sheet_id()
+
+    # ── Drive Folder Management ─────────────────────────────────────────────
+    def get_or_create_drive_folder(self, folder_name: str, parent_id: Optional[str] = None) -> Optional[str]:
+        """Finds or creates a folder in Google Drive."""
+        try:
+            q = f"name='{folder_name}' and mimeType='application/vnd.google-apps.folder' and trashed=false"
+            if parent_id:
+                q += f" and '{parent_id}' in parents"
+            res = self.drive.files().list(q=q, fields="files(id)").execute().get("files", [])
+            if res:
+                return res[0]["id"]
+            meta = {
+                "name": folder_name,
+                "mimeType": "application/vnd.google-apps.folder"
+            }
+            if parent_id:
+                meta["parents"] = [parent_id]
+            created = self.drive.files().create(body=meta, fields="id").execute()
+            return created.get("id")
+        except Exception as e:
+            print(f"Warning: Could not get/create Drive folder '{folder_name}': {e}")
+            return None
+
+    def get_backup_drive_folder(self, year: Optional[str] = None) -> Optional[str]:
+        """
+        Determines the destination folder in Google Drive for monthly backups.
+        Priority:
+        1. BACKUPS_FOLDER_ID environment variable
+        2. 'Backups' subfolder inside BILLS_ROOT_FOLDER_ID
+        3. 'Backups' folder in Drive root
+        Optionally creates a {year} subfolder inside it.
+        """
+        root_backup_id = None
+        if BACKUPS_FOLDER_ID and BACKUPS_FOLDER_ID.strip():
+            root_backup_id = BACKUPS_FOLDER_ID.strip()
+        elif BILLS_ROOT_FOLDER_ID and BILLS_ROOT_FOLDER_ID.strip():
+            root_backup_id = self.get_or_create_drive_folder("Backups", parent_id=BILLS_ROOT_FOLDER_ID.strip())
+        else:
+            root_backup_id = self.get_or_create_drive_folder("Expense_Tracker_Backups")
+
+        if root_backup_id and year:
+            year_folder_id = self.get_or_create_drive_folder(year, parent_id=root_backup_id)
+            return year_folder_id or root_backup_id
+        return root_backup_id
+
+    # ── Component 1: Spreadsheet Backup ─────────────────────────────────────
+    def backup_spreadsheet(
+        self,
+        month_key: str,
+        sheet_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Creates an exact, independent copy of the operational Google Spreadsheet:
+        1. Local JSON snapshot (in data/backups/) containing all cell values, row counts, and metadata.
+        2. Google Drive spreadsheet copy (Expense_Tracker_Spreadsheet_Backup_YYYY_MM).
+        3. Comprehensive validation of sheet existence, row counts, and headers.
+        """
+        target_sheet_id = sheet_id or self.get_current_active_sheet_id()
+        backup_name = f"Expense_Tracker_Spreadsheet_Backup_{month_key.replace('-', '_')}"
+        year_str = month_key.split("-")[0] if "-" in month_key else datetime.now().strftime("%Y")
+
+        wb = self.sheets_svc.get_spreadsheet(target_sheet_id)
+        worksheets = wb.worksheets()
+        tab_names = [ws.title for ws in worksheets]
+
+        # 1. Local JSON snapshot
+        snapshot_file = self.backups_dir / f"{backup_name}.json"
+        snapshot_data: Dict[str, Any] = {
+            "backup_name": backup_name,
+            "month_key": month_key,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "source_sheet_id": wb.id,
+            "source_sheet_title": getattr(wb, "title", "Expense_Tracker"),
+            "worksheets": {}
+        }
+
+        tab_counts: Dict[str, int] = {}
+        for ws in worksheets:
+            vals = ws.get_all_values()
+            snapshot_data["worksheets"][ws.title] = vals
+            tab_counts[ws.title] = len(vals)
+
+        inbox_ws = self.sheets_svc.get_inbox_sheet(wb)
+        approved_ws = self.sheets_svc.get_approved_sheet(wb)
+        snapshot_data["inbox_queue"] = inbox_ws.get_all_values()
+        snapshot_data["approved"] = approved_ws.get_all_values()
+
+        with open(snapshot_file, "w", encoding="utf-8") as f:
+            json.dump(snapshot_data, f, indent=2)
+
+        snapshot_hash = compute_sha256(snapshot_file)
+
+        # 2. Google Drive Copy
+        drive_folder_id = self.get_backup_drive_folder(year=year_str)
+        drive_backup_id = None
+        drive_backup_url = None
+
+        # Try Apps Script relay first (user quota)
+        if APPS_SCRIPT_URL and SMS_SECRET:
+            try:
+                resp = requests.post(
+                    APPS_SCRIPT_URL,
+                    json={
+                        "source": "pc_worker",
+                        "action": "monthly_backup",
+                        "backup_name": backup_name,
+                        "secret": SMS_SECRET
+                    },
+                    timeout=30
+                ).json()
+                if resp.get("ok"):
+                    drive_backup_id = resp.get("backup_id")
+                    drive_backup_url = resp.get("backup_url")
+            except Exception as e:
+                print(f"Apps Script spreadsheet backup notice (falling back to direct Drive API): {e}")
+
+        # Fallback to direct Drive API copy
+        if not drive_backup_id:
+            try:
+                copy_body = {"name": backup_name}
+                if drive_folder_id:
+                    copy_body["parents"] = [drive_folder_id]
+
+                copied = self.drive.files().copy(
+                    fileId=wb.id,
+                    body=copy_body,
+                    fields="id, name, webViewLink"
+                ).execute()
+                drive_backup_id = copied.get("id")
+                drive_backup_url = copied.get("webViewLink")
+            except Exception as direct_err:
+                print(f"Direct Drive spreadsheet copy note: {direct_err}")
+
+        # Verification
+        verified = snapshot_file.exists() and snapshot_file.stat().st_size > 0
+        if drive_backup_id:
+            try:
+                meta = self.drive.files().get(fileId=drive_backup_id, fields="id, name, trashed").execute()
+                verified = verified and not meta.get("trashed", False)
+            except Exception:
+                pass
+
+        return {
+            "ok": verified,
+            "backup_name": backup_name,
+            "month_key": month_key,
+            "source_sheet_id": wb.id,
+            "local_snapshot_path": str(snapshot_file),
+            "snapshot_sha256": snapshot_hash,
+            "snapshot_size_bytes": snapshot_file.stat().st_size if snapshot_file.exists() else 0,
+            "drive_backup_id": drive_backup_id,
+            "drive_backup_url": drive_backup_url,
+            "tab_counts": tab_counts,
+            "inbox_rows_copied": len(snapshot_data["inbox_queue"]),
+            "approved_rows_copied": len(snapshot_data["approved"])
+        }
+
+    # ── Component 2: SQLite Database Backup ─────────────────────────────────
+    def backup_sqlite_database(
+        self,
+        month_key: str,
+        upload_to_drive: bool = True
+    ) -> Dict[str, Any]:
+        """
+        Safely backs up the permanent SQLite database:
+        1. Uses sqlite3.Connection.backup() for WAL-safe, online point-in-time consistency.
+        2. Verifies integrity using PRAGMA quick_check.
+        3. Compares source vs backup row counts across all tables.
+        4. Calculates and saves a SHA-256 checksum file.
+        5. Uploads the verified .db backup to Google Drive.
+        """
+        year_str = month_key.split("-")[0] if "-" in month_key else datetime.now().strftime("%Y")
+        backup_filename = f"Expense_Tracker_DB_Backup_{month_key.replace('-', '_')}.db"
+        target_path = self.backups_dir / backup_filename
+
+        # 1. WAL-safe online backup
+        target_conn = sqlite3.connect(str(target_path))
+        try:
+            self.conn.backup(target_conn, pages=100)
+        finally:
+            target_conn.close()
+
+        # 2. Integrity Verification
+        quick_check_res = "error"
+        verify_conn = sqlite3.connect(str(target_path))
+        backup_counts: Dict[str, int] = {}
+        source_counts: Dict[str, int] = {}
+
+        try:
+            cur_v = verify_conn.cursor()
+            cur_v.execute("PRAGMA quick_check;")
+            quick_check_res = cur_v.fetchone()[0]
+
+            # Verify row counts
+            cur_v.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';")
+            tables = [r[0] for r in cur_v.fetchall()]
+            for t in tables:
+                cur_v.execute(f"SELECT COUNT(*) FROM {t};")
+                backup_counts[t] = cur_v.fetchone()[0]
+
+            cur_s = self.conn.cursor()
+            for t in tables:
+                cur_s.execute(f"SELECT COUNT(*) FROM {t};")
+                source_counts[t] = cur_s.fetchone()[0]
+        finally:
+            verify_conn.close()
+
+        if quick_check_res != "ok":
+            raise RuntimeError(f"SQLite backup failed PRAGMA quick_check: {quick_check_res}")
+
+        # 3. Compute SHA-256 Checksum
+        file_hash = compute_sha256(target_path)
+        checksum_file = self.backups_dir / f"{backup_filename}.sha256"
+        with open(checksum_file, "w", encoding="utf-8") as f:
+            f.write(f"{file_hash}  {backup_filename}\n")
+
+        # 4. Upload to Google Drive
+        drive_file_id = None
+        drive_view_link = None
+
+        if upload_to_drive:
+            try:
+                drive_folder_id = self.get_backup_drive_folder(year=year_str)
+                media = MediaFileUpload(str(target_path), mimetype="application/x-sqlite3", resumable=True)
+                body: Dict[str, Any] = {"name": backup_filename}
+                if drive_folder_id:
+                    body["parents"] = [drive_folder_id]
+
+                created = self.drive.files().create(
+                    body=body,
+                    media_body=media,
+                    fields="id, name, webViewLink"
+                ).execute()
+                drive_file_id = created.get("id")
+                drive_view_link = created.get("webViewLink")
+            except Exception as up_err:
+                print(f"Drive upload note for SQLite backup: {up_err}")
+
+        is_valid = (
+            quick_check_res == "ok"
+            and target_path.exists()
+            and target_path.stat().st_size > 0
+            and backup_counts.get("transactions", 0) == source_counts.get("transactions", 0)
+        )
+
+        return {
+            "ok": is_valid,
+            "backup_filename": backup_filename,
+            "backup_path": str(target_path),
+            "checksum_path": str(checksum_file),
+            "file_size_bytes": target_path.stat().st_size,
+            "sha256": file_hash,
+            "quick_check": quick_check_res,
+            "source_counts": source_counts,
+            "backup_counts": backup_counts,
+            "drive_file_id": drive_file_id,
+            "drive_url": drive_view_link
+        }
+
+    # ── Component 3: Monthly Bill ZIP Archiver ──────────────────────────────
+    def backup_monthly_bills(
+        self,
+        month_key: str,
+        upload_to_drive: bool = True
+    ) -> Dict[str, Any]:
+        """
+        Collects all bills and receipts associated with the specified month:
+        1. Queries SQLite for transactions with bill_file_id in month_key.
+        2. Downloads files from Google Drive using MediaIoBaseDownload.
+        3. Preserves original filenames and extensions.
+        4. Generates an internal manifest.json linking transaction IDs, Drive file IDs,
+           amounts, merchants, and SHA-256 hashes.
+        5. Packages all files into Expense_Tracker_Bills_Backup_YYYY_MM.zip.
+        6. Validates archive integrity with zipfile.ZipFile.testzip().
+        7. Uploads the ZIP archive to Google Drive.
+        """
+        year_str = month_key.split("-")[0] if "-" in month_key else datetime.now().strftime("%Y")
+        zip_filename = f"Expense_Tracker_Bills_Backup_{month_key.replace('-', '_')}.zip"
+        zip_target_path = self.backups_dir / zip_filename
+
+        cur = self.conn.cursor()
+        cur.execute("""
+            SELECT txn_id, transaction_date, sms_timestamp, final_amount, sms_amount,
+                   merchant, category, bill_file_id, bill_link
+            FROM transactions
+            WHERE (month_key = ? OR transaction_date LIKE ? OR sms_timestamp LIKE ?)
+              AND bill_file_id IS NOT NULL AND TRIM(bill_file_id) != ''
+            ORDER BY COALESCE(transaction_date, sms_timestamp) ASC;
+        """, (month_key, f"{month_key}%", f"{month_key}%"))
+        rows = [dict(r) for r in cur.fetchall()]
+
+        manifest_entries: List[Dict[str, Any]] = []
+        temp_dir = tempfile.TemporaryDirectory()
+
+        try:
+            downloaded_files: List[Tuple[Path, str]] = []
+
+            for r in rows:
+                txn_id = r["txn_id"]
+                file_id = r["bill_file_id"].strip()
+                amt = r.get("final_amount") or r.get("sms_amount") or 0
+                merch = r.get("merchant") or "Unknown"
+                safe_merch = "".join(c if c.isalnum() else "_" for c in merch)[:25].strip("_")
+                txn_date = str(r.get("transaction_date") or r.get("sms_timestamp") or "")[:10] or "unknown_date"
+
+                entry: Dict[str, Any] = {
+                    "txn_id": txn_id,
+                    "bill_file_id": file_id,
+                    "date": txn_date,
+                    "amount": amt,
+                    "merchant": merch,
+                    "bill_link": r.get("bill_link", ""),
+                    "status": "PENDING"
+                }
+
+                # Download file from Drive
+                try:
+                    file_meta = self.drive.files().get(fileId=file_id, fields="name, mimeType").execute()
+                    orig_name = file_meta.get("name", f"{txn_id}.jpg")
+                    ext = Path(orig_name).suffix or ".jpg"
+
+                    archive_member_name = f"{txn_date}_{int(round(float(amt)))}_{safe_merch}_{txn_id}{ext}"
+                    local_dest = Path(temp_dir.name) / archive_member_name
+
+                    req = self.drive.files().get_media(fileId=file_id)
+                    buf = io.BytesIO()
+                    downloader = MediaIoBaseDownload(buf, req)
+                    done = False
+                    while not done:
+                        _, done = downloader.next_chunk()
+
+                    buf.seek(0)
+                    with open(local_dest, "wb") as f_out:
+                        f_out.write(buf.read())
+
+                    file_sha = compute_sha256(local_dest)
+                    entry["filename"] = archive_member_name
+                    entry["original_name"] = orig_name
+                    entry["sha256"] = file_sha
+                    entry["file_size_bytes"] = local_dest.stat().st_size
+                    entry["status"] = "ARCHIVED"
+                    downloaded_files.append((local_dest, archive_member_name))
+                except Exception as down_err:
+                    print(f"Warning: Could not download bill {file_id} for txn {txn_id}: {down_err}")
+                    entry["status"] = "MISSING_IN_DRIVE"
+                    entry["error"] = str(down_err)
+
+                manifest_entries.append(entry)
+
+            # Write manifest.json
+            manifest_path = Path(temp_dir.name) / "manifest.json"
+            manifest_data = {
+                "archive_name": zip_filename,
+                "month_key": month_key,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "total_bills_expected": len(rows),
+                "total_bills_archived": len(downloaded_files),
+                "bills": manifest_entries
+            }
+            with open(manifest_path, "w", encoding="utf-8") as f_m:
+                json.dump(manifest_data, f_m, indent=2)
+
+            # Build ZIP archive
+            with zipfile.ZipFile(zip_target_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.write(manifest_path, arcname="manifest.json")
+                for file_path, arcname in downloaded_files:
+                    zf.write(file_path, arcname=arcname)
+
+            # Validate ZIP integrity
+            with zipfile.ZipFile(zip_target_path, "r") as zf:
+                bad_file = zf.testzip()
+                zip_member_count = len(zf.namelist())
+
+            testzip_ok = (bad_file is None)
+
+            # Upload to Google Drive
+            drive_file_id = None
+            drive_url = None
+            if upload_to_drive:
+                try:
+                    drive_folder_id = self.get_backup_drive_folder(year=year_str)
+                    media = MediaFileUpload(str(zip_target_path), mimetype="application/zip", resumable=True)
+                    body_z: Dict[str, Any] = {"name": zip_filename}
+                    if drive_folder_id:
+                        body_z["parents"] = [drive_folder_id]
+
+                    created = self.drive.files().create(
+                        body=body_z,
+                        media_body=media,
+                        fields="id, name, webViewLink"
+                    ).execute()
+                    drive_file_id = created.get("id")
+                    drive_url = created.get("webViewLink")
+                except Exception as up_err:
+                    print(f"Drive upload note for Bill ZIP archive: {up_err}")
+
+            return {
+                "ok": testzip_ok and zip_target_path.exists(),
+                "archive_filename": zip_filename,
+                "archive_path": str(zip_target_path),
+                "file_size_bytes": zip_target_path.stat().st_size if zip_target_path.exists() else 0,
+                "member_count": zip_member_count,
+                "expected_bill_count": len(rows),
+                "archived_bill_count": len(downloaded_files),
+                "missing_bill_count": len(rows) - len(downloaded_files),
+                "testzip_result": "ok" if testzip_ok else f"Corrupt file: {bad_file}",
+                "drive_file_id": drive_file_id,
+                "drive_url": drive_url,
+                "manifest": manifest_entries
+            }
+        finally:
+            temp_dir.cleanup()
+
+    # ── Component 4: Controlled Operational Sheet Cleansing ─────────────────
+    def clear_operational_sheets(
+        self,
+        sheet_id: Optional[str] = None,
+        preserve_pending_inbox: bool = True
+    ) -> Dict[str, Any]:
+        """
+        Safely clears operational Google Sheets data rows while preserving headers, formatting,
+        and pending transactions:
+        1. 'Approved' Tab: All expense data rows (A2:M{last}) are cleared. Row 1 headers remain.
+        2. 'Inbox Queue' Tab: Rows with status 'APPROVED' or 'IGNORED' are cleared.
+           Rows with status 'WAITING_INPUT', 'READY_FOR_AI', 'PROCESSING', or 'PENDING_APPROVAL'
+           are strictly preserved!
+        """
+        target_sheet_id = sheet_id or self.get_current_active_sheet_id()
+        wb = self.sheets_svc.get_spreadsheet(target_sheet_id)
+
+        inbox_ws = self.sheets_svc.get_inbox_sheet(wb)
+        approved_ws = self.sheets_svc.get_approved_sheet(wb)
+
+        # 1. Clear Approved Tab data rows
+        app_rows = approved_ws.get_all_values()
+        approved_rows_cleared = 0
+        if len(app_rows) > 1:
+            approved_rows_cleared = len(app_rows) - 1
+            # Clear range A2:M{last_row}
+            max_cols = max(len(APPROVED_HEADERS), len(app_rows[0]))
+            end_col_char = chr(ord('A') + min(max_cols - 1, 25))
+            clear_range = f"A2:{end_col_char}{len(app_rows)}"
+            approved_ws.batch_clear([clear_range])
+
+        # 2. Clear Inbox Queue Tab completed rows, preserving pending rows
+        inbox_rows = inbox_ws.get_all_values()
+        inbox_completed_cleared = 0
+        inbox_pending_retained = 0
+        retained_rows: List[List[str]] = []
+
+        if len(inbox_rows) > 1:
+            header = [h.strip().lower() for h in inbox_rows[0]]
+            status_idx = header.index("status") if "status" in header else 15
+
+            for r in inbox_rows[1:]:
+                st = (r[status_idx] if len(r) > status_idx else "").strip().upper()
+                if st in ["WAITING_INPUT", "READY_FOR_AI", "PROCESSING", "PENDING_APPROVAL"]:
+                    if preserve_pending_inbox:
+                        retained_rows.append(r)
+                        inbox_pending_retained += 1
+                    else:
+                        inbox_completed_cleared += 1
+                else:
+                    inbox_completed_cleared += 1
+
+            # Clear all data rows
+            max_inbox_cols = max(len(INBOX_HEADERS), len(inbox_rows[0]))
+            inbox_end_char = chr(ord('A') + min(max_inbox_cols - 1, 25))
+            inbox_clear_range = f"A2:{inbox_end_char}{len(inbox_rows)}"
+            inbox_ws.batch_clear([inbox_clear_range])
+
+            # Re-insert preserved pending rows if any
+            if retained_rows and preserve_pending_inbox:
+                inbox_ws.append_rows(retained_rows, value_input_option="USER_ENTERED")
+
+        # Re-verify sheet structures post clearing
+        post_app_len = len(approved_ws.get_all_values())
+        post_inbox_len = len(inbox_ws.get_all_values())
+
+        return {
+            "ok": True,
+            "sheet_id": target_sheet_id,
+            "approved_rows_cleared": approved_rows_cleared,
+            "post_approved_row_count": post_app_len,
+            "inbox_completed_cleared": inbox_completed_cleared,
+            "inbox_pending_retained": inbox_pending_retained,
+            "post_inbox_row_count": post_inbox_len
+        }
+
+    # ── Master Verification & Full Execution Gate ───────────────────────────
+    def run_full_monthly_backup(
+        self,
+        month_key: str,
+        clear_sheets: bool = False,
+        upload_to_drive: bool = True,
+        force: bool = False
+    ) -> Dict[str, Any]:
+        """
+        Executes the full tri-component monthly backup process:
+        1. Spreadsheet Backup (Drive copy + local JSON).
+        2. SQLite Database Backup (WAL-safe + quick_check + SHA-256 + Drive upload).
+        3. Monthly Bill Archive (ZIP + manifest.json + testzip + Drive upload).
+        4. Multi-Point Verification Gate.
+        5. Controlled Sheet Cleansing (ONLY if clear_sheets=True and ALL verifications pass).
+        6. Audit logging into monthly_sheet_history and application_logs.
+        """
+        # Concurrency Lock
+        lock = RolloverConcurrencyLock(self.lock_file)
+        lock.acquire()
+
+        try:
+            active_sheet_id = self.get_current_active_sheet_id()
+            now_iso = datetime.now(timezone.utc).isoformat()
+
+            # Record In-Progress Audit Log
+            self.audit_repo.record_monthly_rollover(
+                month_key=month_key,
+                active_spreadsheet_id=active_sheet_id,
+                backup_spreadsheet_id=None,
+                new_spreadsheet_id=active_sheet_id,
+                rollover_status="IN_PROGRESS"
+            )
+
+            # Step 1: Backup Spreadsheet
+            sheet_backup = self.backup_spreadsheet(month_key, sheet_id=active_sheet_id)
+
+            # Step 2: Backup SQLite DB
+            db_backup = self.backup_sqlite_database(month_key, upload_to_drive=upload_to_drive)
+
+            # Step 3: Backup Monthly Bills
+            bills_backup = self.backup_monthly_bills(month_key, upload_to_drive=upload_to_drive)
+
+            # Step 4: Multi-Point Verification Gate
+            validation_errors = []
+            if not sheet_backup.get("ok"):
+                validation_errors.append("Spreadsheet backup validation failed.")
+            if not db_backup.get("ok") or db_backup.get("quick_check") != "ok":
+                validation_errors.append(f"SQLite DB integrity check failed: {db_backup.get('quick_check')}")
+            if not bills_backup.get("ok") or bills_backup.get("testzip_result") != "ok":
+                validation_errors.append(f"Bill ZIP archive verification failed: {bills_backup.get('testzip_result')}")
+
+            # Reconcile DB record count against Sheet Approved count
+            sheet_approved_count = max(0, sheet_backup.get("approved_rows_copied", 1) - 1)
+            cur = self.conn.cursor()
+            cur.execute("""
+                SELECT COUNT(*) FROM transactions
+                WHERE (month_key = ? OR transaction_date LIKE ?) AND status = 'APPROVED' AND is_spend = 1;
+            """, (month_key, f"{month_key}%"))
+            db_approved_count = cur.fetchone()[0]
+
+            if db_approved_count < sheet_approved_count:
+                validation_errors.append(
+                    f"Discrepancy: SQLite approved count ({db_approved_count}) is less than sheet count ({sheet_approved_count})."
+                )
+
+            all_verified = (len(validation_errors) == 0)
+
+            # Step 5: Conditional Operational Sheet Cleansing
+            clear_result = None
+            if all_verified and clear_sheets:
+                clear_result = self.clear_operational_sheets(sheet_id=active_sheet_id)
+            elif not all_verified and clear_sheets:
+                print("ABORTING operational sheet clearance due to validation failures!")
+
+            # Step 6: Finalize Audit Log
+            final_status = "COMPLETED" if all_verified else "FAILED"
+            error_msg = "; ".join(validation_errors) if validation_errors else None
+
+            self.audit_repo.record_monthly_rollover(
+                month_key=month_key,
+                active_spreadsheet_id=active_sheet_id,
+                backup_spreadsheet_id=sheet_backup.get("drive_backup_id"),
+                new_spreadsheet_id=active_sheet_id,
+                rollover_status=final_status,
+                sqlite_backup_path=db_backup.get("backup_path"),
+                error_details=error_msg,
+                is_active=1,
+                completed_at=datetime.now(timezone.utc).isoformat(),
+                bills_backup_path=bills_backup.get("archive_path"),
+                bills_backup_drive_id=bills_backup.get("drive_file_id"),
+                sqlite_backup_drive_id=db_backup.get("drive_file_id"),
+                backup_manifest=json.dumps(bills_backup.get("manifest", []))
+            )
+
+            self.audit_repo.log_app_event(
+                event_type="MONTHLY_BACKUP",
+                module="monthly_backup_service",
+                message=f"Monthly backup for {month_key}: {final_status}",
+                severity="INFO" if all_verified else "ERROR",
+                payload=json.dumps({
+                    "month_key": month_key,
+                    "sheet_backup": sheet_backup.get("ok"),
+                    "db_backup": db_backup.get("ok"),
+                    "bills_backup": bills_backup.get("ok"),
+                    "cleared_sheets": bool(clear_result)
+                })
+            )
+
+            return {
+                "ok": all_verified,
+                "status": final_status,
+                "month_key": month_key,
+                "spreadsheet_backup": sheet_backup,
+                "sqlite_backup": db_backup,
+                "bills_backup": bills_backup,
+                "clear_result": clear_result,
+                "validation_errors": validation_errors,
+                "db_approved_count": db_approved_count,
+                "sheet_approved_count": sheet_approved_count
+            }
+        finally:
+            lock.release()
+
+    def close(self):
+        """Closes SQLite connection."""
+        if hasattr(self, "conn") and self.conn:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()

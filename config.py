@@ -48,6 +48,7 @@ LEGACY_APPROVED_SHEET_NAME = "Approved_Expenses"
 # === Google Drive Folder IDs ===
 BILLS_ROOT_FOLDER_ID = os.getenv("BILLS_ROOT_FOLDER_ID", "")
 BILLS_INBOX_FOLDER_ID = os.getenv("BILLS_INBOX_FOLDER_ID", "")
+BACKUPS_FOLDER_ID = os.getenv("BACKUPS_FOLDER_ID", "")
 
 # === Google Apps Script Web App URL ===
 APPS_SCRIPT_URL = os.getenv("APPS_SCRIPT_URL", "")

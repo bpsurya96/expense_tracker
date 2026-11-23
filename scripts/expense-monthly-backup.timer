@@ -1,0 +1,9 @@
+[Unit]
+Description=Run Expense Tracker Monthly Backup at 00:05 on the 1st of every month
+
+[Timer]
+OnCalendar=*-*-01 00:05:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
