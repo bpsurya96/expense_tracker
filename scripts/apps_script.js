@@ -41,7 +41,7 @@ const COL = {
 
 // === MAIN ENTRY POINT ===
 function doGet(e) {
-  return jsonResp({ ok: true, status: "Relay is online and ready (Two-Tab Architecture: 'Inbox Queue' & 'Approved')." });
+  return HtmlService.createHtmlOutput("OK: Relay is online and ready (Two-Tab Architecture: 'Inbox Queue' & 'Approved').");
 }
 
 function doPost(e) {
@@ -114,25 +114,29 @@ function doPost(e) {
     }
 
     // 3. Telegram 1-Click Inline Button Callback
+    // Return direct 200 OK via HtmlService so Telegram never encounters a 302 redirect
     if (data.callback_query) {
-      if (String(data.callback_query.message.chat.id) !== String(cfg.CHAT_ID))
-        return jsonResp({ ok: true });
-      handleCallbackQuery(data.callback_query, cfg);
-      return jsonResp({ ok: true });
+      if (String(data.callback_query.message.chat.id) === String(cfg.CHAT_ID)) {
+        handleCallbackQuery(data.callback_query, cfg);
+      }
+      return HtmlService.createHtmlOutput("OK");
     }
 
     // 4. Telegram Reply (Bill Photo or Text Description)
+    // Return direct 200 OK via HtmlService so Telegram never encounters a 302 redirect
     if (data.message) {
-      if (String(data.message.chat.id) !== String(cfg.CHAT_ID))
-        return jsonResp({ ok: true });
-      handleTelegramMessage(data.message, cfg);
-      return jsonResp({ ok: true });
+      const msgChatId = data.message.chat ? String(data.message.chat.id) : "";
+      if (msgChatId === String(cfg.CHAT_ID)) {
+        handleTelegramMessage(data.message, cfg);
+      }
+      return HtmlService.createHtmlOutput("OK");
     }
 
-    return jsonResp({ ok: true });
+    return HtmlService.createHtmlOutput("OK");
   } catch (err) {
     Logger.log(err);
-    return jsonResp({ error: String(err) });
+    // Always acknowledge Telegram with 200 OK to prevent infinite webhook retry loops
+    return HtmlService.createHtmlOutput("OK");
   }
 }
 
@@ -162,7 +166,7 @@ function handleIncomingSms(data, cfg) {
 
   const replyMarkup = {
     inline_keyboard: [[
-      { text: "💸 Spend", callback_data: `spend:${txnId}` },
+      { text: "💸 Spend", callback_data: `spend:${txnId}:${amount}:${mode}` },
       { text: "🚫 Not a Spend", callback_data: `ign:${txnId}` }
     ]]
   };
@@ -184,8 +188,41 @@ function handleIncomingSms(data, cfg) {
   ]);
 }
 
+function getOptimalPhotoFileId(telegramMsg) {
+  if (telegramMsg.photo && telegramMsg.photo.length > 0) {
+    const idx = telegramMsg.photo.length >= 2 ? telegramMsg.photo.length - 2 : telegramMsg.photo.length - 1;
+    return telegramMsg.photo[idx].file_id;
+  }
+  if (telegramMsg.document) {
+    return telegramMsg.document.file_id;
+  }
+  return "";
+}
+
 // === TELEGRAM MESSAGE HANDLER (Photo / Text Reply) ===
 function handleTelegramMessage(msg, cfg) {
+  const chatId = (msg.chat && msg.chat.id) ? String(msg.chat.id) : cfg.CHAT_ID;
+
+  // Command handler (/start, /reset, /clear) to reset stuck state
+  if (msg.text && msg.text.startsWith("/")) {
+    const cmd = msg.text.trim().toLowerCase().split(" ")[0];
+    if (cmd === "/start" || cmd === "/reset" || cmd === "/clear") {
+      clearActiveInputState();
+      const props = PropertiesService.getScriptProperties();
+      const allProps = props.getProperties();
+      for (const k in allProps) {
+        if (k.startsWith("PEND_BILL_") || k.startsWith("PEND_NOTE_")) {
+          props.deleteProperty(k);
+        }
+      }
+      tgApi("sendMessage", {
+        chat_id: chatId,
+        text: "✨ Chat reset cleanly!\n\nAll pending input states and temporary attachment sessions have been cleared. Ready for new payments!"
+      }, cfg);
+      return;
+    }
+  }
+
   const sheet = getSheet(cfg.INBOX_SHEET_NAME, cfg);
   const isImage = Boolean(msg.photo || (msg.document && (msg.document.mime_type || "").startsWith("image/")));
   const isText = Boolean(msg.text && !msg.text.startsWith("/"));
@@ -197,9 +234,7 @@ function handleTelegramMessage(msg, cfg) {
   // If ambiguous (multiple transactions waiting and input was sent without a direct reply or active session):
   if (target.disambiguationNeeded) {
     if (isImage) {
-      const fileId = msg.photo
-        ? msg.photo[msg.photo.length - 1].file_id
-        : msg.document.file_id;
+      const fileId = getOptimalPhotoFileId(msg);
       const shortKey = makeShortHash(fileId + "|" + Date.now()).slice(0, 8);
       PropertiesService.getScriptProperties().setProperty(
         "PEND_BILL_" + shortKey,
@@ -212,7 +247,7 @@ function handleTelegramMessage(msg, cfg) {
       buttons.push([{ text: "❌ Cancel Attachment", callback_data: `cancel_bill:${shortKey}` }]);
 
       tgApi("sendMessage", {
-        chat_id: cfg.CHAT_ID,
+        chat_id: chatId,
         reply_to_message_id: msg.message_id,
         text: `⚠️ *Multiple payments are waiting for details.*\nWhich payment is this bill photo for?`,
         parse_mode: "Markdown",
@@ -234,7 +269,7 @@ function handleTelegramMessage(msg, cfg) {
       buttons.push([{ text: "❌ Cancel Note", callback_data: `cancel_note:${shortKey}` }]);
 
       tgApi("sendMessage", {
-        chat_id: cfg.CHAT_ID,
+        chat_id: chatId,
         reply_to_message_id: msg.message_id,
         text: `⚠️ *Multiple payments are waiting for details.*\nWhich payment is this note for?\n_${escapeMd(msg.text.trim())}_`,
         parse_mode: "Markdown",
@@ -248,7 +283,7 @@ function handleTelegramMessage(msg, cfg) {
   if (target.rowIdx === -1) {
     if (isImage) {
       tgApi("sendMessage", {
-        chat_id: cfg.CHAT_ID,
+        chat_id: chatId,
         reply_to_message_id: msg.message_id,
         text: "ℹ️ No pending transactions waiting for a bill.\nTo attach this bill to an earlier transaction, reply directly to that payment notification message."
       }, cfg);
@@ -262,9 +297,7 @@ function handleTelegramMessage(msg, cfg) {
 
   // Case A: User sent a bill photo
   if (isImage) {
-    const fileId = msg.photo
-      ? msg.photo[msg.photo.length - 1].file_id
-      : msg.document.file_id;
+    const fileId = getOptimalPhotoFileId(msg);
     const saved = saveTelegramFileToDrive(fileId, `${txnId}.jpg`, cfg);
     sheet.getRange(rowIdx, COL.BILL_FILE_ID).setValue(saved.id);
     sheet.getRange(rowIdx, COL.BILL_URL).setValue(saved.url);
@@ -272,12 +305,11 @@ function handleTelegramMessage(msg, cfg) {
     sheet.getRange(rowIdx, COL.STATUS).setValue("READY_FOR_AI");
     sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
 
-    const activeTxn = PropertiesService.getScriptProperties().getProperty("ACTIVE_INPUT_TXN");
-    if (activeTxn === txnId) clearActiveInputState();
+    clearActiveInputState();
 
     const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
     tgApi("sendMessage", {
-      chat_id: cfg.CHAT_ID,
+      chat_id: chatId,
       reply_to_message_id: msg.message_id,
       text: `📥 Bill saved to Drive for ₹${amt}. Queued for local Ollama parsing.`
     }, cfg);
@@ -290,12 +322,11 @@ function handleTelegramMessage(msg, cfg) {
     sheet.getRange(rowIdx, COL.STATUS).setValue("READY_FOR_AI");
     sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
 
-    const activeTxn = PropertiesService.getScriptProperties().getProperty("ACTIVE_INPUT_TXN");
-    if (activeTxn === txnId) clearActiveInputState();
+    clearActiveInputState();
 
     const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
     tgApi("sendMessage", {
-      chat_id: cfg.CHAT_ID,
+      chat_id: chatId,
       reply_to_message_id: msg.message_id,
       text: `✍️ Note saved for ₹${amt}: "${msg.text.trim()}". Queued for local Ollama categorization.`
     }, cfg);
@@ -310,13 +341,86 @@ function handleCallbackQuery(cb, cfg) {
   const parts = (cb.data || "").split(":");
   const action = parts[0];
   const txnId = parts[1] || "";
-  const sheet = getSheet(cfg.INBOX_SHEET_NAME, cfg);
-  const nowIso = new Date().toISOString();
+  const extra = parts[2] || "";
 
   if (action === "noop") return;
 
+  // FAST PATH 1: User tapped [💸 Spend] -> Instantly update buttons with ZERO sheet access
+  if (action === "spend") {
+    const amt = parts[2] || extractSmsAmount(cb.message.text || "") || "";
+    const mode = parts[3] || (/upi/i.test(cb.message.text || "") ? "UPI" : "Card");
+
+    tgApi("editMessageText", {
+      chat_id: cfg.CHAT_ID,
+      message_id: cb.message.message_id,
+      text: `${cb.message.text}\n\n💸 *Expense Confirmed — ₹${amt} (${mode})*\nHow would you like to add details?`,
+      parse_mode: "Markdown",
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: "✍️ Text Note", callback_data: `opt_text:${txnId}:${amt}` },
+            { text: "📷 Bill Photo (+ Note)", callback_data: `opt_photo:${txnId}:${amt}` }
+          ],
+          [
+            { text: "⏭️ Skip (SMS Only)", callback_data: `skip:${txnId}` }
+          ]
+        ]
+      }
+    }, cfg);
+    return;
+  }
+
+  // FAST PATH 2: User tapped [📷 Bill Photo (+ Note)] -> Instantly send force_reply prompt with ZERO sheet access
+  if (action === "opt_photo") {
+    const amt = parts[2] || extractSmsAmount(cb.message.text || "") || "";
+    setActiveInputState(txnId, "photo");
+
+    const sent = tgApi("sendMessage", {
+      chat_id: cfg.CHAT_ID,
+      reply_to_message_id: cb.message.message_id,
+      text: `📷 *Upload Bill Photo for ₹${amt}*\nSend the bill photo now (you can add notes in the caption):`,
+      parse_mode: "Markdown",
+      reply_markup: {
+        force_reply: true,
+        selective: true
+      }
+    }, cfg);
+    if (sent && sent.result) {
+      const promptId = String(sent.result.message_id);
+      CacheService.getScriptCache().put("ACTIVE_PROMPT_MSG_ID", promptId, 1800);
+      PropertiesService.getScriptProperties().setProperty("ACTIVE_PROMPT_MSG_ID", promptId);
+    }
+    return;
+  }
+
+  // FAST PATH 3: User tapped [✍️ Text Note] -> Instantly send force_reply prompt with ZERO sheet access
+  if (action === "opt_text") {
+    const amt = parts[2] || extractSmsAmount(cb.message.text || "") || "";
+    setActiveInputState(txnId, "text");
+
+    const sent = tgApi("sendMessage", {
+      chat_id: cfg.CHAT_ID,
+      reply_to_message_id: cb.message.message_id,
+      text: `✍️ *Add Note for ₹${amt}*\nReply to this message with what you paid for:`,
+      parse_mode: "Markdown",
+      reply_markup: {
+        force_reply: true,
+        selective: true
+      }
+    }, cfg);
+    if (sent && sent.result) {
+      const promptId = String(sent.result.message_id);
+      CacheService.getScriptCache().put("ACTIVE_PROMPT_MSG_ID", promptId, 1800);
+      PropertiesService.getScriptProperties().setProperty("ACTIVE_PROMPT_MSG_ID", promptId);
+    }
+    return;
+  }
+
+  // ACTIONS REQUIRING GOOGLE SHEETS ACCESS:
+  const sheet = getSheet(cfg.INBOX_SHEET_NAME, cfg);
+  const nowIso = new Date().toISOString();
+
   if (action === "ok_all") {
-    // 2. Immediately clear buttons so user cannot double-click
     tgApi("editMessageReplyMarkup", {
       chat_id: cfg.CHAT_ID,
       message_id: cb.message.message_id,
@@ -428,87 +532,12 @@ function handleCallbackQuery(cb, cfg) {
     sheet.getRange(rowIdx, COL.STATUS).setValue("IGNORED");
     sheet.getRange(rowIdx, COL.IS_SPEND).setValue("FALSE");
     sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
-    const activeTxn = PropertiesService.getScriptProperties().getProperty("ACTIVE_INPUT_TXN");
-    if (activeTxn === txnId) clearActiveInputState();
+    clearActiveInputState();
     updateButtonMessage(cb, "🚫 Marked as Not a Spend (Ignored).", cfg);
-  } else if (action === "spend") {
-    sheet.getRange(rowIdx, COL.IS_SPEND).setValue("TRUE");
-    sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
-    const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
-    const mode = sheet.getRange(rowIdx, COL.MODE).getValue() || "Card";
-
-    tgApi("editMessageText", {
-      chat_id: cfg.CHAT_ID,
-      message_id: cb.message.message_id,
-      text: `${cb.message.text}\n\n💸 *Expense Confirmed — ₹${amt} (${mode})*\nHow would you like to add details?`,
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [
-          [
-            { text: "✍️ Text Note", callback_data: `opt_text:${txnId}` },
-            { text: "📷 Bill Photo (+ Note)", callback_data: `opt_photo:${txnId}` }
-          ],
-          [
-            { text: "⏭️ Skip (SMS Only)", callback_data: `skip:${txnId}` }
-          ]
-        ]
-      }
-    }, cfg);
-  } else if (action === "opt_text") {
-    setActiveInputState(txnId, "text");
-    const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
-    const sent = tgApi("sendMessage", {
-      chat_id: cfg.CHAT_ID,
-      reply_to_message_id: cb.message.message_id,
-      text: `✍️ *Add Note for ₹${amt}*\nReply to this message with what you paid for:`,
-      parse_mode: "Markdown",
-      reply_markup: {
-        force_reply: true,
-        selective: true
-      }
-    }, cfg);
-    if (sent && sent.result) {
-      PropertiesService.getScriptProperties().setProperty("ACTIVE_PROMPT_MSG_ID", String(sent.result.message_id));
-    }
-    tgApi("editMessageReplyMarkup", {
-      chat_id: cfg.CHAT_ID,
-      message_id: cb.message.message_id,
-      reply_markup: {
-        inline_keyboard: [[
-          { text: "✍️ Waiting for text note...", callback_data: `noop:${txnId}` }
-        ]]
-      }
-    }, cfg);
-  } else if (action === "opt_photo") {
-    setActiveInputState(txnId, "photo");
-    const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
-    const sent = tgApi("sendMessage", {
-      chat_id: cfg.CHAT_ID,
-      reply_to_message_id: cb.message.message_id,
-      text: `📷 *Upload Bill Photo for ₹${amt}*\nSend the bill photo now (you can add notes in the caption):`,
-      parse_mode: "Markdown",
-      reply_markup: {
-        force_reply: true,
-        selective: true
-      }
-    }, cfg);
-    if (sent && sent.result) {
-      PropertiesService.getScriptProperties().setProperty("ACTIVE_PROMPT_MSG_ID", String(sent.result.message_id));
-    }
-    tgApi("editMessageReplyMarkup", {
-      chat_id: cfg.CHAT_ID,
-      message_id: cb.message.message_id,
-      reply_markup: {
-        inline_keyboard: [[
-          { text: "📷 Waiting for bill photo...", callback_data: `noop:${txnId}` }
-        ]]
-      }
-    }, cfg);
   } else if (action === "skip") {
     sheet.getRange(rowIdx, COL.STATUS).setValue("READY_FOR_AI");
     sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
-    const activeTxn = PropertiesService.getScriptProperties().getProperty("ACTIVE_INPUT_TXN");
-    if (activeTxn === txnId) clearActiveInputState();
+    clearActiveInputState();
     updateButtonMessage(cb, "⏭️ Queued for SMS-only Ollama parsing.", cfg);
   } else if (action === "ok" || action === "bill") {
     const useBillAmt = (action === "bill");
@@ -832,8 +861,11 @@ function getSheet(name, cfg) {
 }
 
 function findRowByCol(sheet, colNum, target) {
-  const vals = sheet.getRange(1, colNum, sheet.getLastRow(), 1).getValues();
-  for (let i = 1; i < vals.length; i++) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return -1;
+  const vals = sheet.getRange(1, colNum, lastRow, 1).getValues();
+  // Search bottom-up since newer transactions are at the bottom!
+  for (let i = vals.length - 1; i >= 1; i--) {
     if (String(vals[i][0]) === String(target)) return i + 1;
   }
   return -1;
@@ -878,10 +910,18 @@ function findWaitingRows(sheet) {
 }
 
 function resolveTargetTransaction(msg, sheet, cfg) {
-  const props = PropertiesService.getScriptProperties();
-  const activeTxn = props.getProperty("ACTIVE_INPUT_TXN");
-  const activePromptMsgId = props.getProperty("ACTIVE_PROMPT_MSG_ID");
-  const activeTimeStr = props.getProperty("ACTIVE_INPUT_TIME");
+  const cache = CacheService.getScriptCache();
+  let activeTxn = cache.get("ACTIVE_INPUT_TXN");
+  let activePromptMsgId = cache.get("ACTIVE_PROMPT_MSG_ID");
+  let activeTimeStr = cache.get("ACTIVE_INPUT_TIME");
+
+  if (!activeTxn) {
+    const props = PropertiesService.getScriptProperties();
+    activeTxn = props.getProperty("ACTIVE_INPUT_TXN");
+    activePromptMsgId = props.getProperty("ACTIVE_PROMPT_MSG_ID");
+    activeTimeStr = props.getProperty("ACTIVE_INPUT_TIME");
+  }
+
   const activeTime = activeTimeStr ? parseInt(activeTimeStr, 10) : 0;
   const isRecentActive = (Date.now() - activeTime) < (30 * 60 * 1000); // 30 min window
 
@@ -939,13 +979,26 @@ function resolveTargetTransaction(msg, sheet, cfg) {
 }
 
 function setActiveInputState(txnId, type) {
-  const props = PropertiesService.getScriptProperties();
-  props.setProperty("ACTIVE_INPUT_TXN", txnId);
-  props.setProperty("ACTIVE_INPUT_TYPE", type || "text");
-  props.setProperty("ACTIVE_INPUT_TIME", String(Date.now()));
+  const cache = CacheService.getScriptCache();
+  cache.put("ACTIVE_INPUT_TXN", txnId, 1800);
+  cache.put("ACTIVE_INPUT_TYPE", type || "text", 1800);
+  cache.put("ACTIVE_INPUT_TIME", String(Date.now()), 1800);
+
+  // Single batched remote call
+  PropertiesService.getScriptProperties().setProperties({
+    ACTIVE_INPUT_TXN: txnId,
+    ACTIVE_INPUT_TYPE: type || "text",
+    ACTIVE_INPUT_TIME: String(Date.now())
+  });
 }
 
 function clearActiveInputState() {
+  const cache = CacheService.getScriptCache();
+  cache.remove("ACTIVE_INPUT_TXN");
+  cache.remove("ACTIVE_INPUT_TYPE");
+  cache.remove("ACTIVE_INPUT_TIME");
+  cache.remove("ACTIVE_PROMPT_MSG_ID");
+
   const props = PropertiesService.getScriptProperties();
   props.deleteProperty("ACTIVE_INPUT_TXN");
   props.deleteProperty("ACTIVE_INPUT_TYPE");
