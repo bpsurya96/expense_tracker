@@ -13,7 +13,7 @@ import sys
 import time
 import tempfile
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any
+from typing import List, Dict, Any
 from pathlib import Path
 
 # Add project root to sys.path
@@ -30,16 +30,11 @@ from googleapiclient.http import MediaIoBaseDownload
 
 from config import (
     SERVICE_ACCOUNT_FILE,
-    SHEET_ID,
     BILLS_ROOT_FOLDER_ID,
     APPS_SCRIPT_URL,
     SMS_SECRET,
     OLLAMA_MODEL,
     POLL_INTERVAL_SECONDS,
-    AUTO_TIMEOUT_HOURS,
-    STUCK_LOCK_MINUTES,
-    INBOX_SHEET_NAME,
-    APPROVED_SHEET_NAME,
     DB_PATH
 )
 from database.connection import get_db_connection, init_db

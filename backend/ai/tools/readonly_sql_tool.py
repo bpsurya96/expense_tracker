@@ -4,7 +4,6 @@ Validates AST, checks table whitelist, enforces LIMIT 100, blocks mutations, and
 """
 
 import re
-import sqlite3
 from typing import Dict, Any, Tuple, Optional
 from backend.core.config import settings
 from database.connection import get_db_connection

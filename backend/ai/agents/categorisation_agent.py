@@ -3,11 +3,11 @@ Agent 1: Expense Categorisation Agent
 Normalizes merchants, classifies spending into standardized categories, detects duplicates.
 """
 
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional
 from pydantic import BaseModel, Field
 
 from backend.ai.base_agent import BaseAgent, AgentMetadata, AgentRegistry
-from analytics.merchant_normalizer import clean_merchant_name, get_canonical_merchant
+from analytics.merchant_normalizer import clean_merchant_name
 
 class CategorisationSchema(BaseModel):
     merchant: str = Field(description="Clean merchant or payee name")

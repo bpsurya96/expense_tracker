@@ -5,11 +5,11 @@ Calculates monthly budget pacing, category limits, utilization %, and overspendi
 
 from datetime import datetime, date
 import calendar
-from typing import List, Dict, Any, Optional
+from typing import Dict, Any, Optional
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 
-from backend.models.models import Budget, Transaction
+from backend.models.models import Transaction
 from backend.repositories.budget_repository import BudgetRepository
 
 class BudgetService:

@@ -5,7 +5,6 @@ Robust configuration management loading from .env and system environment.
 
 import os
 from pathlib import Path
-from typing import Optional, List
 
 try:
     from pydantic_settings import BaseSettings

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Search, Filter, Receipt, ShoppingBag, Trash2, Edit3, Plus } from 'lucide-react';
+import { Search, Filter, Receipt, ShoppingBag, Trash2, Plus } from 'lucide-react';
 import { api } from '../../lib/api';
 import { TransactionItem } from '../../types';
 

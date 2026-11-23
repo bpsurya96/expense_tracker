@@ -9,7 +9,6 @@ Maintains backward-compatible exports (COL, CATEGORIES, BillItem, ExpenseExtract
 while delegating processing to backend.workers.SyncWorker.
 """
 
-import os
 import sys
 from pathlib import Path
 
@@ -18,23 +17,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from typing import Literal, Optional, List, Dict, Any
+from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
-from config import (
-    SERVICE_ACCOUNT_FILE,
-    SHEET_ID,
-    BILLS_ROOT_FOLDER_ID,
-    APPS_SCRIPT_URL,
-    SMS_SECRET,
-    OLLAMA_MODEL,
-    POLL_INTERVAL_SECONDS,
-    AUTO_TIMEOUT_HOURS,
-    STUCK_LOCK_MINUTES,
-    INBOX_SHEET_NAME,
-    APPROVED_SHEET_NAME,
-    DB_PATH
-)
+from config import DB_PATH
 from backend.workers.sync_worker import SyncWorker
 
 # ── Column indices (1-based, matching Inbox Queue headers) ──────────────────

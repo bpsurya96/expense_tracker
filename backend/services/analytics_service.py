@@ -3,8 +3,8 @@ Analytics & Reporting Domain Service
 Computes KPIs, daily spending trend waves, category ranking, and period comparisons.
 """
 
-from datetime import datetime, timedelta, date
-from typing import Dict, Any, List, Optional
+from datetime import datetime
+from typing import Dict, Any, Optional
 from sqlalchemy.orm import Session
 from sqlalchemy import func, desc
 

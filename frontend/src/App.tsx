@@ -21,9 +21,9 @@ import { api } from './lib/api';
 import { DashboardSummary, TransactionDetail } from './types';
 
 export const App: React.FC = () => {
-  const currentMonthKey = new Date().toISOString().slice(0, 7);
+  const [currentMonthKey] = useState<string>(() => new Date().toISOString().slice(0, 7));
   const [currentTab, setCurrentTab] = useState<string>('dashboard');
-  const [selectedMonth, setSelectedMonth] = useState<string>(currentMonthKey);
+  const [selectedMonth, setSelectedMonth] = useState<string>(() => new Date().toISOString().slice(0, 7));
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
 

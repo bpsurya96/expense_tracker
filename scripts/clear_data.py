@@ -10,7 +10,6 @@ taken, verified with PRAGMA integrity_check, and confirmed.
 
 import os
 import sys
-import shutil
 import hashlib
 import sqlite3
 import argparse

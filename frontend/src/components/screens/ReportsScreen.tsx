@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Download, PieChart, FileText, Calendar, Filter } from 'lucide-react';
+import { Download } from 'lucide-react';
 import { api } from '../../lib/api';
 import { DashboardSummary } from '../../types';
 
@@ -9,18 +9,14 @@ interface ReportsScreenProps {
 
 export const ReportsScreen: React.FC<ReportsScreenProps> = ({ currentMonth }) => {
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
 
   useEffect(() => {
     const load = async () => {
       try {
-        setLoading(true);
         const data = await api.getDashboardSummary(currentMonth);
         setSummary(data);
       } catch (err) {
         console.error(err);
-      } finally {
-        setLoading(false);
       }
     };
     load();
@@ -51,7 +47,7 @@ export const ReportsScreen: React.FC<ReportsScreenProps> = ({ currentMonth }) =>
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-    } catch (err) {
+    } catch {
       alert('Failed to export CSV');
     }
   };

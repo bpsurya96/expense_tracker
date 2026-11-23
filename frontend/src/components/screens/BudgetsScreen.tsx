@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { Wallet, Plus, AlertTriangle, CheckCircle, TrendingUp, X } from 'lucide-react';
+import { Plus, X } from 'lucide-react';
 import { api } from '../../lib/api';
-import { BudgetOverview, CategoryBudget } from '../../types';
+import { BudgetOverview } from '../../types';
 
 interface BudgetsScreenProps {
   currentMonth: string;

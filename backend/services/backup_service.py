@@ -4,13 +4,10 @@ Wraps MonthlyBackupService to provide non-technical health metrics, instant back
 """
 
 from typing import Dict, Any, Optional
-from pathlib import Path
 from datetime import datetime
-import json
-import os
 
 from backend.core.config import settings
-from services.monthly_backup_service import MonthlyBackupService, compute_sha256
+from services.monthly_backup_service import MonthlyBackupService
 from services.active_sheet_manager import ActiveSpreadsheetManager
 
 class BackupDomainService:

@@ -1,17 +1,16 @@
 import React from 'react';
-import { 
-  TrendingUp, 
-  Wallet, 
-  Clock, 
-  ShieldCheck, 
-  ArrowUpRight, 
-  ArrowDownRight, 
-  Sparkles, 
-  ShoppingBag,
-  ExternalLink 
+import {
+  TrendingUp,
+  Wallet,
+  Clock,
+  ShieldCheck,
+  ArrowUpRight,
+  ArrowDownRight,
+  Sparkles,
+  ShoppingBag
 } from 'lucide-react';
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
-import { DashboardSummary, TransactionItem } from '../../types';
+import { DashboardSummary } from '../../types';
 
 interface DashboardScreenProps {
   summary: DashboardSummary | null;
@@ -100,13 +99,12 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                 </div>
                 <div className="w-full bg-cream-200 h-2 rounded-full overflow-hidden">
                   <div
-                    className={`h-full rounded-full transition-all ${
-                      summary.budget_utilization_pct > 100
+                    className={`h-full rounded-full transition-all ${summary.budget_utilization_pct > 100
                         ? 'bg-crimson-500'
                         : summary.budget_utilization_pct > 80
-                        ? 'bg-amber-500'
-                        : 'bg-sage-500'
-                    }`}
+                          ? 'bg-amber-500'
+                          : 'bg-sage-500'
+                      }`}
                     style={{ width: `${Math.min(summary.budget_utilization_pct, 100)}%` }}
                   />
                 </div>

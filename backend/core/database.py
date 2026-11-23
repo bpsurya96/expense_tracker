@@ -3,7 +3,6 @@ SQLAlchemy 2.0 Database Session and Engine Management
 Enforces SQLite WAL mode, foreign keys, and dictionary-friendly access.
 """
 
-import os
 from pathlib import Path
 from typing import Generator
 from sqlalchemy import create_engine, event

@@ -5,7 +5,6 @@ Generates safe read-only SQL queries to answer analytical and comparative financ
 
 from typing import Dict, Any, Optional
 from backend.ai.base_agent import BaseAgent, AgentMetadata, AgentRegistry
-from backend.ai.tools.readonly_sql_tool import ReadOnlySQLTool
 from services.ai_query_service import AIQueryService
 
 @AgentRegistry.register("agent_financial_insights")

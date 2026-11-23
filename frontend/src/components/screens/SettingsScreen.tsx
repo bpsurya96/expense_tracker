@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Settings as SettingsIcon, CheckCircle2, XCircle, Bot, Globe } from 'lucide-react';
+import { Settings as SettingsIcon, CheckCircle2, Bot, Globe } from 'lucide-react';
 import { api } from '../../lib/api';
 
 export const SettingsScreen: React.FC = () => {

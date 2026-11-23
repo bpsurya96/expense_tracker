@@ -3,7 +3,6 @@ AI API Router
 Exposes endpoints for natural language questions, AI assistant chat, and agent inspection.
 """
 
-from typing import Dict, Any, Optional
 from fastapi import APIRouter
 from pydantic import BaseModel
 

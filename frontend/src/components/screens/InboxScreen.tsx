@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Check, X, AlertCircle, ShoppingBag, ExternalLink, Sparkles, Inbox } from 'lucide-react';
+import { Check, AlertCircle, ShoppingBag, ExternalLink, Sparkles } from 'lucide-react';
 import { api } from '../../lib/api';
 import { InboxItem } from '../../types';
 

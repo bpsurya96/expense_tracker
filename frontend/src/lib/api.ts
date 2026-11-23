@@ -21,7 +21,9 @@ async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
     try {
       const errData = await res.json();
       if (errData.detail) errMessage = typeof errData.detail === 'string' ? errData.detail : JSON.stringify(errData.detail);
-    } catch (_) {}
+    } catch {
+      // Ignore JSON parse error and use default statusText
+    }
     throw new Error(errMessage);
   }
 
