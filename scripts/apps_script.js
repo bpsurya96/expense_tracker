@@ -186,6 +186,27 @@ function handleIncomingSms(data, cfg) {
 
 // === TELEGRAM MESSAGE HANDLER (Photo / Text Reply) ===
 function handleTelegramMessage(msg, cfg) {
+  // Command handler (/start, /reset, /clear) to reset stuck state
+  if (msg.text && msg.text.startsWith("/")) {
+    const cmd = msg.text.trim().toLowerCase().split(" ")[0];
+    if (cmd === "/start" || cmd === "/reset" || cmd === "/clear") {
+      clearActiveInputState();
+      const props = PropertiesService.getScriptProperties();
+      const allProps = props.getProperties();
+      for (const k in allProps) {
+        if (k.startsWith("PEND_BILL_") || k.startsWith("PEND_NOTE_")) {
+          props.deleteProperty(k);
+        }
+      }
+      tgApi("sendMessage", {
+        chat_id: cfg.CHAT_ID,
+        text: "✨ *Chat reset cleanly!*\n\nAll pending input states and temporary attachment sessions have been cleared. Ready for new payments!",
+        parse_mode: "Markdown"
+      }, cfg);
+      return;
+    }
+  }
+
   const sheet = getSheet(cfg.INBOX_SHEET_NAME, cfg);
   const isImage = Boolean(msg.photo || (msg.document && (msg.document.mime_type || "").startsWith("image/")));
   const isText = Boolean(msg.text && !msg.text.startsWith("/"));
