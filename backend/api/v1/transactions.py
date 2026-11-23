@@ -1,0 +1,69 @@
+"""
+Transactions API Router
+CRUD operations, search, and multi-faceted filtering.
+"""
+
+from typing import Optional
+from fastapi import APIRouter, Depends, Query, HTTPException, status
+from sqlalchemy.orm import Session
+
+from backend.core.database import get_db
+from backend.services.transaction_service import TransactionService
+from backend.api.schemas.schemas import TransactionCreate, TransactionUpdate
+
+router = APIRouter(prefix="/transactions", tags=["Transactions"])
+
+@router.get("")
+def list_transactions(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=100),
+    status: Optional[str] = Query(None),
+    category: Optional[str] = Query(None),
+    merchant: Optional[str] = Query(None),
+    month: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    db: Session = Depends(get_db)
+):
+    service = TransactionService(db)
+    return service.list_transactions(
+        page=page,
+        page_size=page_size,
+        status=status,
+        category=category,
+        merchant=merchant,
+        month_key=month,
+        search=search,
+        start_date=start_date,
+        end_date=end_date
+    )
+
+@router.get("/{txn_id}")
+def get_transaction(txn_id: str, db: Session = Depends(get_db)):
+    service = TransactionService(db)
+    detail = service.get_transaction_detail(txn_id)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    return detail
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+def create_transaction(payload: TransactionCreate, db: Session = Depends(get_db)):
+    service = TransactionService(db)
+    return service.create_manual_transaction(payload.model_dump())
+
+@router.put("/{txn_id}")
+def update_transaction(txn_id: str, payload: TransactionUpdate, db: Session = Depends(get_db)):
+    service = TransactionService(db)
+    updated = service.update_transaction(txn_id, payload.model_dump(exclude_unset=True))
+    if not updated:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    return updated
+
+@router.delete("/{txn_id}")
+def delete_transaction(txn_id: str, db: Session = Depends(get_db)):
+    service = TransactionService(db)
+    success = service.delete_transaction(txn_id)
+    if not success:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    return {"ok": True, "deleted_txn_id": txn_id}

@@ -1,0 +1,166 @@
+"""
+Transaction Repository
+Handles transactional operations, multi-faceted filtering, search, and status preservation.
+"""
+
+from typing import Optional, List, Dict, Any, Tuple
+from datetime import datetime, timezone
+from sqlalchemy import or_, and_, desc, func
+from sqlalchemy.orm import Session
+
+from backend.models.models import Transaction, BillItem
+from backend.repositories.base_repository import BaseRepository
+
+class TransactionRepository(BaseRepository[Transaction]):
+    def __init__(self, db: Session):
+        super().__init__(Transaction, db)
+
+    def get_by_txn_id(self, txn_id: str) -> Optional[Transaction]:
+        return self.db.query(Transaction).filter(Transaction.txn_id == txn_id).first()
+
+    def list_filtered(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        status: Optional[str] = None,
+        category: Optional[str] = None,
+        merchant: Optional[str] = None,
+        month_key: Optional[str] = None,
+        search: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        is_spend_only: bool = True
+    ) -> Tuple[List[Transaction], int]:
+        """Returns (transactions_list, total_count) matching query filters."""
+        query = self.db.query(Transaction)
+
+        if is_spend_only and status != "IGNORED":
+            query = query.filter(Transaction.is_spend == 1)
+
+        if status:
+            query = query.filter(Transaction.status == status)
+
+        if category and category != "All Categories":
+            query = query.filter(Transaction.category == category)
+
+        if merchant and merchant != "All Merchants":
+            query = query.filter(Transaction.merchant.ilike(f"%{merchant}%"))
+
+        if month_key and month_key != "All Months":
+            query = query.filter(Transaction.month_key == month_key)
+
+        if start_date:
+            query = query.filter(
+                func.coalesce(Transaction.transaction_date, func.substr(Transaction.sms_timestamp, 1, 10)) >= start_date
+            )
+
+        if end_date:
+            query = query.filter(
+                func.coalesce(Transaction.transaction_date, func.substr(Transaction.sms_timestamp, 1, 10)) <= end_date
+            )
+
+        if search and search.strip():
+            term = f"%{search.strip()}%"
+            # Match merchant, description, user_note, or raw_sms
+            query = query.filter(
+                or_(
+                    Transaction.merchant.ilike(term),
+                    Transaction.description.ilike(term),
+                    Transaction.user_note.ilike(term),
+                    Transaction.category.ilike(term)
+                )
+            )
+
+        total_count = query.count()
+
+        # Order by transaction date descending
+        items = query.order_by(
+            desc(func.coalesce(Transaction.transaction_date, func.substr(Transaction.sms_timestamp, 1, 10))),
+            desc(Transaction.created_at)
+        ).offset(offset).limit(limit).all()
+
+        return items, total_count
+
+    def get_inbox_queue(self) -> List[Transaction]:
+        """Returns transactions pending input or approval."""
+        return self.db.query(Transaction).filter(
+            Transaction.status.in_(["WAITING_INPUT", "READY_FOR_AI", "PROCESSING", "PENDING_APPROVAL"])
+        ).order_by(desc(Transaction.created_at)).all()
+
+    def upsert(self, data: Dict[str, Any]) -> Transaction:
+        """
+        Inserts or safely updates a transaction.
+        Preserves APPROVED status and final_amount immutability.
+        """
+        txn_id = data["txn_id"]
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        existing = self.get_by_txn_id(txn_id)
+        if existing is None:
+            # Create new
+            txn = Transaction(
+                txn_id=txn_id,
+                sms_timestamp=data.get("sms_timestamp"),
+                transaction_date=data.get("transaction_date") or (str(data.get("sms_timestamp", ""))[:10] or None),
+                raw_sms=data.get("raw_sms"),
+                payment_mode=data.get("payment_mode") or "UPI",
+                sms_amount=data.get("sms_amount"),
+                final_amount=data.get("final_amount") or data.get("sms_amount"),
+                merchant=data.get("merchant"),
+                bill_amount=data.get("bill_amount"),
+                category=data.get("category") or "Misc",
+                description=data.get("description"),
+                user_note=data.get("user_note"),
+                bill_file_id=data.get("bill_file_id"),
+                bill_link=data.get("bill_link"),
+                is_spend=data.get("is_spend", 1),
+                parse_check=data.get("parse_check"),
+                status=data.get("status") or "WAITING_INPUT",
+                telegram_msg_id=data.get("telegram_msg_id"),
+                source=data.get("source") or "android_sms",
+                spreadsheet_id=data.get("spreadsheet_id"),
+                month_key=data.get("month_key") or (str(data.get("transaction_date", ""))[:7] or None),
+                created_at=data.get("created_at") or now_iso,
+                updated_at=data.get("updated_at") or now_iso
+            )
+            self.db.add(txn)
+            self.db.commit()
+            self.db.refresh(txn)
+            return txn
+        else:
+            # Safe update without wiping populated fields with blanks
+            for key, val in data.items():
+                if key == "txn_id" or val is None:
+                    continue
+                if isinstance(val, str) and not val.strip():
+                    continue
+                # Status preservation: once APPROVED, do not revert to pending
+                if key == "status" and existing.status == "APPROVED" and val != "APPROVED":
+                    continue
+                # Final amount preservation
+                if key == "final_amount" and existing.status == "APPROVED" and existing.final_amount:
+                    continue
+                setattr(existing, key, val)
+
+            existing.updated_at = now_iso
+            self.db.commit()
+            self.db.refresh(existing)
+            return existing
+
+    def update_status(self, txn_id: str, new_status: str, final_amount: Optional[float] = None) -> Optional[Transaction]:
+        txn = self.get_by_txn_id(txn_id)
+        if txn:
+            txn.status = new_status
+            txn.updated_at = datetime.now(timezone.utc).isoformat()
+            if new_status == "APPROVED":
+                txn.approved_at = datetime.now(timezone.utc).isoformat()
+                if final_amount is not None:
+                    txn.final_amount = final_amount
+                elif not txn.final_amount:
+                    txn.final_amount = txn.bill_amount or txn.sms_amount
+            elif new_status == "IGNORED":
+                txn.rejected_at = datetime.now(timezone.utc).isoformat()
+                txn.is_spend = 0
+            self.db.commit()
+            self.db.refresh(txn)
+        return txn

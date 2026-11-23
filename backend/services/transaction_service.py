@@ -1,0 +1,178 @@
+"""
+Transaction Domain Service
+Handles business logic for manual expense creation, updating, deleting, and listing.
+"""
+
+import uuid
+from datetime import datetime, timezone
+from typing import Optional, List, Dict, Any, Tuple
+from sqlalchemy.orm import Session
+
+from backend.models.models import Transaction, BillItem
+from backend.repositories.transaction_repository import TransactionRepository
+from backend.repositories.bill_item_repository import BillItemRepository
+
+class TransactionService:
+    def __init__(self, db: Session):
+        self.db = db
+        self.txn_repo = TransactionRepository(db)
+        self.item_repo = BillItemRepository(db)
+
+    def list_transactions(
+        self,
+        page: int = 1,
+        page_size: int = 50,
+        status: Optional[str] = None,
+        category: Optional[str] = None,
+        merchant: Optional[str] = None,
+        month_key: Optional[str] = None,
+        search: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None
+    ) -> Dict[str, Any]:
+        offset = (page - 1) * page_size
+        items, total = self.txn_repo.list_filtered(
+            limit=page_size,
+            offset=offset,
+            status=status,
+            category=category,
+            merchant=merchant,
+            month_key=month_key,
+            search=search,
+            start_date=start_date,
+            end_date=end_date,
+            is_spend_only=True
+        )
+
+        result_items = []
+        for t in items:
+            result_items.append({
+                "txn_id": t.txn_id,
+                "date": t.transaction_date or (str(t.sms_timestamp)[:10] if t.sms_timestamp else None),
+                "amount": float(t.final_amount or t.sms_amount or 0.0),
+                "merchant": t.merchant or "Unknown",
+                "category": t.category or "Misc",
+                "payment_mode": t.payment_mode or "UPI",
+                "description": t.description or t.user_note or "",
+                "bill_link": t.bill_link or "",
+                "status": t.status,
+                "is_spend": bool(t.is_spend),
+                "parse_check": t.parse_check or "OK",
+                "has_receipt": bool(t.bill_file_id or t.bill_link),
+                "month_key": t.month_key or (t.transaction_date[:7] if t.transaction_date else "")
+            })
+
+        return {
+            "items": result_items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": max(1, (total + page_size - 1) // page_size)
+        }
+
+    def get_transaction_detail(self, txn_id: str) -> Optional[Dict[str, Any]]:
+        txn = self.txn_repo.get_by_txn_id(txn_id)
+        if not txn:
+            return None
+        items = self.item_repo.get_by_txn_id(txn_id)
+        return {
+            "txn_id": txn.txn_id,
+            "date": txn.transaction_date,
+            "sms_timestamp": txn.sms_timestamp,
+            "amount": float(txn.final_amount or txn.sms_amount or 0.0),
+            "sms_amount": float(txn.sms_amount or 0.0) if txn.sms_amount else None,
+            "bill_amount": float(txn.bill_amount or 0.0) if txn.bill_amount else None,
+            "merchant": txn.merchant,
+            "category": txn.category,
+            "payment_mode": txn.payment_mode,
+            "description": txn.description,
+            "user_note": txn.user_note,
+            "bill_link": txn.bill_link,
+            "status": txn.status,
+            "parse_check": txn.parse_check,
+            "source": txn.source,
+            "created_at": txn.created_at,
+            "approved_at": txn.approved_at,
+            "line_items": [
+                {
+                    "item_id": itm.item_id,
+                    "item_name": itm.item_name,
+                    "micro_category": itm.micro_category,
+                    "quantity": itm.quantity,
+                    "unit": itm.unit,
+                    "line_price": itm.line_price,
+                    "bill_link": itm.bill_link
+                }
+                for itm in items
+            ]
+        }
+
+    def create_manual_transaction(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Creates a manual expense entered directly by the user via UI."""
+        txn_id = f"manual_{uuid.uuid4().hex[:10]}"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        date_str = data.get("date") or datetime.now().strftime("%Y-%m-%d")
+        month_key = date_str[:7]
+        amount = float(data.get("amount") or 0.0)
+
+        txn = Transaction(
+            txn_id=txn_id,
+            sms_timestamp=now_iso,
+            transaction_date=date_str,
+            raw_sms=data.get("note", "Manual entry"),
+            payment_mode=data.get("payment_mode", "UPI"),
+            sms_amount=amount,
+            final_amount=amount,
+            merchant=data.get("merchant", "Custom Spend"),
+            bill_amount=amount if data.get("bill_link") else None,
+            category=data.get("category", "Misc"),
+            description=data.get("description", data.get("note", "")),
+            user_note=data.get("note", ""),
+            bill_link=data.get("bill_link", ""),
+            is_spend=1,
+            parse_check="OK (Manual Entry)",
+            status="APPROVED",  # Manually entered expenses are immediately approved
+            source="manual_ui",
+            month_key=month_key,
+            created_at=now_iso,
+            updated_at=now_iso,
+            approved_at=now_iso
+        )
+        self.db.add(txn)
+        self.db.commit()
+        self.db.refresh(txn)
+
+        return self.get_transaction_detail(txn_id)
+
+    def update_transaction(self, txn_id: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        txn = self.txn_repo.get_by_txn_id(txn_id)
+        if not txn:
+            return None
+
+        if "merchant" in data and data["merchant"]:
+            txn.merchant = data["merchant"]
+        if "category" in data and data["category"]:
+            txn.category = data["category"]
+        if "amount" in data and data["amount"] is not None:
+            txn.final_amount = float(data["amount"])
+        if "payment_mode" in data and data["payment_mode"]:
+            txn.payment_mode = data["payment_mode"]
+        if "description" in data:
+            txn.description = data["description"]
+        if "date" in data and data["date"]:
+            txn.transaction_date = data["date"]
+            txn.month_key = data["date"][:7]
+
+        txn.updated_at = datetime.now(timezone.utc).isoformat()
+        self.db.commit()
+        self.db.refresh(txn)
+
+        return self.get_transaction_detail(txn_id)
+
+    def delete_transaction(self, txn_id: str) -> bool:
+        txn = self.txn_repo.get_by_txn_id(txn_id)
+        if not txn:
+            return False
+        self.db.delete(txn)
+        self.db.commit()
+        return True

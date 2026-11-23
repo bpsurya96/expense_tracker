@@ -1,0 +1,52 @@
+"""
+Inbox & Approval Triage API Router
+Manages automated bank SMS transactions requiring human review.
+"""
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from backend.core.database import get_db
+from backend.services.approval_service import ApprovalService
+from backend.api.schemas.schemas import ApprovalRequest, RejectRequest
+
+router = APIRouter(prefix="/inbox", tags=["Inbox & Approvals"])
+
+@router.get("")
+def list_inbox(db: Session = Depends(get_db)):
+    service = ApprovalService(db)
+    items = service.list_inbox_items()
+    return {
+        "items": items,
+        "count": len(items)
+    }
+
+@router.post("/{txn_id}/approve")
+def approve_transaction(
+    txn_id: str,
+    payload: ApprovalRequest = ApprovalRequest(),
+    db: Session = Depends(get_db)
+):
+    service = ApprovalService(db)
+    result = service.approve_transaction(
+        txn_id=txn_id,
+        category=payload.category,
+        merchant=payload.merchant,
+        final_amount=payload.final_amount,
+        description=payload.description
+    )
+    if not result:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    return {"ok": True, "transaction": result}
+
+@router.post("/{txn_id}/reject")
+def reject_transaction(
+    txn_id: str,
+    payload: RejectRequest = RejectRequest(),
+    db: Session = Depends(get_db)
+):
+    service = ApprovalService(db)
+    result = service.reject_transaction(txn_id=txn_id, reason=payload.reason)
+    if not result:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    return {"ok": True, "transaction": result}
