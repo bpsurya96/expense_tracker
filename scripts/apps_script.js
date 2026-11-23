@@ -162,7 +162,7 @@ function handleIncomingSms(data, cfg) {
 
   const replyMarkup = {
     inline_keyboard: [[
-      { text: "💸 Spend", callback_data: `spend:${txnId}` },
+      { text: "💸 Spend", callback_data: `spend:${txnId}:${amount}:${mode}` },
       { text: "🚫 Not a Spend", callback_data: `ign:${txnId}` }
     ]]
   };
@@ -331,13 +331,86 @@ function handleCallbackQuery(cb, cfg) {
   const parts = (cb.data || "").split(":");
   const action = parts[0];
   const txnId = parts[1] || "";
-  const sheet = getSheet(cfg.INBOX_SHEET_NAME, cfg);
-  const nowIso = new Date().toISOString();
+  const extra = parts[2] || "";
 
   if (action === "noop") return;
 
+  // FAST PATH 1: User tapped [💸 Spend] -> Instantly update buttons with ZERO sheet access
+  if (action === "spend") {
+    const amt = parts[2] || extractSmsAmount(cb.message.text || "") || "";
+    const mode = parts[3] || (/upi/i.test(cb.message.text || "") ? "UPI" : "Card");
+
+    tgApi("editMessageText", {
+      chat_id: cfg.CHAT_ID,
+      message_id: cb.message.message_id,
+      text: `${cb.message.text}\n\n💸 *Expense Confirmed — ₹${amt} (${mode})*\nHow would you like to add details?`,
+      parse_mode: "Markdown",
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: "✍️ Text Note", callback_data: `opt_text:${txnId}:${amt}` },
+            { text: "📷 Bill Photo (+ Note)", callback_data: `opt_photo:${txnId}:${amt}` }
+          ],
+          [
+            { text: "⏭️ Skip (SMS Only)", callback_data: `skip:${txnId}` }
+          ]
+        ]
+      }
+    }, cfg);
+    return;
+  }
+
+  // FAST PATH 2: User tapped [📷 Bill Photo (+ Note)] -> Instantly send force_reply prompt with ZERO sheet access
+  if (action === "opt_photo") {
+    const amt = parts[2] || extractSmsAmount(cb.message.text || "") || "";
+    setActiveInputState(txnId, "photo");
+
+    const sent = tgApi("sendMessage", {
+      chat_id: cfg.CHAT_ID,
+      reply_to_message_id: cb.message.message_id,
+      text: `📷 *Upload Bill Photo for ₹${amt}*\nSend the bill photo now (you can add notes in the caption):`,
+      parse_mode: "Markdown",
+      reply_markup: {
+        force_reply: true,
+        selective: true
+      }
+    }, cfg);
+    if (sent && sent.result) {
+      const promptId = String(sent.result.message_id);
+      CacheService.getScriptCache().put("ACTIVE_PROMPT_MSG_ID", promptId, 1800);
+      PropertiesService.getScriptProperties().setProperty("ACTIVE_PROMPT_MSG_ID", promptId);
+    }
+    return;
+  }
+
+  // FAST PATH 3: User tapped [✍️ Text Note] -> Instantly send force_reply prompt with ZERO sheet access
+  if (action === "opt_text") {
+    const amt = parts[2] || extractSmsAmount(cb.message.text || "") || "";
+    setActiveInputState(txnId, "text");
+
+    const sent = tgApi("sendMessage", {
+      chat_id: cfg.CHAT_ID,
+      reply_to_message_id: cb.message.message_id,
+      text: `✍️ *Add Note for ₹${amt}*\nReply to this message with what you paid for:`,
+      parse_mode: "Markdown",
+      reply_markup: {
+        force_reply: true,
+        selective: true
+      }
+    }, cfg);
+    if (sent && sent.result) {
+      const promptId = String(sent.result.message_id);
+      CacheService.getScriptCache().put("ACTIVE_PROMPT_MSG_ID", promptId, 1800);
+      PropertiesService.getScriptProperties().setProperty("ACTIVE_PROMPT_MSG_ID", promptId);
+    }
+    return;
+  }
+
+  // ACTIONS REQUIRING GOOGLE SHEETS ACCESS:
+  const sheet = getSheet(cfg.INBOX_SHEET_NAME, cfg);
+  const nowIso = new Date().toISOString();
+
   if (action === "ok_all") {
-    // 2. Immediately clear buttons so user cannot double-click
     tgApi("editMessageReplyMarkup", {
       chat_id: cfg.CHAT_ID,
       message_id: cb.message.message_id,
@@ -449,87 +522,12 @@ function handleCallbackQuery(cb, cfg) {
     sheet.getRange(rowIdx, COL.STATUS).setValue("IGNORED");
     sheet.getRange(rowIdx, COL.IS_SPEND).setValue("FALSE");
     sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
-    const activeTxn = PropertiesService.getScriptProperties().getProperty("ACTIVE_INPUT_TXN");
-    if (activeTxn === txnId) clearActiveInputState();
+    clearActiveInputState();
     updateButtonMessage(cb, "🚫 Marked as Not a Spend (Ignored).", cfg);
-  } else if (action === "spend") {
-    sheet.getRange(rowIdx, COL.IS_SPEND).setValue("TRUE");
-    sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
-    const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
-    const mode = sheet.getRange(rowIdx, COL.MODE).getValue() || "Card";
-
-    tgApi("editMessageText", {
-      chat_id: cfg.CHAT_ID,
-      message_id: cb.message.message_id,
-      text: `${cb.message.text}\n\n💸 *Expense Confirmed — ₹${amt} (${mode})*\nHow would you like to add details?`,
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [
-          [
-            { text: "✍️ Text Note", callback_data: `opt_text:${txnId}` },
-            { text: "📷 Bill Photo (+ Note)", callback_data: `opt_photo:${txnId}` }
-          ],
-          [
-            { text: "⏭️ Skip (SMS Only)", callback_data: `skip:${txnId}` }
-          ]
-        ]
-      }
-    }, cfg);
-  } else if (action === "opt_text") {
-    setActiveInputState(txnId, "text");
-    const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
-    const sent = tgApi("sendMessage", {
-      chat_id: cfg.CHAT_ID,
-      reply_to_message_id: cb.message.message_id,
-      text: `✍️ *Add Note for ₹${amt}*\nReply to this message with what you paid for:`,
-      parse_mode: "Markdown",
-      reply_markup: {
-        force_reply: true,
-        selective: true
-      }
-    }, cfg);
-    if (sent && sent.result) {
-      PropertiesService.getScriptProperties().setProperty("ACTIVE_PROMPT_MSG_ID", String(sent.result.message_id));
-    }
-    tgApi("editMessageReplyMarkup", {
-      chat_id: cfg.CHAT_ID,
-      message_id: cb.message.message_id,
-      reply_markup: {
-        inline_keyboard: [[
-          { text: "✍️ Waiting for text note...", callback_data: `noop:${txnId}` }
-        ]]
-      }
-    }, cfg);
-  } else if (action === "opt_photo") {
-    setActiveInputState(txnId, "photo");
-    const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
-    const sent = tgApi("sendMessage", {
-      chat_id: cfg.CHAT_ID,
-      reply_to_message_id: cb.message.message_id,
-      text: `📷 *Upload Bill Photo for ₹${amt}*\nSend the bill photo now (you can add notes in the caption):`,
-      parse_mode: "Markdown",
-      reply_markup: {
-        force_reply: true,
-        selective: true
-      }
-    }, cfg);
-    if (sent && sent.result) {
-      PropertiesService.getScriptProperties().setProperty("ACTIVE_PROMPT_MSG_ID", String(sent.result.message_id));
-    }
-    tgApi("editMessageReplyMarkup", {
-      chat_id: cfg.CHAT_ID,
-      message_id: cb.message.message_id,
-      reply_markup: {
-        inline_keyboard: [[
-          { text: "📷 Waiting for bill photo...", callback_data: `noop:${txnId}` }
-        ]]
-      }
-    }, cfg);
   } else if (action === "skip") {
     sheet.getRange(rowIdx, COL.STATUS).setValue("READY_FOR_AI");
     sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
-    const activeTxn = PropertiesService.getScriptProperties().getProperty("ACTIVE_INPUT_TXN");
-    if (activeTxn === txnId) clearActiveInputState();
+    clearActiveInputState();
     updateButtonMessage(cb, "⏭️ Queued for SMS-only Ollama parsing.", cfg);
   } else if (action === "ok" || action === "bill") {
     const useBillAmt = (action === "bill");
@@ -853,8 +851,11 @@ function getSheet(name, cfg) {
 }
 
 function findRowByCol(sheet, colNum, target) {
-  const vals = sheet.getRange(1, colNum, sheet.getLastRow(), 1).getValues();
-  for (let i = 1; i < vals.length; i++) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return -1;
+  const vals = sheet.getRange(1, colNum, lastRow, 1).getValues();
+  // Search bottom-up since newer transactions are at the bottom!
+  for (let i = vals.length - 1; i >= 1; i--) {
     if (String(vals[i][0]) === String(target)) return i + 1;
   }
   return -1;
@@ -899,10 +900,18 @@ function findWaitingRows(sheet) {
 }
 
 function resolveTargetTransaction(msg, sheet, cfg) {
-  const props = PropertiesService.getScriptProperties();
-  const activeTxn = props.getProperty("ACTIVE_INPUT_TXN");
-  const activePromptMsgId = props.getProperty("ACTIVE_PROMPT_MSG_ID");
-  const activeTimeStr = props.getProperty("ACTIVE_INPUT_TIME");
+  const cache = CacheService.getScriptCache();
+  let activeTxn = cache.get("ACTIVE_INPUT_TXN");
+  let activePromptMsgId = cache.get("ACTIVE_PROMPT_MSG_ID");
+  let activeTimeStr = cache.get("ACTIVE_INPUT_TIME");
+
+  if (!activeTxn) {
+    const props = PropertiesService.getScriptProperties();
+    activeTxn = props.getProperty("ACTIVE_INPUT_TXN");
+    activePromptMsgId = props.getProperty("ACTIVE_PROMPT_MSG_ID");
+    activeTimeStr = props.getProperty("ACTIVE_INPUT_TIME");
+  }
+
   const activeTime = activeTimeStr ? parseInt(activeTimeStr, 10) : 0;
   const isRecentActive = (Date.now() - activeTime) < (30 * 60 * 1000); // 30 min window
 
@@ -960,13 +969,26 @@ function resolveTargetTransaction(msg, sheet, cfg) {
 }
 
 function setActiveInputState(txnId, type) {
-  const props = PropertiesService.getScriptProperties();
-  props.setProperty("ACTIVE_INPUT_TXN", txnId);
-  props.setProperty("ACTIVE_INPUT_TYPE", type || "text");
-  props.setProperty("ACTIVE_INPUT_TIME", String(Date.now()));
+  const cache = CacheService.getScriptCache();
+  cache.put("ACTIVE_INPUT_TXN", txnId, 1800);
+  cache.put("ACTIVE_INPUT_TYPE", type || "text", 1800);
+  cache.put("ACTIVE_INPUT_TIME", String(Date.now()), 1800);
+
+  // Single batched remote call
+  PropertiesService.getScriptProperties().setProperties({
+    ACTIVE_INPUT_TXN: txnId,
+    ACTIVE_INPUT_TYPE: type || "text",
+    ACTIVE_INPUT_TIME: String(Date.now())
+  });
 }
 
 function clearActiveInputState() {
+  const cache = CacheService.getScriptCache();
+  cache.remove("ACTIVE_INPUT_TXN");
+  cache.remove("ACTIVE_INPUT_TYPE");
+  cache.remove("ACTIVE_INPUT_TIME");
+  cache.remove("ACTIVE_PROMPT_MSG_ID");
+
   const props = PropertiesService.getScriptProperties();
   props.deleteProperty("ACTIVE_INPUT_TXN");
   props.deleteProperty("ACTIVE_INPUT_TYPE");
