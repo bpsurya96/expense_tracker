@@ -53,7 +53,15 @@ class GoogleSheetsService:
                 sid = SHEET_ID
         else:
             sid = sheet_id
-        return self.gc.open_by_key(sid)
+
+        try:
+            return self.gc.open_by_key(sid)
+        except Exception as exc:
+            # If dynamic active sheet is inaccessible (e.g. 403 or deleted), fallback to config SHEET_ID
+            if sid != SHEET_ID and SHEET_ID:
+                print(f"[{datetime.now().strftime('%H:%M:%S')}] ⚠️ Sheet '{sid}' inaccessible ({type(exc).__name__}). Falling back to config SHEET_ID '{SHEET_ID}'")
+                return self.gc.open_by_key(SHEET_ID)
+            raise
 
     def get_inbox_sheet(self, wb: gspread.Spreadsheet) -> gspread.Worksheet:
         """Returns the Inbox Queue worksheet, checking target name then legacy name."""

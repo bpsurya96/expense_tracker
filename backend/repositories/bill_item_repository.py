@@ -3,7 +3,7 @@ Bill Item Repository
 Handles persistence and micro-item grocery search.
 """
 
-from typing import List, Optional
+from typing import List
 from sqlalchemy.orm import Session
 from backend.models.models import BillItem
 from backend.repositories.base_repository import BaseRepository

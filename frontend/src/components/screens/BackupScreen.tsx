@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { ShieldCheck, HardDrive, Cloud, RefreshCw, CheckCircle, AlertCircle, Clock } from 'lucide-react';
+import { ShieldCheck, HardDrive, Cloud, RefreshCw, Clock } from 'lucide-react';
 import { api } from '../../lib/api';
 import { BackupStatus } from '../../types';
 
@@ -9,19 +9,15 @@ interface BackupScreenProps {
 
 export const BackupScreen: React.FC<BackupScreenProps> = ({ currentMonth }) => {
   const [status, setStatus] = useState<BackupStatus | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
   const [backingUp, setBackingUp] = useState<boolean>(false);
   const [message, setMessage] = useState<string | null>(null);
 
   const loadStatus = async () => {
     try {
-      setLoading(true);
       const res = await api.getBackupStatus();
       setStatus(res);
     } catch (err) {
       console.error(err);
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -33,7 +29,7 @@ export const BackupScreen: React.FC<BackupScreenProps> = ({ currentMonth }) => {
     try {
       setBackingUp(true);
       setMessage(null);
-      const res = await api.triggerBackup(currentMonth);
+      await api.triggerBackup(currentMonth);
       setMessage(`✅ Backup completed successfully for ${currentMonth}! Local database copy and Google Drive snapshot created.`);
       loadStatus();
     } catch (err: any) {

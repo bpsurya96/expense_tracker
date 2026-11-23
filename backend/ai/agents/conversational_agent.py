@@ -3,7 +3,7 @@ Agent 5: Conversational Finance Agent
 Multi-turn conversational assistant with grounded answers and tool delegation.
 """
 
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional
 from backend.ai.base_agent import BaseAgent, AgentMetadata, AgentRegistry
 from backend.ai.agents.insights_agent import FinancialInsightsAgent
 from backend.ai.agents.budget_agent import BudgetPlanningAgent

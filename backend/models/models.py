@@ -3,10 +3,8 @@ SQLAlchemy 2.0 Declarative Models
 Maps to all 9 existing tables in SQLite with 100% schema parity, plus Budget model.
 """
 
-from datetime import datetime, timezone
-from typing import Optional, List
 from sqlalchemy import (
-    Column, String, Float, Integer, Text, ForeignKey, Index, DateTime
+    Column, String, Float, Integer, Text, ForeignKey
 )
 from sqlalchemy.orm import relationship
 

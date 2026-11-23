@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Sparkles, Check, UploadCloud } from 'lucide-react';
+import { X } from 'lucide-react';
 import { api } from '../../lib/api';
 
 interface AddExpenseModalProps {
@@ -15,16 +15,16 @@ const CATEGORIES = [
 ];
 
 export const AddExpenseModal: React.FC<AddExpenseModalProps> = ({ isOpen, onClose, onCreated }) => {
-  if (!isOpen) return null;
-
   const [amount, setAmount] = useState<string>('');
   const [merchant, setMerchant] = useState<string>('');
   const [category, setCategory] = useState<string>('Groceries');
   const [paymentMode, setPaymentMode] = useState<string>('UPI');
-  const [date, setDate] = useState<string>(new Date().toISOString().split('T')[0]);
+  const [date, setDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
   const [description, setDescription] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+
+  if (!isOpen) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

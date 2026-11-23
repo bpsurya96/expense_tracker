@@ -5,10 +5,10 @@ Handles business logic for manual expense creation, updating, deleting, and list
 
 import uuid
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any
 from sqlalchemy.orm import Session
 
-from backend.models.models import Transaction, BillItem
+from backend.models.models import Transaction
 from backend.repositories.transaction_repository import TransactionRepository
 from backend.repositories.bill_item_repository import BillItemRepository
 

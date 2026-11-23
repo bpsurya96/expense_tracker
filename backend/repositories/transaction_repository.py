@@ -5,10 +5,10 @@ Handles transactional operations, multi-faceted filtering, search, and status pr
 
 from typing import Optional, List, Dict, Any, Tuple
 from datetime import datetime, timezone
-from sqlalchemy import or_, and_, desc, func
+from sqlalchemy import or_, desc, func
 from sqlalchemy.orm import Session
 
-from backend.models.models import Transaction, BillItem
+from backend.models.models import Transaction
 from backend.repositories.base_repository import BaseRepository
 
 class TransactionRepository(BaseRepository[Transaction]):

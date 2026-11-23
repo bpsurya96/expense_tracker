@@ -13,7 +13,7 @@ import sys
 import time
 import tempfile
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any
+from typing import List, Dict, Any
 from pathlib import Path
 
 # Add project root to sys.path
@@ -30,16 +30,11 @@ from googleapiclient.http import MediaIoBaseDownload
 
 from config import (
     SERVICE_ACCOUNT_FILE,
-    SHEET_ID,
     BILLS_ROOT_FOLDER_ID,
     APPS_SCRIPT_URL,
     SMS_SECRET,
     OLLAMA_MODEL,
     POLL_INTERVAL_SECONDS,
-    AUTO_TIMEOUT_HOURS,
-    STUCK_LOCK_MINUTES,
-    INBOX_SHEET_NAME,
-    APPROVED_SHEET_NAME,
     DB_PATH
 )
 from database.connection import get_db_connection, init_db
@@ -188,7 +183,8 @@ class SyncWorker:
             wb, drive = self.get_clients()
             ws = sheets_svc.get_inbox_sheet(wb)
         except Exception as auth_err:
-            print(f"[{datetime.now().strftime('%H:%M:%S')}] Google API authentication error: {auth_err}")
+            err_msg = str(auth_err).strip() or repr(auth_err) or "Permission Denied / Inaccessible Sheet"
+            print(f"[{datetime.now().strftime('%H:%M:%S')}] Google API authentication error ({type(auth_err).__name__}): {err_msg}")
             return
 
         rules = self.load_rules_from_db(conn)
@@ -449,7 +445,8 @@ class SyncWorker:
             self.ensure_approved_columns(init_wb)
             print(f"[{datetime.now().strftime('%H:%M:%S')}] ✅ SQLite Database & Two-Tab Sheets initialized.")
         except Exception as init_err:
-            print(f"Setup note: {init_err}")
+            err_msg = str(init_err).strip() or repr(init_err) or "Initialization error"
+            print(f"Setup note ({type(init_err).__name__}): {err_msg}")
 
         print(
             f"Sync Worker active using AgentSupervisor ({OLLAMA_MODEL}). "

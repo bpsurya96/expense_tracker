@@ -3,7 +3,6 @@ Database Connection Management
 Handles SQLite connection pooling, WAL mode, foreign keys, and dictionary-like row access.
 """
 
-import os
 import sqlite3
 from pathlib import Path
 from typing import Generator

@@ -2,7 +2,7 @@
 
 ## Overview
 
-The Expense Tracker is an automated, AI-augmented personal bookkeeping system that connects bank SMS notifications, receipt image processing, Telegram approval workflows, permanent local SQLite storage, a Two-Tab Google Sheets operational relay, and an ezBookkeeping-inspired Streamlit analytics hub.
+The Expense Tracker is an automated, AI-augmented personal bookkeeping system that connects bank SMS notifications, receipt image processing, Telegram approval workflows, permanent local SQLite storage, a Two-Tab Google Sheets operational relay, a high-performance FastAPI backend, a multi-agent AI system, and a consumer-grade React 18 + Tailwind CSS v4 Single Page Application.
 
 ```text
  ┌─────────────────┐      HTTP POST      ┌─────────────────────────┐
@@ -46,14 +46,16 @@ The Expense Tracker is an automated, AI-augmented personal bookkeeping system th
                                   │
                                   ▼
  ┌─────────────────────────────────────────────────────────────────┐
- │               Streamlit ezBookkeeping Hub (app.py)              │
+ │       React 18 + Vite Web App & FastAPI Backend (run.py)        │
  │                                                                 │
- │ • 📊 Overview & Daily Transaction Calendar Heatmap              │
- │ • 🌳 Hierarchical Spend Treemap                                 │
- │ • 📑 Date-Grouped Transaction Ledger                            │
- │ • 🛒 Micro-Item Grocery Explorer (Milk, Carrot, Bread, etc.)    │
- │ • 🧠 AI Insights & Natural Language Query Explorer              │
- │ • 🗓️ Monthly Spreadsheet Management, Backups & Rollover         │
+ │ • 📊 Screen A: Dashboard & Spending Wave Trend (Recharts)       │
+ │ • 📑 Screen B: Date-Grouped Transaction Ledger & Receipt Drawer │
+ │ • 📥 Screen C: Inbox & Triage 1-Click Human Approval Queue      │
+ │ • 🧠 Screen D: Conversational Multi-Agent AI Financial Chat     │
+ │ • 📈 Screen E: Reports & Analytics Breakdown with CSV Export    │
+ │ • 🎯 Screen F: Budget Management & Real-time Pace Gauge         │
+ │ • 🛡️ Screen G: Backup Freshness & Instant Protected Backup       │
+ │ • ⚙️ Screen H: Settings, Currency, & Integration Health Status  │
  └─────────────────────────────────────────────────────────────────┘
 ```
 

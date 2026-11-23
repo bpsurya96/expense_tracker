@@ -4,7 +4,7 @@ Provides consistent, case-insensitive, noise-tolerant merchant matching and norm
 """
 
 import re
-from typing import List, Tuple, Dict, Any, Optional
+from typing import List, Tuple, Dict, Any
 
 # Standard suffixes to strip when normalizing merchant names
 COMMON_SUFFIXES = [

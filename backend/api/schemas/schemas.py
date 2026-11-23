@@ -2,7 +2,7 @@
 Pydantic v2 DTO Schemas for API Requests & Responses
 """
 
-from typing import Optional, List, Dict, Any
+from typing import Optional
 from pydantic import BaseModel, Field
 
 class TransactionCreate(BaseModel):
