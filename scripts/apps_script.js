@@ -154,17 +154,16 @@ function handleIncomingSms(data, cfg) {
   const sheet = getSheet(cfg.INBOX_SHEET_NAME, cfg);
   if (findRowByCol(sheet, COL.TXN_ID, txnId) !== -1) return; // Deduplicate
 
+  // Stage 1: Ask if this transaction is an expense
   const promptText =
     `💳 *Payment Detected — ₹${amount} (${mode})*\n` +
     `_${escapeMd(body.slice(0, 160))}_\n\n` +
-    `↩️ *Reply to this message* with:\n` +
-    `📷 A bill photo, OR\n` +
-    `✍️ What you paid for (e.g. "auto from Velachery to Guindy")`;
+    `*Is this an expense?*`;
 
   const replyMarkup = {
     inline_keyboard: [[
-      { text: "🚫 Not a Spend", callback_data: `ign:${txnId}` },
-      { text: "⏭️ Parse SMS Only", callback_data: `skip:${txnId}` }
+      { text: "💸 Spend", callback_data: `spend:${txnId}` },
+      { text: "🚫 Not a Spend", callback_data: `ign:${txnId}` }
     ]]
   };
 
@@ -188,26 +187,81 @@ function handleIncomingSms(data, cfg) {
 // === TELEGRAM MESSAGE HANDLER (Photo / Text Reply) ===
 function handleTelegramMessage(msg, cfg) {
   const sheet = getSheet(cfg.INBOX_SHEET_NAME, cfg);
-  let rowIdx = -1;
+  const isImage = Boolean(msg.photo || (msg.document && (msg.document.mime_type || "").startsWith("image/")));
+  const isText = Boolean(msg.text && !msg.text.startsWith("/"));
 
-  // Match exact transaction if user replied to a specific payment prompt
-  if (msg.reply_to_message) {
-    rowIdx = findRowByCol(sheet, COL.TG_MSG_ID, String(msg.reply_to_message.message_id));
+  if (!isImage && !isText) return;
+
+  const target = resolveTargetTransaction(msg, sheet, cfg);
+
+  // If ambiguous (multiple transactions waiting and input was sent without a direct reply or active session):
+  if (target.disambiguationNeeded) {
+    if (isImage) {
+      const fileId = msg.photo
+        ? msg.photo[msg.photo.length - 1].file_id
+        : msg.document.file_id;
+      const shortKey = makeShortHash(fileId + "|" + Date.now()).slice(0, 8);
+      PropertiesService.getScriptProperties().setProperty(
+        "PEND_BILL_" + shortKey,
+        JSON.stringify({ fileId: fileId, caption: msg.caption || "", createdAt: Date.now() })
+      );
+      const buttons = target.candidates.slice(0, 5).map(c => [{
+        text: `💳 ₹${c.amt} (${c.mode}) — ${c.snippet}`,
+        callback_data: `sel_bill:${c.txnId}:${shortKey}`
+      }]);
+      buttons.push([{ text: "❌ Cancel Attachment", callback_data: `cancel_bill:${shortKey}` }]);
+
+      tgApi("sendMessage", {
+        chat_id: cfg.CHAT_ID,
+        reply_to_message_id: msg.message_id,
+        text: `⚠️ *Multiple payments are waiting for details.*\nWhich payment is this bill photo for?`,
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: buttons }
+      }, cfg);
+      return;
+    }
+
+    if (isText) {
+      const shortKey = makeShortHash(msg.text + "|" + Date.now()).slice(0, 8);
+      PropertiesService.getScriptProperties().setProperty(
+        "PEND_NOTE_" + shortKey,
+        JSON.stringify({ note: msg.text.trim(), createdAt: Date.now() })
+      );
+      const buttons = target.candidates.slice(0, 5).map(c => [{
+        text: `💳 ₹${c.amt} (${c.mode}) — ${c.snippet}`,
+        callback_data: `sel_note:${c.txnId}:${shortKey}`
+      }]);
+      buttons.push([{ text: "❌ Cancel Note", callback_data: `cancel_note:${shortKey}` }]);
+
+      tgApi("sendMessage", {
+        chat_id: cfg.CHAT_ID,
+        reply_to_message_id: msg.message_id,
+        text: `⚠️ *Multiple payments are waiting for details.*\nWhich payment is this note for?\n_${escapeMd(msg.text.trim())}_`,
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: buttons }
+      }, cfg);
+      return;
+    }
   }
-  // Fallback: attach to the most recent WAITING_INPUT row
-  if (rowIdx === -1) {
-    rowIdx = findLatestWaitingRow(sheet);
-  }
-  if (rowIdx === -1) {
-    // Stay silent if no pending payment is waiting for input
+
+  // If no waiting transaction found:
+  if (target.rowIdx === -1) {
+    if (isImage) {
+      tgApi("sendMessage", {
+        chat_id: cfg.CHAT_ID,
+        reply_to_message_id: msg.message_id,
+        text: "ℹ️ No pending transactions waiting for a bill.\nTo attach this bill to an earlier transaction, reply directly to that payment notification message."
+      }, cfg);
+    }
     return;
   }
 
-  const txnId = sheet.getRange(rowIdx, COL.TXN_ID).getValue();
+  const rowIdx = target.rowIdx;
+  const txnId = target.txnId;
   const nowIso = new Date().toISOString();
 
-  // Case A: User sent a bill photo (or document image)
-  if (msg.photo || (msg.document && (msg.document.mime_type || "").startsWith("image/"))) {
+  // Case A: User sent a bill photo
+  if (isImage) {
     const fileId = msg.photo
       ? msg.photo[msg.photo.length - 1].file_id
       : msg.document.file_id;
@@ -218,24 +272,32 @@ function handleTelegramMessage(msg, cfg) {
     sheet.getRange(rowIdx, COL.STATUS).setValue("READY_FOR_AI");
     sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
 
+    const activeTxn = PropertiesService.getScriptProperties().getProperty("ACTIVE_INPUT_TXN");
+    if (activeTxn === txnId) clearActiveInputState();
+
+    const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
     tgApi("sendMessage", {
       chat_id: cfg.CHAT_ID,
       reply_to_message_id: msg.message_id,
-      text: "📥 Bill saved to Drive Inbox. Queued for local Ollama parsing."
+      text: `📥 Bill saved to Drive for ₹${amt}. Queued for local Ollama parsing.`
     }, cfg);
     return;
   }
 
   // Case B: User typed a plain-text description ("auto from X to Y")
-  if (msg.text && !msg.text.startsWith("/")) {
+  if (isText) {
     sheet.getRange(rowIdx, COL.USER_NOTE).setValue(msg.text.trim());
     sheet.getRange(rowIdx, COL.STATUS).setValue("READY_FOR_AI");
     sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
 
+    const activeTxn = PropertiesService.getScriptProperties().getProperty("ACTIVE_INPUT_TXN");
+    if (activeTxn === txnId) clearActiveInputState();
+
+    const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
     tgApi("sendMessage", {
       chat_id: cfg.CHAT_ID,
       reply_to_message_id: msg.message_id,
-      text: "✍️ Note saved. Queued for local Ollama categorization."
+      text: `✍️ Note saved for ₹${amt}: "${msg.text.trim()}". Queued for local Ollama categorization.`
     }, cfg);
   }
 }
@@ -250,6 +312,8 @@ function handleCallbackQuery(cb, cfg) {
   const txnId = parts[1] || "";
   const sheet = getSheet(cfg.INBOX_SHEET_NAME, cfg);
   const nowIso = new Date().toISOString();
+
+  if (action === "noop") return;
 
   if (action === "ok_all") {
     // 2. Immediately clear buttons so user cannot double-click
@@ -270,6 +334,87 @@ function handleCallbackQuery(cb, cfg) {
     return;
   }
 
+  if (action === "cancel_bill") {
+    const shortKey = parts[1] || "";
+    PropertiesService.getScriptProperties().deleteProperty("PEND_BILL_" + shortKey);
+    tgApi("editMessageText", {
+      chat_id: cfg.CHAT_ID,
+      message_id: cb.message.message_id,
+      text: `${cb.message.text}\n\n❌ Bill attachment cancelled.`
+    }, cfg);
+    return;
+  }
+
+  if (action === "cancel_note") {
+    const shortKey = parts[1] || "";
+    PropertiesService.getScriptProperties().deleteProperty("PEND_NOTE_" + shortKey);
+    tgApi("editMessageText", {
+      chat_id: cfg.CHAT_ID,
+      message_id: cb.message.message_id,
+      text: `${cb.message.text}\n\n❌ Note attachment cancelled.`
+    }, cfg);
+    return;
+  }
+
+  if (action === "sel_bill") {
+    const targetTxnId = parts[1] || "";
+    const shortKey = parts[2] || "";
+    const propKey = "PEND_BILL_" + shortKey;
+    const rawData = PropertiesService.getScriptProperties().getProperty(propKey);
+    if (!rawData) {
+      updateButtonMessage(cb, "⚠️ Attachment session expired or already used.", cfg);
+      return;
+    }
+    const billData = JSON.parse(rawData);
+    PropertiesService.getScriptProperties().deleteProperty(propKey);
+
+    const rowIdx = findRowByCol(sheet, COL.TXN_ID, targetTxnId);
+    if (rowIdx === -1) {
+      updateButtonMessage(cb, "⚠️ Transaction not found in Inbox Queue.", cfg);
+      return;
+    }
+
+    const saved = saveTelegramFileToDrive(billData.fileId, `${targetTxnId}.jpg`, cfg);
+    sheet.getRange(rowIdx, COL.BILL_FILE_ID).setValue(saved.id);
+    sheet.getRange(rowIdx, COL.BILL_URL).setValue(saved.url);
+    if (billData.caption) {
+      sheet.getRange(rowIdx, COL.USER_NOTE).setValue(billData.caption);
+    }
+    sheet.getRange(rowIdx, COL.STATUS).setValue("READY_FOR_AI");
+    sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
+
+    const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
+    updateButtonMessage(cb, `✅ Bill attached to ₹${amt}. Queued for local Ollama parsing.`, cfg);
+    return;
+  }
+
+  if (action === "sel_note") {
+    const targetTxnId = parts[1] || "";
+    const shortKey = parts[2] || "";
+    const propKey = "PEND_NOTE_" + shortKey;
+    const rawData = PropertiesService.getScriptProperties().getProperty(propKey);
+    if (!rawData) {
+      updateButtonMessage(cb, "⚠️ Note session expired or already used.", cfg);
+      return;
+    }
+    const noteData = JSON.parse(rawData);
+    PropertiesService.getScriptProperties().deleteProperty(propKey);
+
+    const rowIdx = findRowByCol(sheet, COL.TXN_ID, targetTxnId);
+    if (rowIdx === -1) {
+      updateButtonMessage(cb, "⚠️ Transaction not found in Inbox Queue.", cfg);
+      return;
+    }
+
+    sheet.getRange(rowIdx, COL.USER_NOTE).setValue(noteData.note);
+    sheet.getRange(rowIdx, COL.STATUS).setValue("READY_FOR_AI");
+    sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
+
+    const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
+    updateButtonMessage(cb, `✍️ Note attached to ₹${amt}. Queued for local Ollama parsing.`, cfg);
+    return;
+  }
+
   const rowIdx = findRowByCol(sheet, COL.TXN_ID, txnId);
   if (rowIdx === -1) {
     tgApi("answerCallbackQuery", {
@@ -279,14 +424,92 @@ function handleCallbackQuery(cb, cfg) {
     return;
   }
 
-  if (action === "skip") {
+  if (action === "ign") {
+    sheet.getRange(rowIdx, COL.STATUS).setValue("IGNORED");
+    sheet.getRange(rowIdx, COL.IS_SPEND).setValue("FALSE");
+    sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
+    const activeTxn = PropertiesService.getScriptProperties().getProperty("ACTIVE_INPUT_TXN");
+    if (activeTxn === txnId) clearActiveInputState();
+    updateButtonMessage(cb, "🚫 Marked as Not a Spend (Ignored).", cfg);
+  } else if (action === "spend") {
+    sheet.getRange(rowIdx, COL.IS_SPEND).setValue("TRUE");
+    sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
+    const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
+    const mode = sheet.getRange(rowIdx, COL.MODE).getValue() || "Card";
+
+    tgApi("editMessageText", {
+      chat_id: cfg.CHAT_ID,
+      message_id: cb.message.message_id,
+      text: `${cb.message.text}\n\n💸 *Expense Confirmed — ₹${amt} (${mode})*\nHow would you like to add details?`,
+      parse_mode: "Markdown",
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: "✍️ Text Note", callback_data: `opt_text:${txnId}` },
+            { text: "📷 Bill Photo (+ Note)", callback_data: `opt_photo:${txnId}` }
+          ],
+          [
+            { text: "⏭️ Skip (SMS Only)", callback_data: `skip:${txnId}` }
+          ]
+        ]
+      }
+    }, cfg);
+  } else if (action === "opt_text") {
+    setActiveInputState(txnId, "text");
+    const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
+    const sent = tgApi("sendMessage", {
+      chat_id: cfg.CHAT_ID,
+      reply_to_message_id: cb.message.message_id,
+      text: `✍️ *Add Note for ₹${amt}*\nReply to this message with what you paid for:`,
+      parse_mode: "Markdown",
+      reply_markup: {
+        force_reply: true,
+        selective: true
+      }
+    }, cfg);
+    if (sent && sent.result) {
+      PropertiesService.getScriptProperties().setProperty("ACTIVE_PROMPT_MSG_ID", String(sent.result.message_id));
+    }
+    tgApi("editMessageReplyMarkup", {
+      chat_id: cfg.CHAT_ID,
+      message_id: cb.message.message_id,
+      reply_markup: {
+        inline_keyboard: [[
+          { text: "✍️ Waiting for text note...", callback_data: `noop:${txnId}` }
+        ]]
+      }
+    }, cfg);
+  } else if (action === "opt_photo") {
+    setActiveInputState(txnId, "photo");
+    const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
+    const sent = tgApi("sendMessage", {
+      chat_id: cfg.CHAT_ID,
+      reply_to_message_id: cb.message.message_id,
+      text: `📷 *Upload Bill Photo for ₹${amt}*\nSend the bill photo now (you can add notes in the caption):`,
+      parse_mode: "Markdown",
+      reply_markup: {
+        force_reply: true,
+        selective: true
+      }
+    }, cfg);
+    if (sent && sent.result) {
+      PropertiesService.getScriptProperties().setProperty("ACTIVE_PROMPT_MSG_ID", String(sent.result.message_id));
+    }
+    tgApi("editMessageReplyMarkup", {
+      chat_id: cfg.CHAT_ID,
+      message_id: cb.message.message_id,
+      reply_markup: {
+        inline_keyboard: [[
+          { text: "📷 Waiting for bill photo...", callback_data: `noop:${txnId}` }
+        ]]
+      }
+    }, cfg);
+  } else if (action === "skip") {
     sheet.getRange(rowIdx, COL.STATUS).setValue("READY_FOR_AI");
     sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
+    const activeTxn = PropertiesService.getScriptProperties().getProperty("ACTIVE_INPUT_TXN");
+    if (activeTxn === txnId) clearActiveInputState();
     updateButtonMessage(cb, "⏭️ Queued for SMS-only Ollama parsing.", cfg);
-  } else if (action === "ign") {
-    sheet.getRange(rowIdx, COL.STATUS).setValue("IGNORED");
-    sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
-    updateButtonMessage(cb, "🚫 Marked as Not a Spend (Ignored).", cfg);
   } else if (action === "ok" || action === "bill") {
     const useBillAmt = (action === "bill");
     const committed = commitRowToApproved(sheet, rowIdx, useBillAmt, cfg);
@@ -617,18 +840,117 @@ function findRowByCol(sheet, colNum, target) {
 }
 
 function findLatestWaitingRow(sheet) {
+  const waiting = findWaitingRows(sheet);
+  return waiting.length > 0 ? waiting[0].rowIdx : -1;
+}
+
+function findWaitingRows(sheet) {
   const lastRow = sheet.getLastRow();
-  if (lastRow <= 1) return -1;
-  const vals = sheet.getRange(1, 1, lastRow, 16).getValues();
-  for (let i = vals.length - 1; i >= 1; i--) {
-    const status = vals[i][COL.STATUS - 1];
-    const billId = vals[i][COL.BILL_FILE_ID - 1];
-    // Match any recent item waiting for input, or ready for AI that doesn't have a bill yet
+  if (lastRow <= 1) return [];
+  const vals = sheet.getRange(2, 1, lastRow - 1, 16).getValues();
+  const waiting = [];
+
+  for (let i = vals.length - 1; i >= 0; i--) {
+    const rowNum = i + 2;
+    const txnId = String(vals[i][COL.TXN_ID - 1] || "");
+    const status = String(vals[i][COL.STATUS - 1] || "");
+    const billId = String(vals[i][COL.BILL_FILE_ID - 1] || "");
+    const isSpend = String(vals[i][COL.IS_SPEND - 1] || "").toUpperCase();
+
+    // Skip ignored or non-spend transactions
+    if (status === "IGNORED" || isSpend === "FALSE") continue;
+
     if (status === "WAITING_INPUT" || (status === "READY_FOR_AI" && !billId)) {
-      return i + 1;
+      const amt = vals[i][COL.SMS_AMT - 1] || "0";
+      const mode = vals[i][COL.MODE - 1] || "Card";
+      const rawSms = String(vals[i][COL.RAW_SMS - 1] || "");
+      const snippet = escapeMd(rawSms.replace(/[\r\n]+/g, " ").slice(0, 24));
+      waiting.push({
+        rowIdx: rowNum,
+        txnId: txnId,
+        amt: amt,
+        mode: mode,
+        snippet: snippet || txnId
+      });
     }
   }
-  return -1;
+  return waiting;
+}
+
+function resolveTargetTransaction(msg, sheet, cfg) {
+  const props = PropertiesService.getScriptProperties();
+  const activeTxn = props.getProperty("ACTIVE_INPUT_TXN");
+  const activePromptMsgId = props.getProperty("ACTIVE_PROMPT_MSG_ID");
+  const activeTimeStr = props.getProperty("ACTIVE_INPUT_TIME");
+  const activeTime = activeTimeStr ? parseInt(activeTimeStr, 10) : 0;
+  const isRecentActive = (Date.now() - activeTime) < (30 * 60 * 1000); // 30 min window
+
+  // Check 1: User replied directly to a message
+  if (msg.reply_to_message) {
+    const repliedMsgId = String(msg.reply_to_message.message_id);
+
+    // 1a. User replied to the prompt message created during opt_text / opt_photo
+    if (activePromptMsgId && repliedMsgId === activePromptMsgId && isRecentActive && activeTxn) {
+      const idx = findRowByCol(sheet, COL.TXN_ID, activeTxn);
+      if (idx !== -1) {
+        return { rowIdx: idx, txnId: activeTxn, disambiguationNeeded: false };
+      }
+    }
+
+    // 1b. User replied to the original Telegram SMS notification message
+    const idx = findRowByCol(sheet, COL.TG_MSG_ID, repliedMsgId);
+    if (idx !== -1) {
+      const tId = sheet.getRange(idx, COL.TXN_ID).getValue();
+      return { rowIdx: idx, txnId: tId, disambiguationNeeded: false };
+    }
+  }
+
+  // Check 2: Active input session (User tapped [Text Note] or [Bill Photo] within 30m)
+  if (isRecentActive && activeTxn) {
+    const idx = findRowByCol(sheet, COL.TXN_ID, activeTxn);
+    if (idx !== -1) {
+      const status = sheet.getRange(idx, COL.STATUS).getValue();
+      if (status === "WAITING_INPUT" || status === "READY_FOR_AI") {
+        return { rowIdx: idx, txnId: activeTxn, disambiguationNeeded: false };
+      }
+    }
+  }
+
+  // Check 3: Check candidate transactions waiting for details in Inbox Queue
+  const candidates = findWaitingRows(sheet);
+  if (candidates.length === 1) {
+    return {
+      rowIdx: candidates[0].rowIdx,
+      txnId: candidates[0].txnId,
+      disambiguationNeeded: false
+    };
+  }
+
+  if (candidates.length > 1) {
+    return {
+      rowIdx: -1,
+      txnId: null,
+      disambiguationNeeded: true,
+      candidates: candidates
+    };
+  }
+
+  return { rowIdx: -1, txnId: null, disambiguationNeeded: false };
+}
+
+function setActiveInputState(txnId, type) {
+  const props = PropertiesService.getScriptProperties();
+  props.setProperty("ACTIVE_INPUT_TXN", txnId);
+  props.setProperty("ACTIVE_INPUT_TYPE", type || "text");
+  props.setProperty("ACTIVE_INPUT_TIME", String(Date.now()));
+}
+
+function clearActiveInputState() {
+  const props = PropertiesService.getScriptProperties();
+  props.deleteProperty("ACTIVE_INPUT_TXN");
+  props.deleteProperty("ACTIVE_INPUT_TYPE");
+  props.deleteProperty("ACTIVE_INPUT_TIME");
+  props.deleteProperty("ACTIVE_PROMPT_MSG_ID");
 }
 
 function makeShortHash(str) {
