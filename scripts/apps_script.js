@@ -41,7 +41,7 @@ const COL = {
 
 // === MAIN ENTRY POINT ===
 function doGet(e) {
-  return jsonResp({ ok: true, status: "Relay is online and ready (Two-Tab Architecture: 'Inbox Queue' & 'Approved')." });
+  return HtmlService.createHtmlOutput("OK: Relay is online and ready (Two-Tab Architecture: 'Inbox Queue' & 'Approved').");
 }
 
 function doPost(e) {
@@ -114,25 +114,29 @@ function doPost(e) {
     }
 
     // 3. Telegram 1-Click Inline Button Callback
+    // Return direct 200 OK via HtmlService so Telegram never encounters a 302 redirect
     if (data.callback_query) {
-      if (String(data.callback_query.message.chat.id) !== String(cfg.CHAT_ID))
-        return jsonResp({ ok: true });
-      handleCallbackQuery(data.callback_query, cfg);
-      return jsonResp({ ok: true });
+      if (String(data.callback_query.message.chat.id) === String(cfg.CHAT_ID)) {
+        handleCallbackQuery(data.callback_query, cfg);
+      }
+      return HtmlService.createHtmlOutput("OK");
     }
 
     // 4. Telegram Reply (Bill Photo or Text Description)
+    // Return direct 200 OK via HtmlService so Telegram never encounters a 302 redirect
     if (data.message) {
-      if (String(data.message.chat.id) !== String(cfg.CHAT_ID))
-        return jsonResp({ ok: true });
-      handleTelegramMessage(data.message, cfg);
-      return jsonResp({ ok: true });
+      const msgChatId = data.message.chat ? String(data.message.chat.id) : "";
+      if (msgChatId === String(cfg.CHAT_ID)) {
+        handleTelegramMessage(data.message, cfg);
+      }
+      return HtmlService.createHtmlOutput("OK");
     }
 
-    return jsonResp({ ok: true });
+    return HtmlService.createHtmlOutput("OK");
   } catch (err) {
     Logger.log(err);
-    return jsonResp({ error: String(err) });
+    // Always acknowledge Telegram with 200 OK to prevent infinite webhook retry loops
+    return HtmlService.createHtmlOutput("OK");
   }
 }
 
@@ -184,6 +188,17 @@ function handleIncomingSms(data, cfg) {
   ]);
 }
 
+function getOptimalPhotoFileId(telegramMsg) {
+  if (telegramMsg.photo && telegramMsg.photo.length > 0) {
+    const idx = telegramMsg.photo.length >= 2 ? telegramMsg.photo.length - 2 : telegramMsg.photo.length - 1;
+    return telegramMsg.photo[idx].file_id;
+  }
+  if (telegramMsg.document) {
+    return telegramMsg.document.file_id;
+  }
+  return "";
+}
+
 // === TELEGRAM MESSAGE HANDLER (Photo / Text Reply) ===
 function handleTelegramMessage(msg, cfg) {
   const chatId = (msg.chat && msg.chat.id) ? String(msg.chat.id) : cfg.CHAT_ID;
@@ -219,9 +234,7 @@ function handleTelegramMessage(msg, cfg) {
   // If ambiguous (multiple transactions waiting and input was sent without a direct reply or active session):
   if (target.disambiguationNeeded) {
     if (isImage) {
-      const fileId = msg.photo
-        ? msg.photo[msg.photo.length - 1].file_id
-        : msg.document.file_id;
+      const fileId = getOptimalPhotoFileId(msg);
       const shortKey = makeShortHash(fileId + "|" + Date.now()).slice(0, 8);
       PropertiesService.getScriptProperties().setProperty(
         "PEND_BILL_" + shortKey,
@@ -284,9 +297,7 @@ function handleTelegramMessage(msg, cfg) {
 
   // Case A: User sent a bill photo
   if (isImage) {
-    const fileId = msg.photo
-      ? msg.photo[msg.photo.length - 1].file_id
-      : msg.document.file_id;
+    const fileId = getOptimalPhotoFileId(msg);
     const saved = saveTelegramFileToDrive(fileId, `${txnId}.jpg`, cfg);
     sheet.getRange(rowIdx, COL.BILL_FILE_ID).setValue(saved.id);
     sheet.getRange(rowIdx, COL.BILL_URL).setValue(saved.url);
