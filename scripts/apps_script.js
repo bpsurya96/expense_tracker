@@ -186,6 +186,8 @@ function handleIncomingSms(data, cfg) {
 
 // === TELEGRAM MESSAGE HANDLER (Photo / Text Reply) ===
 function handleTelegramMessage(msg, cfg) {
+  const chatId = (msg.chat && msg.chat.id) ? String(msg.chat.id) : cfg.CHAT_ID;
+
   // Command handler (/start, /reset, /clear) to reset stuck state
   if (msg.text && msg.text.startsWith("/")) {
     const cmd = msg.text.trim().toLowerCase().split(" ")[0];
@@ -199,9 +201,8 @@ function handleTelegramMessage(msg, cfg) {
         }
       }
       tgApi("sendMessage", {
-        chat_id: cfg.CHAT_ID,
-        text: "✨ *Chat reset cleanly!*\n\nAll pending input states and temporary attachment sessions have been cleared. Ready for new payments!",
-        parse_mode: "Markdown"
+        chat_id: chatId,
+        text: "✨ Chat reset cleanly!\n\nAll pending input states and temporary attachment sessions have been cleared. Ready for new payments!"
       }, cfg);
       return;
     }
@@ -233,7 +234,7 @@ function handleTelegramMessage(msg, cfg) {
       buttons.push([{ text: "❌ Cancel Attachment", callback_data: `cancel_bill:${shortKey}` }]);
 
       tgApi("sendMessage", {
-        chat_id: cfg.CHAT_ID,
+        chat_id: chatId,
         reply_to_message_id: msg.message_id,
         text: `⚠️ *Multiple payments are waiting for details.*\nWhich payment is this bill photo for?`,
         parse_mode: "Markdown",
@@ -255,7 +256,7 @@ function handleTelegramMessage(msg, cfg) {
       buttons.push([{ text: "❌ Cancel Note", callback_data: `cancel_note:${shortKey}` }]);
 
       tgApi("sendMessage", {
-        chat_id: cfg.CHAT_ID,
+        chat_id: chatId,
         reply_to_message_id: msg.message_id,
         text: `⚠️ *Multiple payments are waiting for details.*\nWhich payment is this note for?\n_${escapeMd(msg.text.trim())}_`,
         parse_mode: "Markdown",
@@ -269,7 +270,7 @@ function handleTelegramMessage(msg, cfg) {
   if (target.rowIdx === -1) {
     if (isImage) {
       tgApi("sendMessage", {
-        chat_id: cfg.CHAT_ID,
+        chat_id: chatId,
         reply_to_message_id: msg.message_id,
         text: "ℹ️ No pending transactions waiting for a bill.\nTo attach this bill to an earlier transaction, reply directly to that payment notification message."
       }, cfg);
@@ -293,12 +294,11 @@ function handleTelegramMessage(msg, cfg) {
     sheet.getRange(rowIdx, COL.STATUS).setValue("READY_FOR_AI");
     sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
 
-    const activeTxn = PropertiesService.getScriptProperties().getProperty("ACTIVE_INPUT_TXN");
-    if (activeTxn === txnId) clearActiveInputState();
+    clearActiveInputState();
 
     const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
     tgApi("sendMessage", {
-      chat_id: cfg.CHAT_ID,
+      chat_id: chatId,
       reply_to_message_id: msg.message_id,
       text: `📥 Bill saved to Drive for ₹${amt}. Queued for local Ollama parsing.`
     }, cfg);
@@ -311,12 +311,11 @@ function handleTelegramMessage(msg, cfg) {
     sheet.getRange(rowIdx, COL.STATUS).setValue("READY_FOR_AI");
     sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
 
-    const activeTxn = PropertiesService.getScriptProperties().getProperty("ACTIVE_INPUT_TXN");
-    if (activeTxn === txnId) clearActiveInputState();
+    clearActiveInputState();
 
     const amt = sheet.getRange(rowIdx, COL.SMS_AMT).getValue();
     tgApi("sendMessage", {
-      chat_id: cfg.CHAT_ID,
+      chat_id: chatId,
       reply_to_message_id: msg.message_id,
       text: `✍️ Note saved for ₹${amt}: "${msg.text.trim()}". Queued for local Ollama categorization.`
     }, cfg);
