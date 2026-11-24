@@ -34,11 +34,12 @@ def main():
     # Ensure tables exist
     Base.metadata.create_all(bind=engine)
 
+    reload_mode = "--reload" in sys.argv
     uvicorn.run(
         "backend.main:app",
         host="0.0.0.0",
         port=8000,
-        reload=False,
+        reload=reload_mode,
         log_level="info"
     )
 
