@@ -255,12 +255,12 @@ export const DatabaseScreen: React.FC = () => {
         </div>
 
         {/* View Switcher Tabs */}
-        <div className="flex items-center gap-1.5 bg-cream-200/80 p-1.5 rounded-xl border border-border shrink-0 shadow-inner">
+        <div className="flex items-center gap-2 bg-cream-200/80 p-1.5 rounded-xl border border-border shrink-0 shadow-inner">
           <button
             onClick={() => setActiveTab('browser')}
-            className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-bold transition-all ${
+            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
               activeTab === 'browser'
-                ? 'bg-surface text-terracotta-600 shadow-card font-extrabold'
+                ? 'bg-surface text-terracotta-600 shadow-card font-extrabold border border-border/50'
                 : 'text-text-muted hover:text-text-main hover:bg-cream-100'
             }`}
           >
@@ -274,14 +274,14 @@ export const DatabaseScreen: React.FC = () => {
                 runQueryString(sqlQuery);
               }
             }}
-            className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-bold transition-all ${
+            className={`flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
               activeTab === 'sql'
-                ? 'bg-surface text-terracotta-600 shadow-card font-extrabold'
+                ? 'bg-terracotta-500 text-white shadow-card font-extrabold'
                 : 'text-text-muted hover:text-text-main hover:bg-cream-100'
             }`}
           >
             <Terminal className="w-4 h-4" />
-            <span>SQL Console</span>
+            <span>SQL Console & Runner</span>
           </button>
         </div>
       </div>
@@ -398,8 +398,22 @@ export const DatabaseScreen: React.FC = () => {
               </button>
 
               <button
+                onClick={() => {
+                  const q = `SELECT * FROM ${selectedTable} LIMIT 25;`;
+                  setActiveTab('sql');
+                  setSqlQuery(q);
+                  runQueryString(q);
+                }}
+                className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-cream-200 hover:bg-cream-300 text-text-main text-xs font-bold shadow-card transition-all cursor-pointer border border-border"
+                title="Open and run query in SQL Console"
+              >
+                <Play className="w-3.5 h-3.5 text-terracotta-600 fill-current" />
+                <span>Run SQL Query</span>
+              </button>
+
+              <button
                 onClick={handleOpenInsert}
-                className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-terracotta-500 hover:bg-terracotta-600 text-white text-xs font-bold shadow-card transition-all"
+                className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-terracotta-500 hover:bg-terracotta-600 text-white text-xs font-bold shadow-card transition-all cursor-pointer"
               >
                 <Plus className="w-4 h-4" />
                 <span>Insert Record</span>
@@ -587,6 +601,45 @@ export const DatabaseScreen: React.FC = () => {
                 placeholder="Enter SQL statement (e.g. SELECT * FROM transactions LIMIT 20;)..."
                 className="w-full font-mono text-xs p-3.5 rounded-xl border border-border bg-cream-50/60 text-text-main focus:outline-none focus:ring-2 focus:ring-terracotta-500/20 focus:border-terracotta-500 leading-relaxed"
               />
+            </div>
+
+            {/* Primary Action Bar Directly Below Query Textarea */}
+            <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3 pt-1 pb-1 border-b border-border/60">
+              <div className="flex items-center gap-2 text-xs text-text-muted">
+                <span className="flex items-center gap-1.5 font-mono text-[11px] bg-cream-100 text-text-main px-3 py-1.5 rounded-xl border border-border">
+                  <span className="w-2 h-2 rounded-full bg-sage-500 animate-pulse" />
+                  SQLite Connected
+                </span>
+                <span className="hidden sm:inline text-text-soft text-[11px]">
+                  Shortcut: <kbd className="px-1.5 py-0.5 rounded bg-cream-200 border border-border text-[10px] font-mono font-bold text-text-main">Ctrl + Enter</kbd>
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2 justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSqlQuery('');
+                    setSqlResult(null);
+                    setSqlError(null);
+                    setActiveTemplate(null);
+                  }}
+                  className="px-3.5 py-2.5 rounded-xl border border-border bg-cream-100 hover:bg-cream-200 text-text-muted hover:text-text-main text-xs font-bold transition-colors cursor-pointer"
+                >
+                  Clear Query
+                </button>
+
+                {/* Big, High-Contrast Run Query Button */}
+                <button
+                  type="button"
+                  onClick={handleRunQuery}
+                  disabled={sqlLoading || !sqlQuery.trim()}
+                  className="flex-1 sm:flex-initial flex items-center justify-center gap-2 px-6 py-2.5 rounded-xl bg-terracotta-500 hover:bg-terracotta-600 disabled:opacity-50 text-white text-xs sm:text-sm font-extrabold shadow-md hover:shadow-lg hover:-translate-y-0.5 active:translate-y-0 transition-all cursor-pointer"
+                >
+                  <Play className={`w-4 h-4 fill-current ${sqlLoading ? 'animate-spin' : ''}`} />
+                  <span>{sqlLoading ? 'Running Query...' : 'Run Query ▶'}</span>
+                </button>
+              </div>
             </div>
 
             {/* Quick Starter Templates with Direct Execution */}
