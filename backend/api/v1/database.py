@@ -5,6 +5,7 @@ inline updating, record deletion, and interactive SQL execution.
 """
 
 import time
+import uuid
 import sqlite3
 from datetime import datetime
 from typing import Dict, Any, List, Optional
@@ -12,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from backend.core.config import settings
-from database.connection import get_db_connection
+from database.connection import get_db_session
 
 router = APIRouter(prefix="/database", tags=["Database & SQL Studio"])
 
@@ -53,7 +54,7 @@ def _get_all_tables(conn: sqlite3.Connection) -> List[str]:
 @router.get("/tables")
 def list_tables():
     """Lists all SQLite tables with row counts and schema information."""
-    with get_db_connection(settings.DB_PATH) as conn:
+    with get_db_session(settings.DB_PATH) as conn:
         tables = _get_all_tables(conn)
         result = []
         cur = conn.cursor()
@@ -80,7 +81,7 @@ def get_table_records(
     sort_order: str = Query("desc", pattern="^(asc|desc|ASC|DESC)$")
 ):
     """Returns paginated records from the specified table with optional search and sorting."""
-    with get_db_connection(settings.DB_PATH) as conn:
+    with get_db_session(settings.DB_PATH) as conn:
         tables = _get_all_tables(conn)
         if table_name not in tables:
             raise HTTPException(status_code=404, detail=f"Table '{table_name}' does not exist.")
@@ -139,7 +140,7 @@ def get_table_records(
 @router.post("/tables/{table_name}")
 def insert_record(table_name: str, payload: RecordData):
     """Inserts a new record into the specified table."""
-    with get_db_connection(settings.DB_PATH) as conn:
+    with get_db_session(settings.DB_PATH) as conn:
         tables = _get_all_tables(conn)
         if table_name not in tables:
             raise HTTPException(status_code=404, detail=f"Table '{table_name}' does not exist.")
@@ -150,6 +151,12 @@ def insert_record(table_name: str, payload: RecordData):
         # Filter out fields that don't belong to the table
         insert_data = {k: v for k, v in payload.data.items() if k in valid_cols and v is not None and v != ""}
         
+        # Auto-generate PK identifiers if missing
+        if table_name == "transactions" and ("txn_id" not in insert_data or not insert_data["txn_id"]):
+            insert_data["txn_id"] = f"txn_{uuid.uuid4().hex[:12]}"
+        elif table_name == "bill_items" and ("item_id" not in insert_data or not insert_data["item_id"]):
+            insert_data["item_id"] = f"item_{uuid.uuid4().hex[:12]}"
+
         # Auto-populate timestamp columns if applicable and not explicitly provided
         now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if "created_at" in valid_cols and "created_at" not in insert_data:
@@ -170,15 +177,15 @@ def insert_record(table_name: str, payload: RecordData):
         try:
             cur.execute(sql, values)
             conn.commit()
-            last_id = cur.lastrowid
+            last_id = cur.lastrowid or insert_data.get("txn_id") or insert_data.get("item_id")
             return {"ok": True, "message": "Record inserted successfully", "inserted_id": last_id}
-        except sqlite3.Error as e:
+        except Exception as e:
             raise HTTPException(status_code=400, detail=f"Database insert error: {str(e)}")
 
 @router.put("/tables/{table_name}/{record_id}")
 def update_record(table_name: str, record_id: str, payload: RecordData):
     """Updates an existing record identified by its primary key."""
-    with get_db_connection(settings.DB_PATH) as conn:
+    with get_db_session(settings.DB_PATH) as conn:
         tables = _get_all_tables(conn)
         if table_name not in tables:
             raise HTTPException(status_code=404, detail=f"Table '{table_name}' does not exist.")
@@ -207,13 +214,13 @@ def update_record(table_name: str, record_id: str, payload: RecordData):
             if cur.rowcount == 0:
                 raise HTTPException(status_code=404, detail=f"Record with {pk}='{record_id}' not found.")
             return {"ok": True, "message": "Record updated successfully", "updated_id": record_id}
-        except sqlite3.Error as e:
+        except Exception as e:
             raise HTTPException(status_code=400, detail=f"Database update error: {str(e)}")
 
 @router.delete("/tables/{table_name}/{record_id}")
 def delete_record(table_name: str, record_id: str):
     """Deletes a record from the specified table identified by its primary key."""
-    with get_db_connection(settings.DB_PATH) as conn:
+    with get_db_session(settings.DB_PATH) as conn:
         tables = _get_all_tables(conn)
         if table_name not in tables:
             raise HTTPException(status_code=404, detail=f"Table '{table_name}' does not exist.")
@@ -231,7 +238,7 @@ def delete_record(table_name: str, record_id: str):
             if cur.rowcount == 0:
                 raise HTTPException(status_code=404, detail=f"Record with {pk}='{record_id}' not found.")
             return {"ok": True, "message": "Record deleted successfully", "deleted_id": record_id}
-        except sqlite3.Error as e:
+        except Exception as e:
             raise HTTPException(status_code=400, detail=f"Database delete error: {str(e)}")
 
 @router.post("/query")
@@ -241,11 +248,8 @@ def execute_sql_query(payload: RawQueryRequest):
     if not query_str:
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
 
-    # Guard against multiple stacked statements if dangerous
-    is_select = query_str.lower().startswith("select") or query_str.lower().startswith("pragma")
-
     t0 = time.perf_counter()
-    with get_db_connection(settings.DB_PATH) as conn:
+    with get_db_session(settings.DB_PATH) as conn:
         cur = conn.cursor()
         try:
             cur.execute(query_str)
@@ -254,7 +258,16 @@ def execute_sql_query(payload: RawQueryRequest):
             if cur.description:
                 columns = [d[0] for d in cur.description]
                 raw_rows = cur.fetchall()
-                rows = [dict(zip(columns, [row[c] for c in columns])) for row in raw_rows]
+                rows = []
+                for r in raw_rows:
+                    row_dict = {}
+                    for idx, col_name in enumerate(columns):
+                        val = r[idx]
+                        if isinstance(val, (bytes, bytearray)):
+                            val = f"<blob {len(val)} bytes>"
+                        row_dict[col_name] = val
+                    rows.append(row_dict)
+
                 return {
                     "ok": True,
                     "type": "SELECT",
@@ -271,5 +284,5 @@ def execute_sql_query(payload: RawQueryRequest):
                     "rows_affected": cur.rowcount,
                     "elapsed_ms": elapsed_ms
                 }
-        except sqlite3.Error as e:
+        except Exception as e:
             raise HTTPException(status_code=400, detail=str(e))
