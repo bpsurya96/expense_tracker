@@ -7,6 +7,7 @@ import {
   PieChart, 
   Wallet, 
   ShieldCheck, 
+  Database,
   Settings 
 } from 'lucide-react';
 
@@ -25,6 +26,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, pendi
     { id: 'reports', label: 'Reports', icon: PieChart },
     { id: 'budgets', label: 'Budgets', icon: Wallet },
     { id: 'backup', label: 'Data & Backup', icon: ShieldCheck },
+    { id: 'database', label: 'SQL Studio', icon: Database },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
 

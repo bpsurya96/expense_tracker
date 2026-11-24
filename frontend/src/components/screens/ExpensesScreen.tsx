@@ -1,14 +1,15 @@
 import React, { useState, useEffect } from 'react';
-import { Search, Filter, Receipt, ShoppingBag, Trash2, Plus } from 'lucide-react';
+import { Search, Filter, Receipt, ShoppingBag, Trash2, Edit3, Plus } from 'lucide-react';
 import { api } from '../../lib/api';
 import { TransactionItem } from '../../types';
 
 interface ExpensesScreenProps {
   onOpenAddModal: () => void;
+  onOpenEditModal: (txn: TransactionItem) => void;
   onInspectReceipt: (txnId: string) => void;
 }
 
-export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({ onOpenAddModal, onInspectReceipt }) => {
+export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({ onOpenAddModal, onOpenEditModal, onInspectReceipt }) => {
   const [transactions, setTransactions] = useState<TransactionItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [search, setSearch] = useState<string>('');
@@ -175,6 +176,13 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({ onOpenAddModal, 
                               <ShoppingBag className="w-4 h-4" />
                             </button>
                           )}
+                          <button
+                            onClick={() => onOpenEditModal(txn)}
+                            className="p-1.5 rounded-lg text-text-soft hover:bg-cream-200 hover:text-text-main transition-colors"
+                            title="Edit Transaction"
+                          >
+                            <Edit3 className="w-4 h-4" />
+                          </button>
                           <button
                             onClick={() => handleDelete(txn.txn_id)}
                             className="p-1.5 rounded-lg text-text-soft hover:bg-crimson-50 hover:text-crimson-600 transition-colors"

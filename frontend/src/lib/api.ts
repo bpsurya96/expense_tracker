@@ -3,7 +3,17 @@
  * Connects to the FastAPI backend at /api/v1
  */
 
-import { DashboardSummary, TransactionItem, TransactionDetail, InboxItem, BudgetOverview, BackupStatus } from '../types';
+import { 
+  DashboardSummary, 
+  TransactionItem, 
+  TransactionDetail, 
+  InboxItem, 
+  BudgetOverview, 
+  BackupStatus,
+  TableMeta,
+  TableRecordsResponse,
+  SqlQueryResult
+} from '../types';
 
 const API_BASE = '/api/v1';
 
@@ -133,4 +143,50 @@ export const api = {
         body: JSON.stringify({ question }),
       }
     ),
+
+  // Database & SQL Studio
+  getDatabaseTables: () =>
+    fetchJson<{ tables: TableMeta[] }>(`${API_BASE}/database/tables`),
+
+  getTableRecords: (
+    tableName: string,
+    params?: {
+      page?: number;
+      page_size?: number;
+      search?: string;
+      sort_by?: string;
+      sort_order?: string;
+    }
+  ) => {
+    const sp = new URLSearchParams();
+    if (params?.page) sp.set('page', String(params.page));
+    if (params?.page_size) sp.set('page_size', String(params.page_size));
+    if (params?.search) sp.set('search', params.search);
+    if (params?.sort_by) sp.set('sort_by', params.sort_by);
+    if (params?.sort_order) sp.set('sort_order', params.sort_order);
+    return fetchJson<TableRecordsResponse>(`${API_BASE}/database/tables/${tableName}?${sp.toString()}`);
+  },
+
+  insertRecord: (tableName: string, data: Record<string, any>) =>
+    fetchJson<{ ok: boolean; message: string; inserted_id: any }>(`${API_BASE}/database/tables/${tableName}`, {
+      method: 'POST',
+      body: JSON.stringify({ data }),
+    }),
+
+  updateRecord: (tableName: string, recordId: string | number, data: Record<string, any>) =>
+    fetchJson<{ ok: boolean; message: string; updated_id: any }>(`${API_BASE}/database/tables/${tableName}/${recordId}`, {
+      method: 'PUT',
+      body: JSON.stringify({ data }),
+    }),
+
+  deleteRecord: (tableName: string, recordId: string | number) =>
+    fetchJson<{ ok: boolean; message: string; deleted_id: any }>(`${API_BASE}/database/tables/${tableName}/${recordId}`, {
+      method: 'DELETE',
+    }),
+
+  executeSqlQuery: (query: string) =>
+    fetchJson<SqlQueryResult>(`${API_BASE}/database/query`, {
+      method: 'POST',
+      body: JSON.stringify({ query }),
+    }),
 };

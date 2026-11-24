@@ -25,6 +25,7 @@ from backend.api.v1.budgets import router as budgets_router
 from backend.api.v1.backup import router as backup_router
 from backend.api.v1.settings import router as settings_router
 from backend.api.v1.ai import router as ai_router
+from backend.api.v1.database import router as database_router
 
 # Ensure all database tables exist
 Base.metadata.create_all(bind=engine)
@@ -60,6 +61,7 @@ app.include_router(budgets_router, prefix="/api/v1")
 app.include_router(backup_router, prefix="/api/v1")
 app.include_router(settings_router, prefix="/api/v1")
 app.include_router(ai_router, prefix="/api/v1")
+app.include_router(database_router, prefix="/api/v1")
 
 @app.get("/api/health", tags=["Health"])
 @app.get("/api/v1/health", tags=["Health"])

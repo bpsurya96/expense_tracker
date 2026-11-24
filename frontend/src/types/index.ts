@@ -122,3 +122,39 @@ export interface BackupStatus {
   available_bill_archives: number;
   active_spreadsheet_id: string;
 }
+
+export interface TableColumn {
+  cid: number;
+  name: string;
+  type: string;
+  notnull: boolean;
+  dflt_value: any;
+  pk: boolean;
+}
+
+export interface TableMeta {
+  name: string;
+  row_count: number;
+  primary_key: string | null;
+  columns: TableColumn[];
+}
+
+export interface TableRecordsResponse {
+  table: string;
+  columns: TableColumn[];
+  primary_key: string | null;
+  rows: Record<string, any>[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface SqlQueryResult {
+  ok: boolean;
+  type: 'SELECT' | 'MUTATION';
+  columns?: string[];
+  rows?: Record<string, any>[];
+  count?: number;
+  rows_affected?: number;
+  elapsed_ms: number;
+}

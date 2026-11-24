@@ -11,14 +11,16 @@ import { AssistantScreen } from './components/screens/AssistantScreen';
 import { ReportsScreen } from './components/screens/ReportsScreen';
 import { BudgetsScreen } from './components/screens/BudgetsScreen';
 import { BackupScreen } from './components/screens/BackupScreen';
+import { DatabaseScreen } from './components/screens/DatabaseScreen';
 import { SettingsScreen } from './components/screens/SettingsScreen';
 
 // Modals
 import { AddExpenseModal } from './components/modals/AddExpenseModal';
+import { EditExpenseModal } from './components/modals/EditExpenseModal';
 import { ReceiptDrawer } from './components/modals/ReceiptDrawer';
 
 import { api } from './lib/api';
-import { DashboardSummary, TransactionDetail } from './types';
+import { DashboardSummary, TransactionDetail, TransactionItem } from './types';
 
 export const App: React.FC = () => {
   const [currentMonthKey] = useState<string>(() => new Date().toISOString().slice(0, 7));
@@ -29,6 +31,7 @@ export const App: React.FC = () => {
 
   // Modals
   const [isAddModalOpen, setIsAddModalOpen] = useState<boolean>(false);
+  const [editingTxn, setEditingTxn] = useState<TransactionItem | null>(null);
   const [activeReceiptTxn, setActiveReceiptTxn] = useState<TransactionDetail | null>(null);
 
   const loadDashboard = async () => {
@@ -94,6 +97,7 @@ export const App: React.FC = () => {
           {currentTab === 'expenses' && (
             <ExpensesScreen
               onOpenAddModal={() => setIsAddModalOpen(true)}
+              onOpenEditModal={(txn) => setEditingTxn(txn)}
               onInspectReceipt={handleInspectReceipt}
             />
           )}
@@ -113,6 +117,8 @@ export const App: React.FC = () => {
 
           {currentTab === 'backup' && <BackupScreen currentMonth={selectedMonth} />}
 
+          {currentTab === 'database' && <DatabaseScreen />}
+
           {currentTab === 'settings' && <SettingsScreen />}
         </main>
       </div>
@@ -129,6 +135,16 @@ export const App: React.FC = () => {
         isOpen={isAddModalOpen}
         onClose={() => setIsAddModalOpen(false)}
         onCreated={() => {
+          loadDashboard();
+        }}
+      />
+
+      {/* 4b. Edit Expense Modal */}
+      <EditExpenseModal
+        isOpen={!!editingTxn}
+        transaction={editingTxn}
+        onClose={() => setEditingTxn(null)}
+        onUpdated={() => {
           loadDashboard();
         }}
       />
