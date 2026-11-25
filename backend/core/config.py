@@ -5,36 +5,38 @@ Robust configuration management loading from .env and system environment.
 
 import os
 from pathlib import Path
+from typing import List
 
-try:
-    from pydantic_settings import BaseSettings
-except ImportError:
-    from pydantic import BaseModel as BaseSettings
+from config import REPO_ROOT, resolve_database_config
 
-# Root of the repository
-REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
-def _load_env_file(env_path: Path):
-    if env_path.exists():
-        with open(env_path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    key, val = line.split("=", 1)
-                    key = key.strip()
-                    val = val.strip().strip('"').strip("'")
-                    if key not in os.environ:
-                        os.environ[key] = val
+def _parse_cors_origins(raw: str) -> List[str]:
+    defaults = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+    ]
+    extra = [o.strip() for o in raw.split(",") if o.strip() and o.strip() != "*"]
+    return list(dict.fromkeys(defaults + extra))
 
-_load_env_file(REPO_ROOT / ".env")
+
+_RESOLVED_DB_PATH, _RESOLVED_DATABASE_URL = resolve_database_config(REPO_ROOT)
+
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
 
 class Settings:
     REPO_ROOT: Path = REPO_ROOT
-    DB_PATH: str = os.getenv("EXPENSE_DB_PATH", str(REPO_ROOT / "data" / "expense_tracker.db"))
-    DATABASE_URL: str = os.getenv(
-        "DATABASE_URL",
-        f"sqlite:///{REPO_ROOT / 'data' / 'expense_tracker.db'}"
-    )
+    DB_PATH: str = _RESOLVED_DB_PATH
+    DATABASE_URL: str = _RESOLVED_DATABASE_URL
+
+    APP_HOST: str = os.getenv("APP_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    APP_PORT: int = int(os.getenv("APP_PORT", "8000"))
+    APP_API_TOKEN: str = os.getenv("APP_API_TOKEN", "").strip()
+    CORS_ORIGINS: List[str] = _parse_cors_origins(os.getenv("CORS_ORIGINS", ""))
 
     SERVICE_ACCOUNT_FILE: str = os.getenv(
         "SERVICE_ACCOUNT_FILE",
@@ -63,5 +65,12 @@ class Settings:
     STUCK_LOCK_MINUTES: int = int(os.getenv("STUCK_LOCK_MINUTES", "10"))
 
     DEFAULT_CURRENCY: str = os.getenv("DEFAULT_CURRENCY", "₹")
+
+    def is_loopback_host(self) -> bool:
+        return self.APP_HOST.lower() in LOOPBACK_HOSTS
+
+    def is_auth_required(self) -> bool:
+        return bool(self.APP_API_TOKEN) or not self.is_loopback_host()
+
 
 settings = Settings()

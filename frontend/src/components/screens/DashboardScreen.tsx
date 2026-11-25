@@ -4,316 +4,384 @@ import {
   Wallet,
   Clock,
   ShieldCheck,
+  ShieldAlert,
   ArrowUpRight,
   ArrowDownRight,
-  Sparkles,
-  ShoppingBag
+  Receipt,
+  FileText,
+  ChevronRight,
+  Plus,
 } from 'lucide-react';
-import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
+import {
+  AreaChart,
+  Area,
+  XAxis,
+  YAxis,
+  Tooltip,
+  ResponsiveContainer,
+  CartesianGrid,
+} from 'recharts';
 import { DashboardSummary } from '../../types';
+import { formatCurrency, formatDate, formatMonthLabel } from '../../lib/format';
+import {
+  Card,
+  CardHeader,
+  StatCard,
+  ProgressBar,
+  Badge,
+  Button,
+  EmptyState,
+  DashboardSkeleton,
+} from '../ui';
 
 interface DashboardScreenProps {
   summary: DashboardSummary | null;
   loading: boolean;
+  currency: string;
   onGoToExpenses: () => void;
   onGoToInbox: () => void;
+  onGoToBackup: () => void;
+  onGoToBudgets: () => void;
   onInspectReceipt: (txnId: string) => void;
+  onOpenAddModal: () => void;
 }
 
 export const DashboardScreen: React.FC<DashboardScreenProps> = ({
   summary,
   loading,
+  currency,
   onGoToExpenses,
   onGoToInbox,
+  onGoToBackup,
+  onGoToBudgets,
   onInspectReceipt,
+  onOpenAddModal,
 }) => {
   if (loading && !summary) {
-    return (
-      <div className="p-8 flex items-center justify-center min-h-[60vh]">
-        <div className="flex flex-col items-center gap-3">
-          <div className="w-8 h-8 border-3 border-terracotta-500 border-t-transparent rounded-full animate-spin" />
-          <p className="text-xs font-semibold text-text-muted">Loading your financial dashboard...</p>
-        </div>
-      </div>
-    );
+    return <DashboardSkeleton />;
   }
 
   if (!summary) {
     return (
-      <div className="p-8 text-center text-text-muted">
-        <p>No financial data available yet. Add your first expense to begin!</p>
+      <div className="p-4 sm:p-6 lg:p-8 max-w-7xl mx-auto">
+        <EmptyState
+          icon={<Wallet className="w-6 h-6" />}
+          title="No financial data available yet"
+          description="Record your first expense or connect your bank SMS relay to start tracking monthly spending."
+          action={
+            <Button variant="primary" icon={<Plus className="w-4 h-4" />} onClick={onOpenAddModal}>
+              Add First Expense
+            </Button>
+          }
+        />
       </div>
     );
   }
+
+  const health = summary.data_health;
+  const healthLabel = health?.status || 'Status Unavailable';
+  const healthTone =
+    health?.status_color === 'sage'
+      ? 'success'
+      : health?.status_color === 'crimson'
+      ? 'danger'
+      : 'warning';
+
+  const budgetTone =
+    summary.budget_utilization_pct > 100
+      ? 'danger'
+      : summary.budget_utilization_pct >= 80
+      ? 'warning'
+      : 'action';
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto">
       {/* 1. Hero KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* Card 1: Total Spent */}
-        <div className="bg-surface p-5 rounded-2xl border border-border shadow-card flex flex-col justify-between">
-          <div>
-            <div className="flex justify-between items-center mb-2">
-              <span className="text-xs font-bold text-text-muted uppercase tracking-wider">Total Spent</span>
-              <div className="w-8 h-8 rounded-lg bg-terracotta-50 flex items-center justify-center text-terracotta-600">
-                <TrendingUp className="w-4 h-4" />
-              </div>
+        <StatCard
+          label="Monthly Spend"
+          value={formatCurrency(summary.total_spent, currency)}
+          icon={<TrendingUp className="w-4 h-4" />}
+          iconTone="brand"
+          footer={
+            <div className="flex items-center justify-between text-xs">
+              {summary.last_month_spent > 0 ? (
+                <>
+                  <span
+                    className={`inline-flex items-center gap-1 font-semibold tabular-nums ${
+                      summary.delta_amount > 0 ? 'text-danger' : 'text-success'
+                    }`}
+                  >
+                    {summary.delta_amount > 0 ? (
+                      <ArrowUpRight className="w-3.5 h-3.5" />
+                    ) : (
+                      <ArrowDownRight className="w-3.5 h-3.5" />
+                    )}
+                    {summary.delta_amount > 0 ? '+' : '-'}
+                    {formatCurrency(Math.abs(summary.delta_amount), currency)} ({Math.abs(summary.delta_percentage)}%)
+                  </span>
+                  <span className="text-slate">vs last month</span>
+                </>
+              ) : (
+                <span className="text-slate">No prior month baseline</span>
+              )}
             </div>
-            <h3 className="text-2xl font-extrabold text-text-main">₹{summary.total_spent.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</h3>
-          </div>
-          <div className="mt-3 pt-3 border-t border-border-subtle flex items-center gap-1.5 text-xs font-medium text-text-muted">
-            {summary.delta_amount > 0 ? (
-              <span className="text-crimson-600 font-bold flex items-center">
-                <ArrowUpRight className="w-3.5 h-3.5" /> +₹{summary.delta_amount.toFixed(0)}
-              </span>
-            ) : (
-              <span className="text-sage-600 font-bold flex items-center">
-                <ArrowDownRight className="w-3.5 h-3.5" /> -₹{Math.abs(summary.delta_amount).toFixed(0)}
-              </span>
-            )}
-            <span>vs previous month</span>
-          </div>
-        </div>
+          }
+        />
 
-        {/* Card 2: Remaining Budget */}
-        <div className="bg-surface p-5 rounded-2xl border border-border shadow-card flex flex-col justify-between">
-          <div>
-            <div className="flex justify-between items-center mb-2">
-              <span className="text-xs font-bold text-text-muted uppercase tracking-wider">Monthly Budget</span>
-              <div className="w-8 h-8 rounded-lg bg-sage-50 flex items-center justify-center text-sage-600">
-                <Wallet className="w-4 h-4" />
-              </div>
-            </div>
-            <h3 className="text-2xl font-extrabold text-text-main">
-              {summary.total_budget > 0
-                ? `₹${summary.remaining_budget.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`
-                : '₹0.00'}
-            </h3>
-          </div>
-          <div className="mt-3 pt-3 border-t border-border-subtle">
-            {summary.total_budget > 0 ? (
-              <div className="space-y-1">
-                <div className="flex justify-between text-[11px] font-semibold text-text-muted">
+        <StatCard
+          label="Remaining Budget"
+          value={
+            summary.total_budget > 0
+              ? formatCurrency(summary.remaining_budget, currency)
+              : 'Not Set'
+          }
+          icon={<Wallet className="w-4 h-4" />}
+          iconTone="action"
+          onClick={onGoToBudgets}
+          footer={
+            summary.total_budget > 0 ? (
+              <div className="space-y-1.5">
+                <div className="flex justify-between text-[11px] font-semibold text-slate tabular-nums">
                   <span>{summary.budget_utilization_pct.toFixed(1)}% used</span>
-                  <span>Limit: ₹{summary.total_budget.toLocaleString('en-IN')}</span>
+                  <span>Limit {formatCurrency(summary.total_budget, currency)}</span>
                 </div>
-                <div className="w-full bg-cream-200 h-2 rounded-full overflow-hidden">
-                  <div
-                    className={`h-full rounded-full transition-all ${summary.budget_utilization_pct > 100
-                        ? 'bg-crimson-500'
-                        : summary.budget_utilization_pct > 80
-                          ? 'bg-amber-500'
-                          : 'bg-sage-500'
-                      }`}
-                    style={{ width: `${Math.min(summary.budget_utilization_pct, 100)}%` }}
-                  />
-                </div>
+                <ProgressBar
+                  value={summary.budget_utilization_pct}
+                  tone={budgetTone}
+                  ariaLabel="Monthly budget utilization"
+                />
               </div>
             ) : (
-              <span className="text-xs text-text-soft">No monthly budget set yet</span>
+              <div className="flex items-center justify-between text-xs font-semibold text-action">
+                <span>Configure monthly budgets</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </div>
+            )
+          }
+        />
+
+        <StatCard
+          label="Inbox Review"
+          value={summary.pending_count}
+          icon={<Clock className="w-4 h-4" />}
+          iconTone={summary.pending_count > 0 ? 'warning' : 'success'}
+          onClick={onGoToInbox}
+          footer={
+            <div className="flex items-center justify-between text-xs font-semibold">
+              <span className={summary.pending_count > 0 ? 'text-warning' : 'text-success'}>
+                {summary.pending_count > 0
+                  ? `${summary.pending_count} item(s) awaiting review`
+                  : 'All caught up'}
+              </span>
+              <ChevronRight className="w-3.5 h-3.5 text-slate group-hover:translate-x-0.5 transition-transform" />
+            </div>
+          }
+        />
+
+        <StatCard
+          label="Data Protection"
+          value={healthLabel}
+          icon={
+            healthTone === 'danger' ? (
+              <ShieldAlert className="w-4 h-4" />
+            ) : (
+              <ShieldCheck className="w-4 h-4" />
+            )
+          }
+          iconTone={healthTone}
+          onClick={onGoToBackup}
+          footer={
+            <div className="flex items-center justify-between text-xs text-slate">
+              <span className="truncate">Last: {health?.last_backup_time || 'Never'}</span>
+              <Badge tone={healthTone === 'success' ? 'success' : healthTone === 'danger' ? 'danger' : 'warning'}>
+                {health?.last_execution_status || 'CHECK'}
+              </Badge>
+            </div>
+          }
+        />
+      </div>
+
+      {/* 2. Factual Monthly Summary Strip */}
+      <Card padding="sm" className="bg-brand-subtle/60 border-brand/15">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="text-xs sm:text-sm text-ink">
+            <span className="font-bold text-brand">{formatMonthLabel(summary.month_key)}:</span>{' '}
+            {summary.category_breakdown.length > 0 ? (
+              <>
+                <span className="font-semibold tabular-nums">
+                  {formatCurrency(summary.total_spent, currency)}
+                </span>{' '}
+                recorded in approved spending. Highest category is{' '}
+                <span className="font-semibold">{summary.category_breakdown[0].category}</span> (
+                {summary.category_breakdown[0].percentage}% of monthly spend).
+              </>
+            ) : (
+              <>No approved expenses recorded for this month yet.</>
             )}
           </div>
+          {summary.pending_count > 0 && (
+            <Button variant="outline" size="sm" onClick={onGoToInbox}>
+              Review {summary.pending_count} Pending
+            </Button>
+          )}
         </div>
+      </Card>
 
-        {/* Card 3: Pending Approvals */}
-        <div
-          onClick={onGoToInbox}
-          className="bg-surface p-5 rounded-2xl border border-border shadow-card hover:shadow-card-hover transition-all cursor-pointer flex flex-col justify-between group"
-        >
-          <div>
-            <div className="flex justify-between items-center mb-2">
-              <span className="text-xs font-bold text-text-muted uppercase tracking-wider">Inbox Awaiting Review</span>
-              <div className="w-8 h-8 rounded-lg bg-amber-50 group-hover:bg-amber-100 flex items-center justify-center text-amber-600 transition-colors">
-                <Clock className="w-4 h-4" />
-              </div>
-            </div>
-            <h3 className="text-2xl font-extrabold text-text-main">{summary.pending_count}</h3>
-          </div>
-          <div className="mt-3 pt-3 border-t border-border-subtle flex items-center justify-between text-xs font-bold text-terracotta-600">
-            <span>{summary.pending_count > 0 ? 'Review & Approve Items' : 'All Items Clean'}</span>
-            <span className="group-hover:translate-x-1 transition-transform">→</span>
-          </div>
-        </div>
-
-        {/* Card 4: Backup & Data Safety */}
-        <div className="bg-surface p-5 rounded-2xl border border-border shadow-card flex flex-col justify-between">
-          <div>
-            <div className="flex justify-between items-center mb-2">
-              <span className="text-xs font-bold text-text-muted uppercase tracking-wider">Data Health</span>
-              <div className="w-8 h-8 rounded-lg bg-sage-50 flex items-center justify-center text-sage-600">
-                <ShieldCheck className="w-4 h-4" />
-              </div>
-            </div>
-            <div className="flex items-center gap-2 mt-1">
-              <div className="w-2.5 h-2.5 rounded-full bg-sage-500" />
-              <span className="text-lg font-bold text-text-main">Protected</span>
-            </div>
-          </div>
-          <div className="mt-3 pt-3 border-t border-border-subtle text-xs text-text-muted flex justify-between items-center">
-            <span>Google Drive + SQLite</span>
-            <span className="text-[11px] font-bold text-sage-600 bg-sage-50 px-2 py-0.5 rounded-full">Active</span>
-          </div>
-        </div>
-      </div>
-
-      {/* 2. Proactive AI Insight Pill */}
-      <div className="p-4 rounded-2xl bg-gradient-to-r from-terracotta-50 to-cream-50 border border-terracotta-200/60 shadow-card flex items-start sm:items-center gap-3">
-        <div className="p-2 rounded-xl bg-terracotta-500 text-white shrink-0">
-          <Sparkles className="w-4 h-4" />
-        </div>
-        <div className="flex-1">
-          <p className="text-xs font-bold text-terracotta-700 uppercase tracking-wider">AI Financial Insight</p>
-          <p className="text-xs sm:text-sm text-text-main font-medium mt-0.5">
-            You have recorded <span className="font-bold">₹{summary.total_spent.toFixed(2)}</span> in approved expenses for{' '}
-            <span className="font-bold">{summary.month_key}</span>. Your top spending is concentrated in{' '}
-            <span className="font-bold">{summary.category_breakdown[0]?.category || 'Groceries'}</span> (
-            {summary.category_breakdown[0]?.percentage || 0}% of total).
-          </p>
-        </div>
-      </div>
-
-      {/* 3. Trend Wave & Category Ranking Grid */}
+      {/* 3. Trend Chart & Category Breakdown */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Spending Wave Chart */}
-        <div className="lg:col-span-2 bg-surface p-6 rounded-2xl border border-border shadow-card">
-          <div className="flex justify-between items-center mb-4">
-            <div>
-              <h4 className="font-bold text-text-main text-base">Monthly Spending Trend</h4>
-              <p className="text-xs text-text-muted">Cumulative expenditure curve across the month</p>
-            </div>
-            <span className="text-xs font-bold px-2.5 py-1 rounded-lg bg-cream-200 text-text-main">
-              {summary.month_key}
-            </span>
-          </div>
+        <Card className="lg:col-span-2">
+          <CardHeader
+            title="Spending Trend"
+            subtitle="Cumulative approved expenses across the selected month"
+            action={<Badge tone="brand">{formatMonthLabel(summary.month_key)}</Badge>}
+            className="mb-4"
+          />
 
           <div className="h-64 w-full">
             {summary.daily_trend.length > 0 ? (
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={summary.daily_trend} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+                <AreaChart data={summary.daily_trend} margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
                   <defs>
-                    <linearGradient id="spendWave" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#c26d3d" stopOpacity={0.3} />
-                      <stop offset="95%" stopColor="#c26d3d" stopOpacity={0.0} />
+                    <linearGradient id="emeraldWave" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#176B5B" stopOpacity={0.25} />
+                      <stop offset="95%" stopColor="#176B5B" stopOpacity={0.0} />
                     </linearGradient>
                   </defs>
-                  <XAxis dataKey="date" tickLine={false} axisLine={false} tick={{ fontSize: 10, fill: '#786f66' }} />
-                  <YAxis tickLine={false} axisLine={false} tick={{ fontSize: 10, fill: '#786f66' }} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E4E7EC" vertical={false} />
+                  <XAxis
+                    dataKey="date"
+                    tickLine={false}
+                    axisLine={false}
+                    tick={{ fontSize: 11, fill: '#667085' }}
+                    tickFormatter={(v) => String(v).slice(5)}
+                  />
+                  <YAxis
+                    tickLine={false}
+                    axisLine={false}
+                    tick={{ fontSize: 11, fill: '#667085' }}
+                  />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: '#ffffff',
-                      borderColor: '#ebe4d8',
+                      backgroundColor: '#FFFFFF',
+                      borderColor: '#E4E7EC',
                       borderRadius: '12px',
                       fontSize: '12px',
-                      boxShadow: '0 4px 12px rgba(0,0,0,0.05)',
+                      boxShadow: '0 4px 12px rgba(16, 24, 40, 0.08)',
                     }}
-                    formatter={(val: any) => [`₹${Number(val).toFixed(2)}`, 'Cumulative']}
+                    formatter={(val: any) => [formatCurrency(Number(val), currency), 'Cumulative Spend']}
                   />
                   <Area
                     type="monotone"
                     dataKey="cumulative_amount"
-                    stroke="#c26d3d"
+                    stroke="#176B5B"
                     strokeWidth={2.5}
                     fillOpacity={1}
-                    fill="url(#spendWave)"
+                    fill="url(#emeraldWave)"
                   />
                 </AreaChart>
               </ResponsiveContainer>
             ) : (
-              <div className="h-full flex items-center justify-center text-xs text-text-soft">
-                No daily spending trend data yet for this period
+              <div className="h-full flex items-center justify-center text-xs text-slate bg-surface-muted rounded-xl border border-dashed border-border">
+                No approved daily spending recorded for {formatMonthLabel(summary.month_key)}.
               </div>
             )}
           </div>
-        </div>
+        </Card>
 
-        {/* Category Rankings */}
-        <div className="bg-surface p-6 rounded-2xl border border-border shadow-card flex flex-col justify-between">
+        <Card className="flex flex-col justify-between">
           <div>
-            <h4 className="font-bold text-text-main text-base mb-1">Top Categories</h4>
-            <p className="text-xs text-text-muted mb-4">Ranked by total monthly spend</p>
-
+            <CardHeader
+              title="Where Money Went"
+              subtitle="Top approved categories"
+              className="mb-4"
+            />
             <div className="space-y-3.5">
-              {summary.category_breakdown.slice(0, 5).map((cat) => (
-                <div key={cat.category} className="space-y-1">
-                  <div className="flex justify-between items-center text-xs font-semibold">
-                    <span className="text-text-main">{cat.category}</span>
-                    <span className="text-text-muted">₹{cat.spent.toFixed(2)} ({cat.percentage}%)</span>
+              {summary.category_breakdown.slice(0, 6).map((cat) => (
+                <div key={cat.category} className="space-y-1.5">
+                  <div className="flex justify-between items-center text-xs">
+                    <span className="font-semibold text-ink truncate">{cat.category}</span>
+                    <span className="font-semibold text-slate tabular-nums shrink-0">
+                      {formatCurrency(cat.spent, currency)} ({cat.percentage}%)
+                    </span>
                   </div>
-                  <div className="w-full bg-cream-200 h-2 rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-terracotta-500 rounded-full"
-                      style={{ width: `${Math.min(cat.percentage, 100)}%` }}
-                    />
-                  </div>
+                  <ProgressBar value={cat.percentage} tone="teal" ariaLabel={cat.category} />
                 </div>
               ))}
               {summary.category_breakdown.length === 0 && (
-                <p className="text-xs text-text-soft text-center py-8">No categories recorded yet</p>
+                <p className="text-xs text-slate text-center py-10">No category breakdown yet.</p>
               )}
             </div>
           </div>
 
-          <button
+          <Button
+            variant="secondary"
+            size="sm"
+            className="w-full mt-5"
             onClick={onGoToExpenses}
-            className="w-full mt-4 py-2 text-xs font-bold text-terracotta-600 hover:text-terracotta-700 bg-cream-100 hover:bg-cream-200 rounded-xl transition-colors"
           >
-            View Category Breakdown →
-          </button>
-        </div>
+            Explore Full Ledger
+          </Button>
+        </Card>
       </div>
 
-      {/* 4. Recent Transactions Table */}
-      <div className="bg-surface p-6 rounded-2xl border border-border shadow-card">
-        <div className="flex justify-between items-center mb-4">
-          <div>
-            <h4 className="font-bold text-text-main text-base">Recent Transactions</h4>
-            <p className="text-xs text-text-muted">Latest expenses recorded and approved</p>
+      {/* 4. Recent Approved Transactions */}
+      <Card>
+        <CardHeader
+          title="Recent Approved Expenses"
+          subtitle="Latest verified transactions in your ledger"
+          action={
+            <Button variant="ghost" size="sm" onClick={onGoToExpenses}>
+              View All <ChevronRight className="w-3.5 h-3.5 inline" />
+            </Button>
+          }
+          className="mb-4"
+        />
+
+        {summary.recent_transactions.length > 0 ? (
+          <div className="divide-y divide-border-subtle">
+            {summary.recent_transactions.map((txn) => (
+              <div
+                key={txn.txn_id}
+                className="py-3.5 flex items-center justify-between gap-3 hover:bg-surface-muted/70 px-2 rounded-xl transition-colors"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-brand-subtle text-brand flex items-center justify-center shrink-0">
+                    <Receipt className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="font-semibold text-ink text-sm truncate">{txn.merchant}</p>
+                    <p className="text-xs text-slate truncate">
+                      {formatDate(txn.date)} • {txn.category} • {txn.payment_mode}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-3 shrink-0">
+                  {txn.has_receipt && (
+                    <button
+                      type="button"
+                      onClick={() => onInspectReceipt(txn.txn_id)}
+                      className="p-1.5 rounded-lg bg-accent-subtle text-accent hover:opacity-85 transition-opacity"
+                      title="View Receipt & Line Items"
+                      aria-label={`View receipt for ${txn.merchant}`}
+                    >
+                      <FileText className="w-4 h-4" />
+                    </button>
+                  )}
+                  <span className="font-bold text-ink text-sm sm:text-base tabular-nums">
+                    {formatCurrency(txn.amount, currency)}
+                  </span>
+                </div>
+              </div>
+            ))}
           </div>
-          <button
-            onClick={onGoToExpenses}
-            className="text-xs font-bold text-terracotta-600 hover:text-terracotta-700"
-          >
-            View All Ledger →
-          </button>
-        </div>
-
-        <div className="divide-y divide-border">
-          {summary.recent_transactions.map((txn) => (
-            <div
-              key={txn.txn_id}
-              className="py-3.5 flex items-center justify-between hover:bg-cream-50/60 px-2 rounded-xl transition-colors"
-            >
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-cream-200 flex items-center justify-center text-text-main font-bold">
-                  {txn.category === 'Groceries' ? '🛒' : txn.category === 'Food' ? '🍽️' : '💳'}
-                </div>
-                <div>
-                  <p className="font-bold text-text-main text-sm">{txn.merchant}</p>
-                  <p className="text-xs text-text-muted">
-                    {txn.date || 'Recent'} • {txn.category} • {txn.payment_mode}
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-4">
-                <span className="font-extrabold text-text-main text-base">₹{txn.amount.toFixed(2)}</span>
-                {txn.has_receipt && (
-                  <button
-                    onClick={() => onInspectReceipt(txn.txn_id)}
-                    className="p-1.5 rounded-lg bg-cream-100 text-terracotta-600 hover:bg-terracotta-100 transition-colors"
-                    title="View Receipt"
-                  >
-                    <ShoppingBag className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
-          {summary.recent_transactions.length === 0 && (
-            <p className="text-xs text-text-soft text-center py-6">No recent transactions found.</p>
-          )}
-        </div>
-      </div>
+        ) : (
+          <p className="text-xs text-slate text-center py-8">
+            No approved transactions recorded yet.
+          </p>
+        )}
+      </Card>
     </div>
   );
 };

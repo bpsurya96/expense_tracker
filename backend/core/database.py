@@ -21,9 +21,10 @@ def _enable_sqlite_pragmas(dbapi_con, con_record):
     cursor.execute("PRAGMA synchronous = NORMAL;")
     cursor.close()
 
-# Ensure data directory exists
-db_file = Path(settings.DB_PATH)
-db_file.parent.mkdir(parents=True, exist_ok=True)
+# Ensure data directory exists for file-backed SQLite
+if settings.DATABASE_URL.startswith("sqlite") and settings.DB_PATH != ":memory:":
+    db_file = Path(settings.DB_PATH)
+    db_file.parent.mkdir(parents=True, exist_ok=True)
 
 # Build engine
 connect_args = {}
@@ -47,6 +48,15 @@ SessionLocal = sessionmaker(
     bind=engine,
     expire_on_commit=False
 )
+
+
+def initialize_database() -> None:
+    """Safely initialize schema and run idempotent migrations without altering existing data."""
+    if settings.DATABASE_URL.startswith("sqlite") and settings.DB_PATH != ":memory:":
+        from database.connection import init_db
+        init_db(settings.DB_PATH)
+    Base.metadata.create_all(bind=engine)
+
 
 def get_db() -> Generator[Session, None, None]:
     """FastAPI dependency yielding an isolated database session."""

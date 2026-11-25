@@ -5,11 +5,11 @@ Loads credentials and runtime settings securely from environment variables or .e
 
 import os
 from pathlib import Path
-
-from typing import List, Optional
+from typing import List, Mapping, Optional, Tuple
 
 # Repository base path
 REPO_ROOT = Path(__file__).resolve().parent
+
 
 # Simple .env loader
 def load_env_file(env_path: Path):
@@ -24,10 +24,55 @@ def load_env_file(env_path: Path):
                     if key not in os.environ:
                         os.environ[key] = val
 
+
 load_env_file(REPO_ROOT / ".env")
 
+
+def _extract_sqlite_path_from_url(database_url: str) -> Optional[str]:
+    """Extract filesystem path from a SQLAlchemy sqlite:/// URL."""
+    if not database_url.startswith("sqlite:///"):
+        return None
+    raw_path = database_url[len("sqlite:///"):]
+    if not raw_path or raw_path == ":memory:":
+        return raw_path or None
+    return raw_path
+
+
+def resolve_database_config(
+    repo_root: Path = REPO_ROOT,
+    environ: Optional[Mapping[str, str]] = None,
+) -> Tuple[str, str]:
+    """
+    Resolve a single authoritative (DB_PATH, DATABASE_URL) pair across both
+    the legacy worker and modern FastAPI backend.
+
+    Precedence:
+    1. Explicit DATABASE_URL (derives DB_PATH when it is a sqlite:/// URL and
+       EXPENSE_DB_PATH is not explicitly set).
+    2. Explicit EXPENSE_DB_PATH (builds matching sqlite:/// DATABASE_URL).
+    3. Default <repo_root>/data/expense_tracker.db.
+    """
+    env = os.environ if environ is None else environ
+    default_db_path = str(repo_root / "data" / "expense_tracker.db")
+    explicit_db_path = (env.get("EXPENSE_DB_PATH") or "").strip()
+    explicit_db_url = (env.get("DATABASE_URL") or "").strip()
+
+    if explicit_db_url:
+        extracted = _extract_sqlite_path_from_url(explicit_db_url)
+        db_path = explicit_db_path or extracted or default_db_path
+        return db_path, explicit_db_url
+
+    db_path = explicit_db_path or default_db_path
+    if db_path == ":memory:":
+        return db_path, "sqlite:///:memory:"
+
+    resolved_posix = Path(db_path).resolve().as_posix()
+    database_url = f"sqlite:///{resolved_posix}"
+    return db_path, database_url
+
+
 # === Database ===
-DB_PATH = os.getenv("EXPENSE_DB_PATH", str(REPO_ROOT / "data" / "expense_tracker.db"))
+DB_PATH, DATABASE_URL = resolve_database_config(REPO_ROOT)
 
 # === Google Service Account ===
 SERVICE_ACCOUNT_FILE = os.getenv(

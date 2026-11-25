@@ -95,7 +95,7 @@ class SyncService:
             # Check existing SQLite state
             existing = self.txn_repo.get_by_id(txn_id)
 
-            # Reconcile status changes (e.g. from Telegram approval)
+            # Reconcile status changes monotonically: SQLite APPROVED / IGNORED are authoritative
             final_amount_to_save = sms_amount
             if existing:
                 prev_status = existing.get("status")
@@ -105,6 +105,9 @@ class SyncService:
                     # Preserve authoritative approved amount
                     if existing.get("final_amount") is not None and existing.get("final_amount") > 0:
                         final_amount_to_save = existing.get("final_amount")
+                elif prev_status == "IGNORED":
+                    status = "IGNORED"
+                    is_spend_val = 0
                 elif status in ["APPROVED", "IGNORED"] and prev_status != status:
                     self.audit_repo.log_approval(
                         txn_id=txn_id,
@@ -119,11 +122,21 @@ class SyncService:
                         status="SUCCESS",
                         txn_id=txn_id
                     )
+                else:
+                    # Preserve forward progress for non-terminal states against stale sheet rows
+                    stage_order = {
+                        "WAITING_INPUT": 1,
+                        "READY_FOR_AI": 2,
+                        "PROCESSING": 3,
+                        "PENDING_APPROVAL": 4,
+                    }
+                    if stage_order.get(prev_status, 0) > stage_order.get(status, 0):
+                        status = prev_status
             elif status == "APPROVED" and bill_amount:
                 final_amount_to_save = bill_amount
 
             # Ingest / Upsert into SQLite
-            self.txn_repo.upsert({
+            upsert_payload = {
                 "txn_id": txn_id,
                 "sms_timestamp": sms_ts,
                 "transaction_date": txn_date,
@@ -144,11 +157,21 @@ class SyncService:
                 "telegram_msg_id": row.get("telegram_msg_id", ""),
                 "spreadsheet_id": wb.id,
                 "month_key": txn_date[:7]
-            })
+            }
+            if existing and existing.get("status") in ("APPROVED", "IGNORED"):
+                # Do not overwrite edited merchant/category/description/is_spend from stale sheet values
+                for protected_key in ("merchant", "category", "description", "is_spend", "final_amount", "status"):
+                    if protected_key in ("merchant", "category", "description") and existing.get(protected_key):
+                        upsert_payload.pop(protected_key, None)
+                upsert_payload["status"] = existing.get("status")
+                upsert_payload["is_spend"] = 1 if existing.get("status") == "APPROVED" else 0
+            self.txn_repo.upsert(upsert_payload)
 
-            # Check if this row needs AI extraction
+            # Check if this row needs AI extraction (never queue already terminal rows)
             should_process = False
-            if status == "READY_FOR_AI":
+            if status in ("APPROVED", "IGNORED"):
+                should_process = False
+            elif status == "READY_FOR_AI":
                 should_process = True
             elif (
                 status == "WAITING_INPUT"

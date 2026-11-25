@@ -1,15 +1,19 @@
 """
 Approval & Inbox Domain Service
-Manages pending transactions in the Inbox Queue and handles human-in-the-loop triage.
+Manages pending transactions in the Inbox Queue and handles idempotent human-in-the-loop triage
+with authoritative SQLite updates and consistent Google Sheets synchronization.
 """
 
+import os
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 from sqlalchemy.orm import Session
 
-from backend.models.models import Transaction, ApprovalHistory
+from backend.core.config import settings
+from backend.models.models import Transaction, ApprovalHistory, SyncLog
 from backend.repositories.transaction_repository import TransactionRepository
 from backend.repositories.bill_item_repository import BillItemRepository
+
 
 class ApprovalService:
     def __init__(self, db: Session):
@@ -28,7 +32,7 @@ class ApprovalService:
                 "date": t.transaction_date or (str(t.sms_timestamp)[:10] if t.sms_timestamp else None),
                 "sms_timestamp": t.sms_timestamp,
                 "sms_amount": float(t.sms_amount or 0.0),
-                "bill_amount": float(t.bill_amount or 0.0) if t.bill_amount else None,
+                "bill_amount": float(t.bill_amount or 0.0) if t.bill_amount is not None else None,
                 "merchant": t.merchant or "Unknown Merchant",
                 "category": t.category or "Misc",
                 "payment_mode": t.payment_mode or "UPI",
@@ -61,99 +65,175 @@ class ApprovalService:
         final_amount: Optional[float] = None,
         description: Optional[str] = None
     ) -> Optional[Dict[str, Any]]:
-        """Approves transaction, updates SQLite, logs audit history, and attempts cloud sync."""
+        """
+        Idempotently approves a transaction:
+        1. Updates authoritative SQLite record (unless already APPROVED).
+        2. Records ApprovalHistory on transition.
+        3. Updates corresponding Google Sheets 'Inbox Queue' row.
+        4. Appends to 'Approved' sheet ONLY if txn_id does not already exist.
+        5. Records sync outcome in sync_logs so transient Sheets failures are retryable.
+        """
         txn = self.txn_repo.get_by_txn_id(txn_id)
         if not txn:
             return None
 
-        prev_status = txn.status
         now_iso = datetime.now(timezone.utc).isoformat()
+        already_approved = (txn.status == "APPROVED")
 
-        if category:
-            txn.category = category
-        if merchant:
-            txn.merchant = merchant
-        if final_amount is not None:
-            txn.final_amount = final_amount
-        elif not txn.final_amount:
-            txn.final_amount = txn.bill_amount or txn.sms_amount
-        if description:
-            txn.description = description
+        if not already_approved:
+            prev_status = txn.status
+            if category:
+                txn.category = category
+            if merchant:
+                txn.merchant = merchant
+            if final_amount is not None:
+                txn.final_amount = float(final_amount)
+            elif not txn.final_amount:
+                txn.final_amount = txn.bill_amount if txn.bill_amount is not None else txn.sms_amount
+            if description is not None:
+                txn.description = description
 
-        txn.status = "APPROVED"
-        txn.approved_at = now_iso
-        txn.updated_at = now_iso
-        txn.is_spend = 1
+            txn.status = "APPROVED"
+            txn.approved_at = txn.approved_at or now_iso
+            txn.updated_at = now_iso
+            txn.is_spend = 1
 
-        # Audit history log
-        audit = ApprovalHistory(
-            txn_id=txn_id,
-            previous_status=prev_status,
-            new_status="APPROVED",
-            approval_action="USER_UI_APPROVED",
-            comments=f"Approved in UI. Final Amount: ₹{txn.final_amount}",
-            created_at=now_iso
-        )
-        self.db.add(audit)
-        self.db.commit()
-        self.db.refresh(txn)
+            audit = ApprovalHistory(
+                txn_id=txn_id,
+                previous_status=prev_status,
+                new_status="APPROVED",
+                approval_action="USER_UI_APPROVED",
+                comments=f"Approved in UI. Final Amount: ₹{txn.final_amount}",
+                created_at=now_iso
+            )
+            self.db.add(audit)
+            self.db.commit()
+            self.db.refresh(txn)
 
-        # Attempt non-blocking Google Sheets sync if configured
-        self._sync_to_google_sheets(txn)
+        sync_result = self._sync_approval_to_google_sheets(txn)
 
         return {
             "txn_id": txn.txn_id,
             "status": "APPROVED",
+            "already_approved": already_approved,
             "merchant": txn.merchant,
             "final_amount": txn.final_amount,
             "category": txn.category,
-            "approved_at": txn.approved_at
+            "approved_at": txn.approved_at,
+            "sync_status": sync_result["status"],
+            "sync_error": sync_result.get("error"),
         }
 
     def reject_transaction(self, txn_id: str, reason: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Marks transaction as IGNORED (not a personal spend)."""
+        """
+        Idempotently marks transaction as IGNORED (not a personal spend):
+        1. Updates SQLite status=IGNORED, is_spend=0, rejected_at.
+        2. Records ApprovalHistory on transition.
+        3. Updates corresponding Google Sheets 'Inbox Queue' row.
+        4. Records sync outcome in sync_logs.
+        """
         txn = self.txn_repo.get_by_txn_id(txn_id)
         if not txn:
             return None
 
-        prev_status = txn.status
         now_iso = datetime.now(timezone.utc).isoformat()
+        already_ignored = (txn.status == "IGNORED")
 
-        txn.status = "IGNORED"
-        txn.rejected_at = now_iso
-        txn.updated_at = now_iso
-        txn.is_spend = 0
+        if not already_ignored:
+            prev_status = txn.status
+            txn.status = "IGNORED"
+            txn.rejected_at = txn.rejected_at or now_iso
+            txn.updated_at = now_iso
+            txn.is_spend = 0
 
-        audit = ApprovalHistory(
-            txn_id=txn_id,
-            previous_status=prev_status,
-            new_status="IGNORED",
-            approval_action="USER_UI_REJECTED",
-            comments=reason or "Rejected/ignored in UI",
-            created_at=now_iso
-        )
-        self.db.add(audit)
-        self.db.commit()
-        self.db.refresh(txn)
+            audit = ApprovalHistory(
+                txn_id=txn_id,
+                previous_status=prev_status,
+                new_status="IGNORED",
+                approval_action="USER_UI_REJECTED",
+                comments=reason or "Rejected/ignored in UI",
+                created_at=now_iso
+            )
+            self.db.add(audit)
+            self.db.commit()
+            self.db.refresh(txn)
+
+        sync_result = self._sync_rejection_to_google_sheets(txn)
 
         return {
             "txn_id": txn.txn_id,
             "status": "IGNORED",
-            "rejected_at": txn.rejected_at
+            "already_ignored": already_ignored,
+            "rejected_at": txn.rejected_at,
+            "sync_status": sync_result["status"],
+            "sync_error": sync_result.get("error"),
         }
 
-    def _sync_to_google_sheets(self, txn: Transaction):
-        """Optionally sync approved row to Google Sheets Approved tab."""
+    def _record_sync_log(
+        self,
+        txn_id: str,
+        operation: str,
+        status: str,
+        error_message: Optional[str] = None,
+    ) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        log_entry = SyncLog(
+            txn_id=txn_id,
+            operation=operation,
+            direction="SQLITE_TO_SHEETS",
+            status=status,
+            retry_count=0 if status == "SUCCESS" else 1,
+            error_message=error_message,
+            created_at=now_iso,
+            completed_at=now_iso if status == "SUCCESS" else None,
+        )
+        self.db.add(log_entry)
+        self.db.commit()
+
+    def _find_inbox_row(self, inbox_ws, txn_id: str) -> Optional[int]:
+        all_vals = inbox_ws.get_all_values()
+        for idx in range(len(all_vals) - 1, 0, -1):
+            row = all_vals[idx]
+            if row and str(row[0]).strip() == txn_id:
+                return idx + 1
+        return None
+
+    def _sync_approval_to_google_sheets(self, txn: Transaction) -> Dict[str, Any]:
+        """Update Inbox Queue row and idempotently append to Approved sheet."""
+        if not settings.SHEET_ID or not os.path.exists(settings.SERVICE_ACCOUNT_FILE):
+            return {"status": "SKIPPED_NO_CREDENTIALS", "error": None}
+
         try:
             from services.google_sheets_service import GoogleSheetsService
-            from config import SERVICE_ACCOUNT_FILE
-            import os
-            if os.path.exists(SERVICE_ACCOUNT_FILE):
-                sheets_svc = GoogleSheetsService(SERVICE_ACCOUNT_FILE)
-                wb = sheets_svc.get_spreadsheet()
-                approved_ws = sheets_svc.get_approved_sheet(wb)
-                
-                # Append row: txn_id, date, amount, payment_mode, merchant, category, description, bill_link, approved_at, year, month, week, day_of_week
+            sheets_svc = GoogleSheetsService(settings.SERVICE_ACCOUNT_FILE)
+            wb = sheets_svc.get_spreadsheet()
+
+            # 1. Update Inbox Queue row if present
+            inbox_ws = sheets_svc.get_inbox_sheet(wb)
+            inbox_row = self._find_inbox_row(inbox_ws, txn.txn_id)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            if inbox_row:
+                inbox_ws.update(
+                    range_name=f"J{inbox_row}:S{inbox_row}",
+                    values=[[
+                        txn.merchant or "Unknown",
+                        txn.bill_amount if txn.bill_amount is not None else "",
+                        txn.category or "Misc",
+                        txn.description or "",
+                        "TRUE",
+                        txn.parse_check or "OK",
+                        "APPROVED",
+                        "",
+                        txn.created_at or now_iso,
+                        now_iso,
+                    ]]
+                )
+
+            # 2. Append to Approved sheet ONLY if not already present
+            approved_ws = sheets_svc.get_approved_sheet(wb)
+            approved_vals = approved_ws.get_all_values()
+            existing_ids = {str(r[0]).strip() for r in approved_vals[1:] if r and r[0]}
+            if txn.txn_id not in existing_ids:
                 dt_str = txn.transaction_date or datetime.now().strftime("%Y-%m-%d")
                 year = dt_str[:4]
                 month = dt_str[:7]
@@ -162,16 +242,51 @@ class ApprovalService:
                     dt_str,
                     txn.final_amount,
                     txn.payment_mode or "UPI",
-                    txn.merchant,
-                    txn.category,
+                    txn.merchant or "Unknown",
+                    txn.category or "Misc",
                     txn.description or "",
                     txn.bill_link or "",
-                    txn.approved_at or "",
+                    txn.approved_at or now_iso,
                     year,
                     month,
                     "",
                     ""
                 ])
-        except Exception:
-            # Silent fallback: local SQLite always has authoritative record
-            pass
+
+            self._record_sync_log(txn.txn_id, "APPROVE_SYNC", "SUCCESS")
+            return {"status": "SUCCESS", "error": None}
+        except Exception as exc:
+            err_msg = str(exc)
+            self._record_sync_log(txn.txn_id, "APPROVE_SYNC", "FAILED", error_message=err_msg)
+            return {"status": "FAILED", "error": err_msg}
+
+    def _sync_rejection_to_google_sheets(self, txn: Transaction) -> Dict[str, Any]:
+        """Update Inbox Queue row to IGNORED and IS_SPEND=FALSE."""
+        if not settings.SHEET_ID or not os.path.exists(settings.SERVICE_ACCOUNT_FILE):
+            return {"status": "SKIPPED_NO_CREDENTIALS", "error": None}
+
+        try:
+            from services.google_sheets_service import GoogleSheetsService
+            sheets_svc = GoogleSheetsService(settings.SERVICE_ACCOUNT_FILE)
+            wb = sheets_svc.get_spreadsheet()
+            inbox_ws = sheets_svc.get_inbox_sheet(wb)
+            inbox_row = self._find_inbox_row(inbox_ws, txn.txn_id)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            if inbox_row:
+                inbox_ws.update(
+                    range_name=f"N{inbox_row}:S{inbox_row}",
+                    values=[[
+                        "FALSE",
+                        txn.parse_check or "OK",
+                        "IGNORED",
+                        "",
+                        txn.created_at or now_iso,
+                        now_iso,
+                    ]]
+                )
+            self._record_sync_log(txn.txn_id, "REJECT_SYNC", "SUCCESS")
+            return {"status": "SUCCESS", "error": None}
+        except Exception as exc:
+            err_msg = str(exc)
+            self._record_sync_log(txn.txn_id, "REJECT_SYNC", "FAILED", error_message=err_msg)
+            return {"status": "FAILED", "error": err_msg}

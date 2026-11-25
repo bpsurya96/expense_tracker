@@ -7,14 +7,21 @@ from typing import Dict, Any, Optional
 from pydantic import BaseModel, Field
 
 from backend.ai.base_agent import BaseAgent, AgentMetadata, AgentRegistry
+from backend.ai.contracts import (
+    ExtractionPayloadData,
+    SMSCategorisationInput,
+    build_agent_response,
+)
 from analytics.merchant_normalizer import clean_merchant_name
+
 
 class CategorisationSchema(BaseModel):
     merchant: str = Field(description="Clean merchant or payee name")
-    category: str = Field(description="One of: Food, Groceries, Travel, Utilities, Shopping, Health, Entertainment, Bills & Subscriptions, Personal / Family, Misc")
+    category: str = Field(description="One of: Food, Groceries, Travel, Utilities, Shopping, Health, Entertainment, Bills & Subscriptions, Personal / Family, Misc, Not a Spend / Transfer")
     is_spend: bool = Field(description="False if own account transfer, refund, or credit card bill payment")
     summary: str = Field(description="Brief 1-line description")
     confidence: float = Field(default=0.9, ge=0.0, le=1.0)
+
 
 @AgentRegistry.register("agent_categorisation")
 class CategorisationAgent(BaseAgent):
@@ -28,42 +35,66 @@ class CategorisationAgent(BaseAgent):
     )
 
     def execute(self, payload: Dict[str, Any], context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        raw_sms = payload.get("raw_sms", "")
-        sms_amount = payload.get("sms_amount", 0.0)
-        user_note = payload.get("user_note", "")
-
-        prompt = (
-            f"Categorize this Indian bank expense transaction:\n"
-            f"Bank SMS: {raw_sms}\n"
-            f"Amount (INR): {sms_amount}\n"
-            f"User Note: {user_note or 'None'}\n"
-            f"Output strictly valid JSON matching schema."
+        normalized_in = SMSCategorisationInput(
+            raw_sms=str(payload.get("raw_sms") if payload.get("raw_sms") is not None else payload.get("sms_text") or ""),
+            sms_amount=float(payload.get("sms_amount") if payload.get("sms_amount") is not None else (payload.get("amount") or 0.0)),
+            user_note=str(payload.get("user_note") or ""),
         )
 
-        if self.model_adapter:
-            res = self.model_adapter.chat_structured(
-                messages=[{"role": "user", "content": prompt}],
-                schema=CategorisationSchema,
-                temperature=0.0
+        if not normalized_in.raw_sms.strip() and not normalized_in.user_note.strip():
+            return build_agent_response(
+                ok=False,
+                data=None,
+                error="Empty SMS text and user note.",
+                model_used="none",
+                confidence=0.0,
             )
-            if res.get("ok"):
-                structured = res["structured"]
-                return {
-                    "merchant": clean_merchant_name(structured.merchant),
-                    "category": structured.category,
-                    "is_spend": structured.is_spend,
-                    "summary": structured.summary,
-                    "confidence": structured.confidence,
-                    "model_used": res.get("model")
-                }
 
-        # Fallback to deterministic merchant cleaner
-        cleaned = clean_merchant_name(raw_sms[:20])
-        return {
-            "merchant": cleaned or "Unknown",
-            "category": "Misc",
-            "is_spend": True,
-            "summary": user_note or "Automated bank debit",
-            "confidence": 0.5,
-            "model_used": "deterministic_fallback"
-        }
+        prompt = (
+            "Categorize this Indian bank expense transaction:\n"
+            f"Bank SMS: {normalized_in.raw_sms}\n"
+            f"Amount (INR): {normalized_in.sms_amount}\n"
+            f"User Note: {normalized_in.user_note or 'None'}\n"
+            "Output strictly valid JSON matching schema."
+        )
+
+        if not self.model_adapter:
+            return build_agent_response(
+                ok=False,
+                data=None,
+                error="Model adapter is not configured.",
+                model_used="none",
+                confidence=0.0,
+            )
+
+        res = self.model_adapter.chat_structured(
+            messages=[{"role": "user", "content": prompt}],
+            schema=CategorisationSchema,
+            temperature=0.0
+        )
+        if res.get("ok") and res.get("structured") is not None:
+            structured = res["structured"]
+            cleaned_merchant = clean_merchant_name(structured.merchant) or structured.merchant.strip() or "Unknown"
+            data = ExtractionPayloadData(
+                merchant=cleaned_merchant,
+                bill_total=None,
+                category=structured.category or "Misc",
+                summary=structured.summary or normalized_in.user_note or "Bank expense",
+                is_spend=bool(structured.is_spend),
+                items=[],
+            ).model_dump()
+            return build_agent_response(
+                ok=True,
+                data=data,
+                error=None,
+                model_used=res.get("model") or "ollama",
+                confidence=float(structured.confidence),
+            )
+
+        return build_agent_response(
+            ok=False,
+            data=None,
+            error=res.get("error") or "Categorisation model call failed.",
+            model_used=res.get("model") or "ollama",
+            confidence=0.0,
+        )

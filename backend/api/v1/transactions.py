@@ -5,6 +5,7 @@ CRUD operations, search, and multi-faceted filtering.
 
 from typing import Optional
 from fastapi import APIRouter, Depends, Query, HTTPException, status
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from backend.core.database import get_db
@@ -13,11 +14,12 @@ from backend.api.schemas.schemas import TransactionCreate, TransactionUpdate
 
 router = APIRouter(prefix="/transactions", tags=["Transactions"])
 
+
 @router.get("")
 def list_transactions(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=100),
-    status: Optional[str] = Query(None),
+    status: Optional[str] = Query("APPROVED"),
     category: Optional[str] = Query(None),
     merchant: Optional[str] = Query(None),
     month: Optional[str] = Query(None),
@@ -37,6 +39,36 @@ def list_transactions(
         search=search,
         start_date=start_date,
         end_date=end_date
+    )
+
+
+@router.get("/export")
+def export_transactions_csv(
+    status: Optional[str] = Query("APPROVED"),
+    category: Optional[str] = Query(None),
+    merchant: Optional[str] = Query(None),
+    month: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    start_date: Optional[str] = Query(None),
+    end_date: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+):
+    service = TransactionService(db)
+    csv_text = service.export_transactions_csv(
+        status=status,
+        category=category,
+        merchant=merchant,
+        month_key=month,
+        search=search,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    safe_month = "".join(c for c in (month or "all") if c.isalnum() or c in ("-", "_")) or "all"
+    filename = f"Expense_Report_{safe_month}.csv"
+    return Response(
+        content=csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 @router.get("/{txn_id}")

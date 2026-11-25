@@ -43,10 +43,36 @@ def migration_003_backup_drive_and_bills(conn: sqlite3.Connection):
             cur.execute(f"ALTER TABLE monthly_sheet_history ADD COLUMN {col_name} {col_type};")
     conn.commit()
 
+def migration_004_budgets_and_app_settings(conn: sqlite3.Connection):
+    """Non-destructively ensures budgets and app_settings tables exist."""
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS budgets (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            month_key TEXT NOT NULL,
+            category TEXT NOT NULL,
+            amount_limit REAL NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_budgets_month ON budgets(month_key);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_budgets_category ON budgets(category);")
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+    """)
+    conn.commit()
+
+
 MIGRATIONS = [
     (1, "001_initial_schema", SCHEMA_SQL),
     (2, "002_monthly_history_details", migration_002_monthly_history_details),
     (3, "003_backup_drive_and_bills", migration_003_backup_drive_and_bills),
+    (4, "004_budgets_and_app_settings", migration_004_budgets_and_app_settings),
 ]
 
 def run_migrations(db_path: str):

@@ -8,6 +8,7 @@ from backend.ai.base_agent import BaseAgent, AgentMetadata, AgentRegistry
 from backend.ai.agents.insights_agent import FinancialInsightsAgent
 from backend.ai.agents.budget_agent import BudgetPlanningAgent
 
+
 @AgentRegistry.register("agent_conversational_assistant")
 class ConversationalFinanceAgent(BaseAgent):
     metadata = AgentMetadata(
@@ -24,22 +25,9 @@ class ConversationalFinanceAgent(BaseAgent):
 
         # Check if question is budget related
         if any(w in q_lower for w in ["budget", "limit", "pacing", "overspend", "remaining"]):
-            b_agent = BudgetPlanningAgent()
-            b_res = b_agent.execute(payload, context)
-            return {
-                "ok": True,
-                "answer": (
-                    f"**Budget Status for {b_res['month_key']}**:\n"
-                    f"• Total Budget: ₹{b_res['total_budget']:.2f}\n"
-                    f"• Total Spent: ₹{b_res['total_spent']:.2f}\n"
-                    f"• Remaining: ₹{b_res['remaining']:.2f}\n"
-                    f"• Health: **{b_res['pace_status']}**\n\n"
-                    f"{b_res['advice']}"
-                ),
-                "data": b_res
-            }
+            b_agent = BudgetPlanningAgent(model_adapter=self.model_adapter)
+            return b_agent.execute(payload, context)
 
         # Route analytical queries to Financial Insights Agent
-        insights_agent = FinancialInsightsAgent()
-        ins_res = insights_agent.execute({"question": question}, context)
-        return ins_res
+        insights_agent = FinancialInsightsAgent(model_adapter=self.model_adapter)
+        return insights_agent.execute({"question": question, "db_path": payload.get("db_path")}, context)

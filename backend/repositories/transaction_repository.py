@@ -5,11 +5,14 @@ Handles transactional operations, multi-faceted filtering, search, and status pr
 
 from typing import Optional, List, Dict, Any, Tuple
 from datetime import datetime, timezone
-from sqlalchemy import or_, desc, func
+from sqlalchemy import or_, desc, func, exists
 from sqlalchemy.orm import Session
 
-from backend.models.models import Transaction
+from backend.models.models import Transaction, BillItem
 from backend.repositories.base_repository import BaseRepository
+
+PENDING_STATUSES = ("WAITING_INPUT", "READY_FOR_AI", "PROCESSING", "PENDING_APPROVAL")
+
 
 class TransactionRepository(BaseRepository[Transaction]):
     def __init__(self, db: Session):
@@ -18,27 +21,30 @@ class TransactionRepository(BaseRepository[Transaction]):
     def get_by_txn_id(self, txn_id: str) -> Optional[Transaction]:
         return self.db.query(Transaction).filter(Transaction.txn_id == txn_id).first()
 
-    def list_filtered(
+    def _apply_filters(
         self,
-        limit: int = 50,
-        offset: int = 0,
-        status: Optional[str] = None,
+        query,
+        status: Optional[str] = "APPROVED",
         category: Optional[str] = None,
         merchant: Optional[str] = None,
         month_key: Optional[str] = None,
         search: Optional[str] = None,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
-        is_spend_only: bool = True
-    ) -> Tuple[List[Transaction], int]:
-        """Returns (transactions_list, total_count) matching query filters."""
-        query = self.db.query(Transaction)
+        is_spend_only: bool = True,
+    ):
+        effective_status = (status or "APPROVED").strip().upper()
 
-        if is_spend_only and status != "IGNORED":
-            query = query.filter(Transaction.is_spend == 1)
-
-        if status:
-            query = query.filter(Transaction.status == status)
+        if effective_status == "ALL":
+            pass
+        elif effective_status == "PENDING":
+            query = query.filter(Transaction.status.in_(PENDING_STATUSES))
+        elif effective_status == "IGNORED":
+            query = query.filter(Transaction.status == "IGNORED")
+        else:
+            query = query.filter(Transaction.status == effective_status)
+            if is_spend_only and effective_status == "APPROVED":
+                query = query.filter(Transaction.is_spend == 1)
 
         if category and category != "All Categories":
             query = query.filter(Transaction.category == category)
@@ -61,25 +67,129 @@ class TransactionRepository(BaseRepository[Transaction]):
 
         if search and search.strip():
             term = f"%{search.strip()}%"
-            # Match merchant, description, user_note, or raw_sms
+            line_item_match = exists().where(
+                (BillItem.txn_id == Transaction.txn_id)
+                & or_(
+                    BillItem.item_name.ilike(term),
+                    BillItem.micro_category.ilike(term),
+                )
+            )
             query = query.filter(
                 or_(
                     Transaction.merchant.ilike(term),
                     Transaction.description.ilike(term),
                     Transaction.user_note.ilike(term),
-                    Transaction.category.ilike(term)
+                    Transaction.category.ilike(term),
+                    Transaction.raw_sms.ilike(term),
+                    line_item_match,
                 )
             )
+        return query
+
+    def list_filtered(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        status: Optional[str] = "APPROVED",
+        category: Optional[str] = None,
+        merchant: Optional[str] = None,
+        month_key: Optional[str] = None,
+        search: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        is_spend_only: bool = True
+    ) -> Tuple[List[Transaction], int]:
+        """Returns (transactions_list, total_count) matching query filters."""
+        query = self._apply_filters(
+            self.db.query(Transaction),
+            status=status,
+            category=category,
+            merchant=merchant,
+            month_key=month_key,
+            search=search,
+            start_date=start_date,
+            end_date=end_date,
+            is_spend_only=is_spend_only,
+        )
 
         total_count = query.count()
 
-        # Order by transaction date descending
+        # Order by transaction date descending, then txn_id for deterministic pagination
         items = query.order_by(
             desc(func.coalesce(Transaction.transaction_date, func.substr(Transaction.sms_timestamp, 1, 10))),
-            desc(Transaction.created_at)
+            desc(Transaction.created_at),
+            Transaction.txn_id
         ).offset(offset).limit(limit).all()
 
         return items, total_count
+
+    def sum_filtered_amounts(
+        self,
+        status: Optional[str] = "APPROVED",
+        category: Optional[str] = None,
+        merchant: Optional[str] = None,
+        month_key: Optional[str] = None,
+        search: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        is_spend_only: bool = True,
+        approved_only: bool = False,
+    ) -> float:
+        query = self._apply_filters(
+            self.db.query(
+                func.coalesce(
+                    func.sum(func.coalesce(Transaction.final_amount, Transaction.sms_amount, 0.0)),
+                    0.0,
+                )
+            ),
+            status=status,
+            category=category,
+            merchant=merchant,
+            month_key=month_key,
+            search=search,
+            start_date=start_date,
+            end_date=end_date,
+            is_spend_only=is_spend_only,
+        )
+        if approved_only:
+            query = query.filter(Transaction.status == "APPROVED", Transaction.is_spend == 1)
+        return float(query.scalar() or 0.0)
+
+    def list_all_for_export(
+        self,
+        status: Optional[str] = "APPROVED",
+        category: Optional[str] = None,
+        merchant: Optional[str] = None,
+        month_key: Optional[str] = None,
+        search: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        is_spend_only: bool = True,
+    ) -> List[Transaction]:
+        query = self._apply_filters(
+            self.db.query(Transaction),
+            status=status,
+            category=category,
+            merchant=merchant,
+            month_key=month_key,
+            search=search,
+            start_date=start_date,
+            end_date=end_date,
+            is_spend_only=is_spend_only,
+        )
+        rows = query.order_by(
+            desc(func.coalesce(Transaction.transaction_date, func.substr(Transaction.sms_timestamp, 1, 10))),
+            desc(Transaction.created_at),
+            Transaction.txn_id
+        ).all()
+        # Deduplicate defensively by txn_id
+        seen = set()
+        deduped = []
+        for row in rows:
+            if row.txn_id not in seen:
+                seen.add(row.txn_id)
+                deduped.append(row)
+        return deduped
 
     def get_inbox_queue(self) -> List[Transaction]:
         """Returns transactions pending input or approval."""
@@ -134,8 +244,13 @@ class TransactionRepository(BaseRepository[Transaction]):
                     continue
                 if isinstance(val, str) and not val.strip():
                     continue
-                # Status preservation: once APPROVED, do not revert to pending
-                if key == "status" and existing.status == "APPROVED" and val != "APPROVED":
+                # Status preservation: once APPROVED or IGNORED, do not revert to pending
+                if key == "status" and existing.status in ("APPROVED", "IGNORED") and val in (
+                    "WAITING_INPUT", "READY_FOR_AI", "PROCESSING", "PENDING_APPROVAL"
+                ):
+                    continue
+                if key == "is_spend" and existing.status == "IGNORED":
+                    existing.is_spend = 0
                     continue
                 # Final amount preservation
                 if key == "final_amount" and existing.status == "APPROVED" and existing.final_amount:

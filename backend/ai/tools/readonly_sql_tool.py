@@ -7,6 +7,7 @@ import re
 from typing import Dict, Any, Tuple, Optional
 from backend.core.config import settings
 from database.connection import get_db_connection
+from database.repositories.query_repository import QueryRepository
 
 ALLOWED_TABLES = {"transactions", "bill_items", "category_rules"}
 FORBIDDEN_KEYWORDS = [
@@ -75,10 +76,8 @@ class ReadOnlySQLTool:
 
         conn = get_db_connection(self.db_path)
         try:
-            cur = conn.cursor()
-            cur.execute(safe_sql)
-            col_names = [desc[0] for desc in cur.description] if cur.description else []
-            rows = [dict(zip(col_names, r)) for r in cur.fetchall()]
+            q_repo = QueryRepository(conn, db_path=self.db_path)
+            _, rows = q_repo.execute_read_only_query(safe_sql)
             return {
                 "ok": True,
                 "safe_sql": safe_sql,

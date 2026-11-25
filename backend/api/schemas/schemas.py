@@ -3,7 +3,21 @@ Pydantic v2 DTO Schemas for API Requests & Responses
 """
 
 from typing import Optional
-from pydantic import BaseModel, Field
+from urllib.parse import urlparse
+from pydantic import BaseModel, Field, field_validator
+
+
+def _validate_safe_http_url(v: Optional[str]) -> Optional[str]:
+    if v is None:
+        return None
+    cleaned = v.strip()
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("bill_link must be a valid http:// or https:// URL")
+    return cleaned
+
 
 class TransactionCreate(BaseModel):
     date: Optional[str] = None
@@ -15,13 +29,25 @@ class TransactionCreate(BaseModel):
     note: Optional[str] = None
     bill_link: Optional[str] = None
 
+    @field_validator("bill_link")
+    @classmethod
+    def check_bill_link(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_safe_http_url(v)
+
+
 class TransactionUpdate(BaseModel):
     merchant: Optional[str] = None
     category: Optional[str] = None
-    amount: Optional[float] = None
+    amount: Optional[float] = Field(default=None, gt=0)
     payment_mode: Optional[str] = None
     description: Optional[str] = None
     date: Optional[str] = None
+    bill_link: Optional[str] = None
+
+    @field_validator("bill_link")
+    @classmethod
+    def check_bill_link(cls, v: Optional[str]) -> Optional[str]:
+        return _validate_safe_http_url(v)
 
 class ApprovalRequest(BaseModel):
     category: Optional[str] = None

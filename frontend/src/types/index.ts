@@ -14,6 +14,15 @@ export interface TransactionItem {
   month_key: string;
 }
 
+export interface TransactionListResponse {
+  items: TransactionItem[];
+  total: number;
+  total_amount: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
 export interface LineItem {
   item_id?: string;
   item_name?: string;
@@ -71,6 +80,29 @@ export interface DailyTrendPoint {
   cumulative_amount: number;
 }
 
+export interface BackupStatus {
+  status: string;
+  status_color: 'sage' | 'amber' | 'crimson' | string;
+  last_execution_status: string;
+  last_backup_time: string;
+  last_successful_backup_time: string;
+  last_run_time: string;
+  local_backup_status: string;
+  db_integrity_status: string;
+  drive_backup_status: string;
+  receipt_archive_status: string;
+  archived_receipts_count: number;
+  missing_receipts_count: number;
+  available_snapshots_count: number;
+  active_month: string;
+  cloud_destination: string;
+  available_db_snapshots: number;
+  available_json_snapshots: number;
+  available_bill_archives: number;
+  active_spreadsheet_id: string;
+  validation_errors: string[];
+}
+
 export interface DashboardSummary {
   month_key: string;
   total_spent: number;
@@ -85,6 +117,7 @@ export interface DashboardSummary {
   daily_trend: DailyTrendPoint[];
   recent_transactions: TransactionItem[];
   available_months: string[];
+  data_health?: BackupStatus | null;
 }
 
 export interface CategoryBudget {
@@ -106,19 +139,65 @@ export interface BudgetOverview {
   overall_utilization_pct: number;
   days_elapsed: number;
   days_remaining: number;
+  total_days: number;
   month_progress_pct: number;
   pace_status: string;
   categories: CategoryBudget[];
 }
 
-export interface BackupStatus {
-  status: string;
-  status_color: string;
-  last_backup_time: string;
-  active_month: string;
-  cloud_destination: string;
-  available_db_snapshots: number;
-  available_json_snapshots: number;
-  available_bill_archives: number;
-  active_spreadsheet_id: string;
+export interface CurrencyOption {
+  symbol: string;
+  code: string;
+  label: string;
+}
+
+export interface SettingsData {
+  currency: string;
+  supported_currencies: CurrencyOption[];
+  ollama_model: string;
+  timezone: string;
+  categories: string[];
+  integrations: {
+    telegram: boolean;
+    google_sheets: boolean;
+    google_drive: boolean;
+    macro_droid: boolean;
+    ollama?: boolean;
+  };
+}
+
+export interface TableColumn {
+  cid: number;
+  name: string;
+  type: string;
+  notnull: boolean;
+  dflt_value: any;
+  pk: boolean;
+}
+
+export interface TableMeta {
+  name: string;
+  row_count: number;
+  primary_key: string | null;
+  columns: TableColumn[];
+}
+
+export interface TableRecordsResponse {
+  table: string;
+  columns: TableColumn[];
+  primary_key: string | null;
+  rows: Record<string, any>[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface SqlQueryResult {
+  ok: boolean;
+  type: 'SELECT' | 'MUTATION';
+  columns?: string[];
+  rows?: Record<string, any>[];
+  count?: number;
+  rows_affected?: number;
+  elapsed_ms: number;
 }

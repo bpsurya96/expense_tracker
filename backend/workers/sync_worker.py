@@ -91,20 +91,26 @@ class SyncWorker:
         return formatted
 
     def download_and_resize_bill(self, drive, file_id: str) -> str:
-        """Download bill image from Drive and resize to fit VRAM budget."""
+        """Download bill image from Drive, validate size/format, and resize to fit VRAM budget."""
+        max_bytes = 20 * 1024 * 1024  # 20 MB guard
         req = drive.files().get_media(fileId=file_id)
         buf = io.BytesIO()
         downloader = MediaIoBaseDownload(buf, req)
         done = False
         while not done:
             _, done = downloader.next_chunk()
+            if buf.tell() > max_bytes:
+                raise ValueError("Receipt image exceeds maximum allowed size (20 MB).")
         buf.seek(0)
 
-        img = Image.open(buf).convert("RGB")
-        img.thumbnail((1280, 1280))
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
-        img.save(tmp.name, format="JPEG", quality=88)
-        tmp.close()
+        with Image.open(buf) as raw_img:
+            img = raw_img.convert("RGB")
+            img.thumbnail((1280, 1280))
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
+            try:
+                img.save(tmp.name, format="JPEG", quality=88)
+            finally:
+                tmp.close()
         return tmp.name
 
     def get_or_create_subfolder(self, drive, parent_id: str, folder_name: str) -> str:
@@ -229,6 +235,15 @@ class SyncWorker:
             bill_file_id = row.get("bill_file_id", "")
             tmp_img = None
 
+            # Never accidentally overwrite already reviewed/approved/ignored transactions
+            existing_txn = txn_repo.get_by_id(txn_id)
+            if existing_txn and existing_txn.get("status") in ("APPROVED", "IGNORED"):
+                print(
+                    f"[{datetime.now().strftime('%H:%M:%S')}] Skipping already "
+                    f"{existing_txn.get('status')} transaction {txn_id}."
+                )
+                continue
+
             # Lock row
             sync_svc.lock_row_for_processing(ws, sheet_row)
             txn_repo.update_status(txn_id, "PROCESSING")
@@ -254,6 +269,7 @@ class SyncWorker:
                     raw_response = f"Matched rule: {matched_rule['kw']}"
                     elapsed_ms = int((time.time() - t0) * 1000)
                     model_used = "rule_engine"
+                    extraction_ok = True
 
                     ext_repo.log_extraction(
                         txn_id=txn_id,
@@ -274,44 +290,46 @@ class SyncWorker:
                 else:
                     if bill_file_id:
                         tmp_img = self.download_and_resize_bill(drive, bill_file_id)
-                        with open(tmp_img, "rb") as f:
-                            img_bytes = f.read()
                         ai_res = self.supervisor.process_receipt(
-                            image_bytes=img_bytes,
+                            image_path=tmp_img,
                             user_note=user_note or raw_sms,
+                            sms_amount=sms_amount,
                             filename="receipt.jpg"
                         )
                     else:
                         ai_res = self.supervisor.categorize_sms(
                             sms_text=raw_sms,
-                            amount=sms_amount
+                            amount=sms_amount,
+                            user_note=user_note
                         )
 
                     elapsed_ms = int((time.time() - t0) * 1000)
-                    model_used = OLLAMA_MODEL
+                    model_used = ai_res.get("model_used") or OLLAMA_MODEL
+                    extraction_ok = bool(ai_res.get("ok"))
+                    confidence = float(ai_res.get("confidence") or (0.95 if extraction_ok else 0.0))
 
-                    if ai_res.get("ok"):
-                        data = ai_res.get("data", {})
-                        merchant = data.get("merchant", "Unknown")
+                    if extraction_ok and isinstance(ai_res.get("data"), dict):
+                        data = ai_res["data"]
+                        merchant = data.get("merchant") or "Unknown"
                         bill_total = data.get("bill_total")
-                        category = data.get("category", "Misc")
-                        summary = data.get("summary", raw_sms[:100])
-                        is_spend = data.get("is_spend", True)
-                        line_items = data.get("items", [])
+                        category = data.get("category") or "Misc"
+                        summary = data.get("summary") or user_note or raw_sms[:100]
+                        is_spend = bool(data.get("is_spend", True))
+                        line_items = data.get("items") or []
                         raw_response = str(ai_res)
                     else:
-                        merchant = "Unknown Payee"
+                        merchant = "Unreadable Receipt" if bill_file_id else "Unknown Payee"
                         bill_total = None
                         category = "Misc"
-                        summary = raw_sms[:100]
+                        summary = user_note or raw_sms[:100] or "Extraction requires manual review"
                         is_spend = True
                         line_items = []
-                        raw_response = ai_res.get("error", "AI Extraction failed")
+                        raw_response = ai_res.get("error") or "AI Extraction failed"
 
                     ext_repo.log_extraction(
                         txn_id=txn_id,
                         model_name=model_used,
-                        execution_status="SUCCESS" if ai_res.get("ok") else "FAILED",
+                        execution_status="SUCCESS" if extraction_ok else "FAILED",
                         raw_response=raw_response,
                         structured_output={
                             "merchant": merchant,
@@ -321,13 +339,16 @@ class SyncWorker:
                             "is_spend": is_spend,
                             "items": line_items
                         },
-                        confidence_score=0.95 if ai_res.get("ok") else 0.0,
+                        confidence_score=confidence,
+                        error_message=None if extraction_ok else (ai_res.get("error") or "AI Extraction failed"),
                         execution_time_ms=elapsed_ms
                     )
 
-                # Verification of amounts
-                if bill_total is not None:
-                    diff = abs(bill_total - sms_amount)
+                # Verification of amounts & extraction health
+                if not extraction_ok:
+                    parse_check = "UNREADABLE_RECEIPT" if bill_file_id else "EXTRACTION_FAILED"
+                elif bill_total is not None:
+                    diff = abs(float(bill_total) - float(sms_amount))
                     parse_check = "OK" if diff <= 1.0 else "MISMATCH"
                 elif user_note:
                     parse_check = "OK (From Note)"
@@ -340,18 +361,18 @@ class SyncWorker:
                     self.archive_bill_in_drive(drive, bill_file_id, sms_ts, sms_amount, merchant)
 
                 # Save parsed line items into SQLite
-                if bill_file_id and line_items:
+                if line_items:
                     bill_drive_url = row.get("bill_drive_url", "")
                     db_items = []
                     for itm_i, itm in enumerate(line_items, 1):
                         db_items.append({
                             "item_id": f"{txn_id}_i{itm_i}",
                             "txn_id": txn_id,
-                            "item_name": itm.get("name", "Item"),
-                            "micro_category": itm.get("category", "Misc"),
-                            "quantity": itm.get("qty", 1.0),
-                            "unit": itm.get("unit", "pcs"),
-                            "line_price": itm.get("price", 0.0),
+                            "item_name": itm.get("name") or itm.get("item_name") or "Item",
+                            "micro_category": itm.get("category") or itm.get("micro_category") or "Misc",
+                            "quantity": float(itm.get("qty") or itm.get("quantity") or 1.0),
+                            "unit": itm.get("unit") or "pcs",
+                            "line_price": float(itm.get("price") or itm.get("line_price") or 0.0),
                             "bill_link": bill_drive_url or "",
                             "created_at": now.isoformat()
                         })
