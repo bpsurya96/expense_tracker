@@ -115,6 +115,7 @@ class BudgetService:
             "overall_utilization_pct": overall_utilization,
             "days_elapsed": days_elapsed,
             "days_remaining": days_remaining,
+            "total_days": total_days,
             "month_progress_pct": month_progress_pct,
             "pace_status": pace_status,
             "categories": category_cards

@@ -83,16 +83,21 @@ class TransactionRepository:
                     else:
                         continue
 
-                # 4. Reconcile status transitions: once APPROVED, do not revert to pending
+                # 4. Reconcile status transitions: once APPROVED or IGNORED, do not revert to pending
                 if k == "status":
                     existing_status = existing_dict.get("status")
-                    if existing_status == "APPROVED" and v in [
+                    if existing_status in ("APPROVED", "IGNORED") and v in [
                         "WAITING_INPUT", "READY_FOR_AI", "PROCESSING", "PENDING_APPROVAL"
                     ]:
-                        # Preserve APPROVED status
+                        # Preserve terminal human-reviewed status
+                        continue
+                    if existing_status == "APPROVED" and v == "IGNORED":
                         continue
 
-                # 5. Final amount preservation for approved expenses
+                # 5. Final amount & is_spend preservation for approved/ignored expenses
+                if k == "is_spend" and existing_dict.get("status") == "IGNORED":
+                    update_fields["is_spend"] = 0
+                    continue
                 if k == "final_amount":
                     existing_status = existing_dict.get("status")
                     existing_amt = existing_dict.get("final_amount")

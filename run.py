@@ -17,28 +17,39 @@ REPO_ROOT = Path(__file__).resolve().parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from backend.core.database import Base, engine
+from backend.core.database import initialize_database
 from backend.core.config import settings
 
+
 def main():
+    host = settings.APP_HOST
+    port = settings.APP_PORT
+
+    if not settings.is_loopback_host() and not settings.APP_API_TOKEN:
+        print(
+            "SECURITY ERROR: Refusing to bind to non-loopback host "
+            f"'{host}' without APP_API_TOKEN configured."
+        )
+        sys.exit(1)
+
     print("=" * 65)
     print(" 📖 BPS Expense — Modern AI-Powered Personal Finance Hub")
     print("=" * 65)
-    print(f" • Database: {settings.DB_PATH}")
-    print(f" • Web App UI:       http://localhost:8000")
-    print(f" • Interactive Docs: http://localhost:8000/docs")
-    print(f" • API Health:       http://localhost:8000/api/health")
+    print(f" • Database:         {settings.DB_PATH}")
+    print(f" • Bind Address:     http://{host}:{port}")
+    print(f" • Interactive Docs: http://{host}:{port}/docs")
+    print(f" • API Health:       http://{host}:{port}/api/health")
     print("=" * 65)
     print("Press Ctrl+C to stop the server.\n")
 
-    # Ensure tables exist
-    Base.metadata.create_all(bind=engine)
+    # Safely ensure tables and migrations exist without overwriting data
+    initialize_database()
 
     reload_mode = "--reload" in sys.argv
     uvicorn.run(
         "backend.main:app",
-        host="0.0.0.0",
-        port=8000,
+        host=host,
+        port=port,
         reload=reload_mode,
         log_level="info"
     )

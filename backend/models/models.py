@@ -179,3 +179,11 @@ class Budget(Base):
     amount_limit = Column(Float, nullable=False)
     created_at = Column(String, nullable=False)
     updated_at = Column(String, nullable=False)
+
+
+class AppSetting(Base):
+    __tablename__ = "app_settings"
+
+    key = Column(String, primary_key=True)
+    value = Column(String, nullable=False)
+    updated_at = Column(String, nullable=False)

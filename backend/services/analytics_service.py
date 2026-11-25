@@ -9,6 +9,8 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func, desc
 
 from backend.models.models import Transaction, Budget
+from backend.services.backup_service import BackupDomainService
+
 
 class AnalyticsService:
     def __init__(self, db: Session):
@@ -128,6 +130,12 @@ class AnalyticsService:
         ).distinct().order_by(desc(Transaction.month_key)).all()
         available_months = [m[0] for m in months if m[0]]
 
+        # 9. Honest Backup / Data Health Summary
+        try:
+            backup_health = BackupDomainService().get_backup_status()
+        except Exception:
+            backup_health = None
+
         return {
             "month_key": month_key,
             "total_spent": float(this_month_spent),
@@ -141,5 +149,6 @@ class AnalyticsService:
             "category_breakdown": category_breakdown,
             "daily_trend": daily_trend,
             "recent_transactions": recent_items,
-            "available_months": available_months
+            "available_months": available_months,
+            "data_health": backup_health,
         }

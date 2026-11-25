@@ -529,6 +529,31 @@ function handleCallbackQuery(cb, cfg) {
   }
 
   if (action === "ign") {
+    const currentStatus = sheet.getRange(rowIdx, COL.STATUS).getValue();
+    if (currentStatus === "APPROVED") {
+      tgApi("answerCallbackQuery", {
+        callback_query_id: cb.id,
+        text: "Already approved"
+      }, cfg);
+      tgApi("editMessageReplyMarkup", {
+        chat_id: cfg.CHAT_ID,
+        message_id: cb.message.message_id,
+        reply_markup: { inline_keyboard: [] }
+      }, cfg);
+      return;
+    }
+    if (currentStatus === "IGNORED") {
+      tgApi("answerCallbackQuery", {
+        callback_query_id: cb.id,
+        text: "Already marked as ignored"
+      }, cfg);
+      tgApi("editMessageReplyMarkup", {
+        chat_id: cfg.CHAT_ID,
+        message_id: cb.message.message_id,
+        reply_markup: { inline_keyboard: [] }
+      }, cfg);
+      return;
+    }
     sheet.getRange(rowIdx, COL.STATUS).setValue("IGNORED");
     sheet.getRange(rowIdx, COL.IS_SPEND).setValue("FALSE");
     sheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
@@ -704,23 +729,32 @@ function sendDailyChecklist(isCatchUp, cfg) {
   });
 }
 
-// === LEDGER COMMIT (Write to Approved tab) ===
+// === LEDGER COMMIT (Write to Approved tab, idempotent) ===
 function commitRowToApproved(inboxSheet, rowIdx, useBillAmt, cfg) {
   cfg = cfg || getAppConfig();
   const row = inboxSheet.getRange(rowIdx, 1, 1, 19).getValues()[0];
+  const txnId = row[COL.TXN_ID - 1];
   if (row[COL.STATUS - 1] === "APPROVED") return false;
+
+  const approvedSheet = getSheet(cfg.APPROVED_SHEET_NAME, cfg);
+  const nowIso = new Date().toISOString();
+
+  // Idempotency guard: avoid duplicate Approved rows if txnId already exists
+  if (findRowByCol(approvedSheet, 1, txnId) !== -1) {
+    inboxSheet.getRange(rowIdx, COL.STATUS).setValue("APPROVED");
+    inboxSheet.getRange(rowIdx, COL.UPDATED_AT).setValue(nowIso);
+    return false;
+  }
 
   const finalAmt =
     useBillAmt && row[COL.BILL_AMT - 1]
       ? row[COL.BILL_AMT - 1]
       : row[COL.SMS_AMT - 1];
-  const approvedSheet = getSheet(cfg.APPROVED_SHEET_NAME, cfg);
   const nextRow = approvedSheet.getLastRow() + 1;
   const dateStr = String(row[COL.TIMESTAMP - 1]).slice(0, 10);
-  const nowIso = new Date().toISOString();
 
   approvedSheet.appendRow([
-    row[COL.TXN_ID - 1],
+    txnId,
     dateStr,
     finalAmt,
     row[COL.MODE - 1],

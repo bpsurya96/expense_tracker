@@ -14,7 +14,7 @@ from typing import Optional, List, Dict, Any, Tuple, Union
 
 BLOCKED_INTERNAL_TABLES = {
     "schema_migrations", "application_logs", "ai_query_logs",
-    "sync_logs", "monthly_sheet_history"
+    "sync_logs", "monthly_sheet_history", "app_settings"
 }
 DANGEROUS_FUNCTIONS = {
     "readfile", "writefile", "edit", "load_extension", "eval", "char"

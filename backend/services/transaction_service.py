@@ -3,6 +3,8 @@ Transaction Domain Service
 Handles business logic for manual expense creation, updating, deleting, and listing.
 """
 
+import csv
+import io
 import uuid
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
@@ -11,6 +13,20 @@ from sqlalchemy.orm import Session
 from backend.models.models import Transaction
 from backend.repositories.transaction_repository import TransactionRepository
 from backend.repositories.bill_item_repository import BillItemRepository
+
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sanitize_csv_cell(value: Any) -> str:
+    """Protect against spreadsheet formula injection while preserving plain text."""
+    if value is None:
+        return ""
+    text = str(value)
+    stripped = text.lstrip()
+    if stripped and stripped[0] in _FORMULA_PREFIXES:
+        return "'" + text
+    return text
+
 
 class TransactionService:
     def __init__(self, db: Session):
@@ -22,7 +38,7 @@ class TransactionService:
         self,
         page: int = 1,
         page_size: int = 50,
-        status: Optional[str] = None,
+        status: Optional[str] = "APPROVED",
         category: Optional[str] = None,
         merchant: Optional[str] = None,
         month_key: Optional[str] = None,
@@ -30,11 +46,12 @@ class TransactionService:
         start_date: Optional[str] = None,
         end_date: Optional[str] = None
     ) -> Dict[str, Any]:
+        effective_status = status or "APPROVED"
         offset = (page - 1) * page_size
         items, total = self.txn_repo.list_filtered(
             limit=page_size,
             offset=offset,
-            status=status,
+            status=effective_status,
             category=category,
             merchant=merchant,
             month_key=month_key,
@@ -43,13 +60,24 @@ class TransactionService:
             end_date=end_date,
             is_spend_only=True
         )
+        total_amount = self.txn_repo.sum_filtered_amounts(
+            status=effective_status,
+            category=category,
+            merchant=merchant,
+            month_key=month_key,
+            search=search,
+            start_date=start_date,
+            end_date=end_date,
+            is_spend_only=True,
+            approved_only=(effective_status.upper() == "ALL"),
+        )
 
         result_items = []
         for t in items:
             result_items.append({
                 "txn_id": t.txn_id,
                 "date": t.transaction_date or (str(t.sms_timestamp)[:10] if t.sms_timestamp else None),
-                "amount": float(t.final_amount or t.sms_amount or 0.0),
+                "amount": float(t.final_amount if t.final_amount is not None else (t.sms_amount or 0.0)),
                 "merchant": t.merchant or "Unknown",
                 "category": t.category or "Misc",
                 "payment_mode": t.payment_mode or "UPI",
@@ -65,10 +93,60 @@ class TransactionService:
         return {
             "items": result_items,
             "total": total,
+            "total_amount": round(total_amount, 2),
             "page": page,
             "page_size": page_size,
             "total_pages": max(1, (total + page_size - 1) // page_size)
         }
+
+    def export_transactions_csv(
+        self,
+        status: Optional[str] = "APPROVED",
+        category: Optional[str] = None,
+        merchant: Optional[str] = None,
+        month_key: Optional[str] = None,
+        search: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+    ) -> str:
+        """Generates properly escaped, formula-injection-safe CSV for all matching transactions."""
+        rows = self.txn_repo.list_all_for_export(
+            status=status or "APPROVED",
+            category=category,
+            merchant=merchant,
+            month_key=month_key,
+            search=search,
+            start_date=start_date,
+            end_date=end_date,
+            is_spend_only=True,
+        )
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\n")
+        writer.writerow([
+            "Transaction ID",
+            "Date",
+            "Amount",
+            "Merchant",
+            "Category",
+            "Payment Mode",
+            "Status",
+            "Description",
+        ])
+        for t in rows:
+            amt = float(t.final_amount if t.final_amount is not None else (t.sms_amount or 0.0))
+            date_val = t.transaction_date or (str(t.sms_timestamp)[:10] if t.sms_timestamp else "")
+            desc_val = t.description or t.user_note or ""
+            writer.writerow([
+                sanitize_csv_cell(t.txn_id),
+                sanitize_csv_cell(date_val),
+                f"{amt:.2f}",
+                sanitize_csv_cell(t.merchant or "Unknown"),
+                sanitize_csv_cell(t.category or "Misc"),
+                sanitize_csv_cell(t.payment_mode or "UPI"),
+                sanitize_csv_cell(t.status),
+                sanitize_csv_cell(desc_val),
+            ])
+        return buf.getvalue()
 
     def get_transaction_detail(self, txn_id: str) -> Optional[Dict[str, Any]]:
         txn = self.txn_repo.get_by_txn_id(txn_id)

@@ -1,173 +1,387 @@
-import React, { useState, useEffect } from 'react';
-import { Check, AlertCircle, ShoppingBag, ExternalLink, Sparkles } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import {
+  Check,
+  AlertCircle,
+  ShoppingBag,
+  ExternalLink,
+  Clock,
+  CheckCheck,
+  Ban,
+} from 'lucide-react';
 import { api } from '../../lib/api';
+import { formatCurrency, formatDate, friendlyErrorMessage } from '../../lib/format';
 import { InboxItem } from '../../types';
+import {
+  Card,
+  Badge,
+  Button,
+  EmptyState,
+  ConfirmDialog,
+  LoadingSkeleton,
+  useToast,
+} from '../ui';
+import type { BadgeTone } from '../ui';
 
 interface InboxScreenProps {
+  currency: string;
   onInspectReceipt: (txnId: string) => void;
   onRefreshNeeded: () => void;
 }
 
-export const InboxScreen: React.FC<InboxScreenProps> = ({ onInspectReceipt, onRefreshNeeded }) => {
+const CATEGORIES = [
+  'Food',
+  'Groceries',
+  'Travel',
+  'Utilities',
+  'Shopping',
+  'Health',
+  'Entertainment',
+  'Bills & Subscriptions',
+  'Personal / Family',
+  'Misc',
+];
+
+interface DraftEdit {
+  merchant: string;
+  category: string;
+  amount: string;
+}
+
+function getReviewStatusMeta(item: InboxItem): {
+  label: string;
+  tone: BadgeTone;
+  readyForQuickApprove: boolean;
+  incompleteReason?: string;
+} {
+  if (item.status === 'WAITING_INPUT') {
+    return {
+      label: 'Waiting for Details',
+      tone: 'neutral',
+      readyForQuickApprove: false,
+      incompleteReason: 'Waiting for your note or receipt photo before AI processing.',
+    };
+  }
+  if (item.status === 'READY_FOR_AI') {
+    return {
+      label: 'Queued for AI',
+      tone: 'teal',
+      readyForQuickApprove: false,
+      incompleteReason: 'Queued for background categorization. You can still review manually.',
+    };
+  }
+  if (item.status === 'PROCESSING') {
+    return {
+      label: 'Processing',
+      tone: 'teal',
+      readyForQuickApprove: false,
+      incompleteReason: 'Background worker is currently extracting details.',
+    };
+  }
+  if (item.parse_check === 'UNREADABLE_RECEIPT' || item.parse_check === 'EXTRACTION_FAILED') {
+    return {
+      label: 'Needs Manual Review',
+      tone: 'danger',
+      readyForQuickApprove: false,
+      incompleteReason: 'Automatic extraction could not read all details. Please verify merchant and category.',
+    };
+  }
+  const hasMismatch =
+    item.bill_amount !== null &&
+    item.sms_amount > 0 &&
+    Math.abs(item.bill_amount - item.sms_amount) > 1.0;
+
+  if (hasMismatch || item.parse_check === 'MISMATCH') {
+    return {
+      label: 'Amount Mismatch',
+      tone: 'warning',
+      readyForQuickApprove: false,
+    };
+  }
+  return {
+    label: 'Ready for Review',
+    tone: 'success',
+    readyForQuickApprove: true,
+  };
+}
+
+export const InboxScreen: React.FC<InboxScreenProps> = ({
+  currency,
+  onInspectReceipt,
+  onRefreshNeeded,
+}) => {
+  const { showToast } = useToast();
   const [items, setItems] = useState<InboxItem[]>([]);
+  const [drafts, setDrafts] = useState<Record<string, DraftEdit>>({});
   const [loading, setLoading] = useState<boolean>(true);
   const [processingId, setProcessingId] = useState<string | null>(null);
+  const [bulkConfirmOpen, setBulkConfirmOpen] = useState<boolean>(false);
+  const [bulkLoading, setBulkLoading] = useState<boolean>(false);
+  const [rejectTarget, setRejectTarget] = useState<InboxItem | null>(null);
 
-  const loadInbox = async () => {
+  const loadInbox = useCallback(async () => {
     try {
       setLoading(true);
       const res = await api.getInbox();
       setItems(res.items);
+      const nextDrafts: Record<string, DraftEdit> = {};
+      res.items.forEach((itm) => {
+        nextDrafts[itm.txn_id] = {
+          merchant: itm.merchant || 'Unknown Merchant',
+          category: itm.category || 'Misc',
+          amount: String(itm.sms_amount || itm.bill_amount || 0),
+        };
+      });
+      setDrafts(nextDrafts);
     } catch (err) {
-      console.error('Failed to load inbox items:', err);
+      showToast(friendlyErrorMessage(err, 'Failed to load inbox items.'), 'danger');
     } finally {
       setLoading(false);
     }
-  };
+  }, [showToast]);
 
   useEffect(() => {
-    loadInbox();
-  }, []);
+    void loadInbox();
+  }, [loadInbox]);
 
-  const handleApprove = async (item: InboxItem) => {
+  const updateDraft = (txnId: string, patch: Partial<DraftEdit>) => {
+    setDrafts((prev) => ({
+      ...prev,
+      [txnId]: {
+        ...(prev[txnId] || { merchant: '', category: 'Misc', amount: '0' }),
+        ...patch,
+      },
+    }));
+  };
+
+  const handleApprove = async (item: InboxItem, overrideAmount?: number) => {
+    const draft = drafts[item.txn_id];
+    const parsedAmt = overrideAmount ?? (parseFloat(draft?.amount || '') || item.sms_amount || item.bill_amount || 0);
     try {
       setProcessingId(item.txn_id);
-      await api.approveTransaction(item.txn_id, {
-        category: item.category,
-        merchant: item.merchant,
-        final_amount: item.sms_amount || item.bill_amount || 0,
+      const res = await api.approveTransaction(item.txn_id, {
+        category: draft?.category || item.category,
+        merchant: (draft?.merchant || item.merchant).trim(),
+        final_amount: parsedAmt,
       });
-      // Optimistic update
       setItems((prev) => prev.filter((i) => i.txn_id !== item.txn_id));
+      if (res.transaction?.sync_status === 'FAILED') {
+        showToast(
+          'Approved in local database. Google Sheets sync failed and will retry later.',
+          'warning'
+        );
+      } else {
+        showToast(`Approved "${draft?.merchant || item.merchant}" to ledger.`, 'success');
+      }
       onRefreshNeeded();
-    } catch (err: any) {
-      alert(err.message || 'Failed to approve transaction');
+    } catch (err) {
+      showToast(friendlyErrorMessage(err, 'Could not approve transaction.'), 'danger');
     } finally {
       setProcessingId(null);
     }
   };
 
-  const handleReject = async (item: InboxItem) => {
-    if (confirm('Mark this transaction as ignored (not a personal spend)?')) {
-      try {
-        setProcessingId(item.txn_id);
-        await api.rejectTransaction(item.txn_id, 'User marked as ignored in Inbox');
-        setItems((prev) => prev.filter((i) => i.txn_id !== item.txn_id));
-        onRefreshNeeded();
-      } catch (err: any) {
-        alert(err.message || 'Failed to reject transaction');
-      } finally {
-        setProcessingId(null);
+  const handleConfirmReject = async () => {
+    if (!rejectTarget) return;
+    try {
+      setProcessingId(rejectTarget.txn_id);
+      await api.rejectTransaction(rejectTarget.txn_id, 'User marked as ignored / transfer in Inbox');
+      setItems((prev) => prev.filter((i) => i.txn_id !== rejectTarget.txn_id));
+      showToast(`Marked "${rejectTarget.merchant}" as ignored.`, 'success');
+      setRejectTarget(null);
+      onRefreshNeeded();
+    } catch (err) {
+      showToast(friendlyErrorMessage(err, 'Could not ignore transaction.'), 'danger');
+    } finally {
+      setProcessingId(null);
+    }
+  };
+
+  const readyCleanItems = items.filter((itm) => getReviewStatusMeta(itm).readyForQuickApprove);
+
+  const handleBulkApproveClean = async () => {
+    try {
+      setBulkLoading(true);
+      let approvedCount = 0;
+      for (const itm of readyCleanItems) {
+        const draft = drafts[itm.txn_id];
+        await api.approveTransaction(itm.txn_id, {
+          category: draft?.category || itm.category,
+          merchant: (draft?.merchant || itm.merchant).trim(),
+          final_amount: parseFloat(draft?.amount || '') || itm.sms_amount || itm.bill_amount || 0,
+        });
+        approvedCount += 1;
       }
+      setBulkConfirmOpen(false);
+      showToast(`Approved ${approvedCount} verified transaction(s).`, 'success');
+      onRefreshNeeded();
+      void loadInbox();
+    } catch (err) {
+      showToast(friendlyErrorMessage(err, 'Bulk approval encountered an error.'), 'danger');
+    } finally {
+      setBulkLoading(false);
     }
   };
 
   return (
-    <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-5xl mx-auto">
-      {/* 1. Triage Summary Header */}
-      <div className="bg-surface p-6 rounded-2xl border border-border shadow-card flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <h3 className="text-lg font-bold text-text-main">Inbox & Approval Triage</h3>
-            {items.length > 0 && (
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-500 text-white">
-                {items.length} Pending
-              </span>
-            )}
+    <div className="p-4 sm:p-6 lg:p-8 space-y-5 max-w-5xl mx-auto">
+      {/* 1. Summary Header */}
+      <Card>
+        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+          <div>
+            <div className="flex items-center gap-2.5">
+              <h3 className="text-base sm:text-lg font-bold text-ink">Pending Transactions</h3>
+              {items.length > 0 && <Badge tone="warning">{items.length} awaiting review</Badge>}
+            </div>
+            <p className="text-xs text-slate mt-1">
+              Verify merchant details, receipt totals, and categories before committing expenses to your ledger.
+            </p>
           </div>
-          <p className="text-xs text-text-muted mt-1">
-            Review incoming bank debits, verify AI extracted categories, and approve expenses into your ledger.
-          </p>
+
+          {readyCleanItems.length > 1 && (
+            <Button
+              variant="primary"
+              size="sm"
+              icon={<CheckCheck className="w-4 h-4" />}
+              onClick={() => setBulkConfirmOpen(true)}
+            >
+              Approve {readyCleanItems.length} Ready Items
+            </Button>
+          )}
         </div>
+      </Card>
 
-        {items.length > 1 && (
-          <button
-            onClick={async () => {
-              for (const itm of items) {
-                await handleApprove(itm);
-              }
-            }}
-            className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-sage-600 hover:bg-sage-700 text-white shadow-card transition-colors"
-          >
-            <Check className="w-4 h-4" />
-            <span>Approve All ({items.length})</span>
-          </button>
-        )}
-      </div>
-
-      {/* 2. Pending Cards List */}
+      {/* 2. Review Cards */}
       {loading ? (
-        <div className="p-12 text-center text-xs text-text-muted">Loading pending queue...</div>
+        <div className="space-y-4">
+          <LoadingSkeleton className="h-44" />
+          <LoadingSkeleton className="h-44" />
+        </div>
       ) : items.length > 0 ? (
         <div className="space-y-4">
           {items.map((item) => {
+            const meta = getReviewStatusMeta(item);
+            const draft = drafts[item.txn_id] || {
+              merchant: item.merchant,
+              category: item.category,
+              amount: String(item.sms_amount || 0),
+            };
             const hasMismatch =
-              item.bill_amount &&
-              item.sms_amount &&
+              item.bill_amount !== null &&
+              item.sms_amount > 0 &&
               Math.abs(item.bill_amount - item.sms_amount) > 1.0;
 
             return (
-              <div
-                key={item.txn_id}
-                className="bg-surface rounded-2xl border border-border shadow-card p-5 sm:p-6 space-y-4 hover:border-terracotta-200 transition-colors"
-              >
-                {/* Top Info Bar */}
-                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
-                  <div className="flex items-center gap-3">
-                    <div className="w-10 h-10 rounded-xl bg-terracotta-50 flex items-center justify-center text-terracotta-600 font-bold text-lg">
-                      {item.category === 'Groceries' ? '🛒' : item.category === 'Food' ? '🍽️' : '💳'}
+              <Card key={item.txn_id} className="space-y-4">
+                {/* Header */}
+                <div className="flex flex-col sm:flex-row justify-between items-start gap-3">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge tone={meta.tone}>{meta.label}</Badge>
+                      <span className="text-xs text-slate">
+                        {formatDate(item.date)} • {item.payment_mode}
+                      </span>
                     </div>
-                    <div>
-                      <h4 className="font-bold text-text-main text-base">{item.merchant}</h4>
-                      <p className="text-xs text-text-muted">
-                        {item.date || 'Today'} • {item.payment_mode} • Status:{' '}
-                        <span className="font-semibold text-amber-600">{item.status}</span>
-                      </p>
-                    </div>
+                    <h4 className="text-base font-bold text-ink">{draft.merchant || item.merchant}</h4>
                   </div>
 
-                  <div className="text-left sm:text-right">
-                    <span className="text-2xl font-extrabold text-text-main">₹{item.sms_amount.toFixed(2)}</span>
-                    <span className="block text-[11px] text-text-muted">Bank Debit Amount</span>
+                  <div className="text-left sm:text-right shrink-0">
+                    <div className="text-xl font-bold text-ink tabular-nums">
+                      {formatCurrency(item.sms_amount, currency)}
+                    </div>
+                    <span className="text-[11px] text-slate">Bank Debit Amount</span>
+                    {item.bill_amount !== null && (
+                      <div className="text-xs text-slate mt-0.5 tabular-nums">
+                        Receipt Total: <span className="font-semibold text-ink">{formatCurrency(item.bill_amount, currency)}</span>
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                {/* Bank SMS Text */}
+                {/* Incomplete AI warning if waiting/processing */}
+                {meta.incompleteReason && (
+                  <div className="p-3 rounded-xl bg-surface-muted border border-border text-xs text-slate flex items-center gap-2">
+                    <Clock className="w-4 h-4 text-accent shrink-0" />
+                    <span>{meta.incompleteReason}</span>
+                  </div>
+                )}
+
+                {/* Bank SMS & User Note */}
                 {item.raw_sms && (
-                  <div className="p-3 rounded-xl bg-cream-100 text-xs text-text-muted font-mono leading-relaxed border border-border-subtle">
+                  <div className="p-3 rounded-xl bg-surface-muted text-xs text-slate font-mono leading-relaxed border border-border-subtle">
                     {item.raw_sms}
                   </div>
                 )}
 
-                {/* Amount Discrepancy Alert */}
+                {/* Discrepancy Alert */}
                 {hasMismatch && (
-                  <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800 flex items-start gap-2.5">
-                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                    <div>
+                  <div className="p-3.5 rounded-xl bg-warning-bg border border-warning-border text-xs text-warning flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
                       <p className="font-bold">Amount Discrepancy Detected</p>
-                      <p className="mt-0.5 text-amber-700">
-                        Printed receipt total is <span className="font-bold">₹{item.bill_amount?.toFixed(2)}</span>, but your bank was debited <span className="font-bold">₹{item.sms_amount.toFixed(2)}</span> (likely due to coupons or delivery fees). Approving will record the actual bank debit of ₹{item.sms_amount.toFixed(2)}.
+                      <p>
+                        Printed receipt total is{' '}
+                        <span className="font-bold">{formatCurrency(item.bill_amount, currency)}</span>, while
+                        your bank was debited{' '}
+                        <span className="font-bold">{formatCurrency(item.sms_amount, currency)}</span>. Choose
+                        which amount to record below.
                       </p>
                     </div>
                   </div>
                 )}
 
-                {/* AI Suggestions & Line Items Badge */}
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-border-subtle">
-                  <div className="flex items-center gap-2">
-                    <span className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-terracotta-50 text-terracotta-600 text-xs font-bold border border-terracotta-200/50">
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>{item.category}</span>
-                    </span>
+                {/* Editable Review Fields */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-border-subtle">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate mb-1">Merchant</label>
+                    <input
+                      type="text"
+                      value={draft.merchant}
+                      onChange={(e) => updateDraft(item.txn_id, { merchant: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl border border-border bg-surface text-xs font-semibold text-ink"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate mb-1">Category</label>
+                    <select
+                      value={draft.category}
+                      onChange={(e) => updateDraft(item.txn_id, { category: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl border border-border bg-surface text-xs font-semibold text-ink"
+                    >
+                      {CATEGORIES.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate mb-1">
+                      Final Amount ({currency})
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={draft.amount}
+                      onChange={(e) => updateDraft(item.txn_id, { amount: e.target.value })}
+                      className="w-full px-3 py-2 rounded-xl border border-border bg-surface text-xs font-bold text-ink tabular-nums"
+                    />
+                  </div>
+                </div>
 
-                    {item.line_items_count > 0 && (
-                      <button
+                {/* Supporting Chips + Actions */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-border-subtle">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {item.has_receipt && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        icon={<ShoppingBag className="w-3.5 h-3.5" />}
                         onClick={() => onInspectReceipt(item.txn_id)}
-                        className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-cream-200 text-text-main text-xs font-bold hover:bg-cream-300 transition-colors"
                       >
-                        <ShoppingBag className="w-3.5 h-3.5 text-text-muted" />
-                        <span>{item.line_items_count} line items parsed</span>
-                      </button>
+                        {item.line_items_count > 0
+                          ? `View Receipt (${item.line_items_count} items)`
+                          : 'View Receipt'}
+                      </Button>
                     )}
 
                     {item.bill_link && (
@@ -175,48 +389,89 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({ onInspectReceipt, onRe
                         href={item.bill_link}
                         target="_blank"
                         rel="noreferrer"
-                        className="flex items-center gap-1 text-xs text-terracotta-600 font-semibold hover:underline"
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-accent hover:underline px-2 py-1"
                       >
-                        <span>View Bill</span>
+                        <span>Drive File</span>
                         <ExternalLink className="w-3 h-3" />
                       </a>
                     )}
                   </div>
 
-                  {/* Action Buttons */}
-                  <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
-                    <button
+                  <div className="flex flex-wrap items-center justify-end gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
                       disabled={processingId === item.txn_id}
-                      onClick={() => handleReject(item)}
-                      className="px-3.5 py-2 rounded-xl text-xs font-bold text-text-muted hover:bg-crimson-50 hover:text-crimson-600 border border-border hover:border-crimson-200 transition-colors"
+                      icon={<Ban className="w-3.5 h-3.5 text-danger" />}
+                      onClick={() => setRejectTarget(item)}
                     >
                       Ignore / Transfer
-                    </button>
-                    <button
-                      disabled={processingId === item.txn_id}
+                    </Button>
+
+                    {hasMismatch && item.bill_amount !== null && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={processingId === item.txn_id}
+                        onClick={() => handleApprove(item, item.bill_amount || undefined)}
+                      >
+                        Approve Receipt ({formatCurrency(item.bill_amount, currency)})
+                      </Button>
+                    )}
+
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      loading={processingId === item.txn_id}
+                      disabled={item.status === 'PROCESSING'}
+                      icon={<Check className="w-4 h-4" />}
                       onClick={() => handleApprove(item)}
-                      className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-sage-600 hover:bg-sage-700 text-white shadow-card transition-colors disabled:opacity-50"
                     >
-                      <Check className="w-4 h-4" />
-                      <span>{processingId === item.txn_id ? 'Approving...' : 'Approve Spend'}</span>
-                    </button>
+                      Approve Expense
+                    </Button>
                   </div>
                 </div>
-              </div>
+              </Card>
             );
           })}
         </div>
       ) : (
-        <div className="p-16 text-center bg-surface border border-dashed border-border rounded-2xl">
-          <div className="w-12 h-12 rounded-2xl bg-sage-50 text-sage-600 flex items-center justify-center mx-auto mb-3">
-            <Check className="w-6 h-6" />
-          </div>
-          <h4 className="font-bold text-text-main text-base">Inbox is All Clean!</h4>
-          <p className="text-xs text-text-muted mt-1 max-w-sm mx-auto">
-            All bank transactions have been reviewed and approved. When new bank SMS alerts arrive from your Android device, they will appear here.
-          </p>
-        </div>
+        <EmptyState
+          icon={<Check className="w-6 h-6 text-success" />}
+          title="Inbox is All Clear"
+          description="All incoming transactions have been reviewed. New bank alerts and receipts will appear here for approval."
+        />
       )}
+
+      {/* Bulk Approve Confirm */}
+      <ConfirmDialog
+        isOpen={bulkConfirmOpen}
+        title="Approve Ready Expenses"
+        description={`This will approve ${readyCleanItems.length} verified expense(s) without discrepancies into your permanent ledger and sync them to Google Sheets.`}
+        confirmLabel={`Approve ${readyCleanItems.length} Expenses`}
+        loading={bulkLoading}
+        onConfirm={handleBulkApproveClean}
+        onCancel={() => setBulkConfirmOpen(false)}
+      />
+
+      {/* Reject Confirm */}
+      <ConfirmDialog
+        isOpen={Boolean(rejectTarget)}
+        title="Ignore Transaction"
+        description={
+          rejectTarget
+            ? `Mark "${rejectTarget.merchant}" (${formatCurrency(
+                rejectTarget.sms_amount,
+                currency
+              )}) as not a personal expense (for example, a self-transfer or credit card bill)?`
+            : ''
+        }
+        confirmLabel="Mark as Ignored"
+        destructive
+        loading={Boolean(rejectTarget && processingId === rejectTarget.txn_id)}
+        onConfirm={handleConfirmReject}
+        onCancel={() => setRejectTarget(null)}
+      />
     </div>
   );
 };

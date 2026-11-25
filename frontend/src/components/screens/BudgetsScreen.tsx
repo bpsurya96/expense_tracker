@@ -1,45 +1,83 @@
-import React, { useState, useEffect } from 'react';
-import { Plus, X } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Plus, Wallet, SlidersHorizontal } from 'lucide-react';
 import { api } from '../../lib/api';
+import { formatCurrency, formatMonthLabel, friendlyErrorMessage } from '../../lib/format';
 import { BudgetOverview } from '../../types';
+import {
+  Card,
+  CardHeader,
+  Badge,
+  Button,
+  ProgressBar,
+  Modal,
+  Input,
+  Select,
+  EmptyState,
+  LoadingSkeleton,
+  useToast,
+} from '../ui';
 
 interface BudgetsScreenProps {
   currentMonth: string;
+  currency: string;
 }
 
-export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ currentMonth }) => {
+const BUDGET_CATEGORIES = [
+  'Groceries',
+  'Food',
+  'Travel',
+  'Utilities',
+  'Shopping',
+  'Health',
+  'Entertainment',
+  'Bills & Subscriptions',
+  'Personal / Family',
+  'Misc',
+];
+
+export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ currentMonth, currency }) => {
+  const { showToast } = useToast();
   const [overview, setOverview] = useState<BudgetOverview | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
   const [targetCategory, setTargetCategory] = useState<string>('Groceries');
   const [limitInput, setLimitInput] = useState<string>('10000');
+  const [saving, setSaving] = useState<boolean>(false);
 
-  const loadBudgets = async () => {
+  const loadBudgets = useCallback(async () => {
     try {
       setLoading(true);
       const res = await api.getBudgets(currentMonth);
       setOverview(res);
     } catch (err) {
-      console.error('Failed to load budgets:', err);
+      showToast(friendlyErrorMessage(err, 'Failed to load budgets.'), 'danger');
     } finally {
       setLoading(false);
     }
-  };
+  }, [currentMonth, showToast]);
 
   useEffect(() => {
-    loadBudgets();
-  }, [currentMonth]);
+    void loadBudgets();
+  }, [loadBudgets]);
 
   const handleSaveBudget = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!limitInput || parseFloat(limitInput) < 0) return;
+    const numeric = parseFloat(limitInput);
+    if (Number.isNaN(numeric) || numeric < 0) {
+      showToast('Please enter a valid non-negative budget limit.', 'warning');
+      return;
+    }
 
     try {
-      await api.setBudget(currentMonth, targetCategory, parseFloat(limitInput));
+      setSaving(true);
+      await api.setBudget(currentMonth, targetCategory, numeric);
       setIsModalOpen(false);
-      loadBudgets();
-    } catch (err: any) {
-      alert(err.message || 'Failed to update budget limit');
+      showToast(`Saved ${targetCategory} budget limit for ${currentMonth}.`, 'success');
+      void loadBudgets();
+    } catch (err) {
+      showToast(friendlyErrorMessage(err, 'Failed to update budget limit.'), 'danger');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -50,204 +88,238 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ currentMonth }) =>
   };
 
   if (loading && !overview) {
-    return <div className="p-12 text-center text-xs text-text-muted">Loading monthly budget overview...</div>;
+    return (
+      <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto">
+        <LoadingSkeleton className="h-32" />
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <LoadingSkeleton className="h-44" />
+          <LoadingSkeleton className="h-44" />
+          <LoadingSkeleton className="h-44" />
+        </div>
+      </div>
+    );
   }
+
+  const totalDays = overview?.total_days || (overview ? overview.days_elapsed + overview.days_remaining : 30);
+  const paceTone =
+    overview?.pace_status === 'Over Budget'
+      ? 'danger'
+      : overview?.pace_status === 'Pacing Fast'
+      ? 'warning'
+      : overview?.pace_status === 'No Budget Set'
+      ? 'neutral'
+      : 'success';
+
+  const overallBarTone =
+    (overview?.overall_utilization_pct || 0) > 100
+      ? 'danger'
+      : (overview?.overall_utilization_pct || 0) >= 80
+      ? 'warning'
+      : 'action';
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto">
-      {/* 1. Top Pacing Overview Header */}
-      <div className="bg-surface p-6 rounded-2xl border border-border shadow-card flex flex-col lg:flex-row justify-between items-start lg:items-center gap-6">
-        <div>
-          <div className="flex items-center gap-2">
-            <h3 className="text-xl font-bold text-text-main">Budget Management</h3>
-            <span className="text-xs font-bold text-terracotta-600 bg-terracotta-50 px-2.5 py-0.5 rounded-full border border-terracotta-200">
-              {overview?.month_key}
-            </span>
-          </div>
-          <p className="text-xs text-text-muted mt-1">
-            Track category spending limits and monitor days elapsed vs budget utilization.
-          </p>
-        </div>
-
-        {/* Pacing Stats */}
-        <div className="flex flex-wrap items-center gap-6 text-xs font-medium">
+      {/* 1. Summary Strip */}
+      <Card>
+        <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-6">
           <div>
-            <span className="text-text-soft block text-[11px]">Total Budget</span>
-            <span className="text-base font-extrabold text-text-main">₹{overview?.total_budget.toFixed(2)}</span>
-          </div>
-          <div className="border-l border-border pl-6">
-            <span className="text-text-soft block text-[11px]">Total Spent</span>
-            <span className="text-base font-extrabold text-text-main">₹{overview?.total_spent.toFixed(2)}</span>
-          </div>
-          <div className="border-l border-border pl-6">
-            <span className="text-text-soft block text-[11px]">Remaining</span>
-            <span className="text-base font-extrabold text-sage-600">₹{overview?.remaining.toFixed(2)}</span>
-          </div>
-          <button
-            onClick={() => {
-              setTargetCategory('Groceries');
-              setLimitInput('10000');
-              setIsModalOpen(true);
-            }}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-terracotta-500 hover:bg-terracotta-600 text-white shadow-card transition-colors"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Set Limit</span>
-          </button>
-        </div>
-      </div>
-
-      {/* 2. Month Elapsed vs Utilization Progress */}
-      <div className="bg-surface p-6 rounded-2xl border border-border shadow-card space-y-3">
-        <div className="flex justify-between items-center text-xs font-bold">
-          <span className="text-text-main">
-            Monthly Pacing: Day {overview?.days_elapsed} of 30 ({overview?.month_progress_pct}% of month passed)
-          </span>
-          <span className={`px-2.5 py-0.5 rounded-full ${
-            overview?.pace_status === 'On Track' ? 'bg-sage-50 text-sage-600' : 'bg-amber-50 text-amber-600'
-          }`}>
-            {overview?.pace_status}
-          </span>
-        </div>
-
-        <div className="w-full bg-cream-200 h-3 rounded-full overflow-hidden flex">
-          <div
-            className={`h-full rounded-full transition-all ${
-              (overview?.overall_utilization_pct || 0) > 100
-                ? 'bg-crimson-500'
-                : (overview?.overall_utilization_pct || 0) > 80
-                ? 'bg-amber-500'
-                : 'bg-sage-500'
-            }`}
-            style={{ width: `${Math.min(overview?.overall_utilization_pct || 0, 100)}%` }}
-          />
-        </div>
-
-        <div className="flex justify-between text-[11px] text-text-muted">
-          <span>{overview?.overall_utilization_pct.toFixed(1)}% of total budget utilized</span>
-          <span>{overview?.days_remaining} days remaining</span>
-        </div>
-      </div>
-
-      {/* 3. Category Budget Cards Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        {overview?.categories.map((cat) => (
-          <div
-            key={cat.category}
-            className="bg-surface p-5 rounded-2xl border border-border shadow-card flex flex-col justify-between space-y-4 hover:border-terracotta-200 transition-colors"
-          >
-            <div>
-              <div className="flex justify-between items-start mb-2">
-                <div>
-                  <h4 className="font-bold text-text-main text-base">{cat.category}</h4>
-                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full mt-0.5 inline-block ${
-                    cat.color === 'crimson'
-                      ? 'bg-crimson-50 text-crimson-600'
-                      : cat.color === 'amber'
-                      ? 'bg-amber-50 text-amber-600'
-                      : 'bg-sage-50 text-sage-600'
-                  }`}>
-                    {cat.status}
-                  </span>
-                </div>
-                <div className="text-right">
-                  <span className="font-extrabold text-text-main text-base">₹{cat.spent.toFixed(2)}</span>
-                  <span className="block text-[11px] text-text-muted">of ₹{cat.limit.toFixed(2)} limit</span>
-                </div>
-              </div>
-
-              {/* Progress Bar */}
-              <div className="w-full bg-cream-200 h-2.5 rounded-full overflow-hidden mt-3">
-                <div
-                  className={`h-full rounded-full transition-all ${
-                    cat.color === 'crimson'
-                      ? 'bg-crimson-500'
-                      : cat.color === 'amber'
-                      ? 'bg-amber-500'
-                      : 'bg-sage-500'
-                  }`}
-                  style={{ width: `${cat.utilization_pct}%` }}
-                />
-              </div>
-
-              <div className="flex justify-between text-[11px] text-text-muted mt-1.5 font-medium">
-                <span>{cat.exact_utilization.toFixed(1)}% utilized</span>
-                <span>₹{cat.remaining.toFixed(2)} left</span>
-              </div>
+            <div className="flex items-center gap-2.5">
+              <h3 className="text-lg font-bold text-ink">Monthly Budget Plan</h3>
+              <Badge tone="brand">{formatMonthLabel(overview?.month_key || currentMonth)}</Badge>
+              <Badge tone={paceTone}>{overview?.pace_status || 'No Budget Set'}</Badge>
             </div>
-
-            <button
-              onClick={() => openEdit(cat.category, cat.limit)}
-              className="w-full py-2 rounded-xl text-xs font-bold text-text-muted hover:text-text-main bg-cream-100 hover:bg-cream-200 transition-colors"
-            >
-              Adjust Limit
-            </button>
+            <p className="text-xs text-slate mt-1">
+              Compare actual approved spending against your planned category limits.
+            </p>
           </div>
-        ))}
-      </div>
 
-      {/* 4. Edit Limit Modal */}
-      {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-sm animate-in fade-in">
-          <div className="bg-surface w-full max-w-sm rounded-2xl border border-border shadow-2xl p-6 relative">
-            <button
-              onClick={() => setIsModalOpen(false)}
-              className="absolute top-4 right-4 text-text-soft hover:text-text-main p-1.5 rounded-lg hover:bg-cream-200"
+          <div className="flex flex-wrap items-center gap-6">
+            <div>
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate block">
+                Total Budget
+              </span>
+              <span className="text-lg font-bold text-ink tabular-nums">
+                {formatCurrency(overview?.total_budget || 0, currency)}
+              </span>
+            </div>
+            <div className="border-l border-border pl-6">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate block">
+                Actual Spent
+              </span>
+              <span className="text-lg font-bold text-ink tabular-nums">
+                {formatCurrency(overview?.total_spent || 0, currency)}
+              </span>
+            </div>
+            <div className="border-l border-border pl-6">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate block">
+                Remaining
+              </span>
+              <span className="text-lg font-bold text-action tabular-nums">
+                {formatCurrency(overview?.remaining || 0, currency)}
+              </span>
+            </div>
+            <Button
+              variant="primary"
+              size="sm"
+              icon={<Plus className="w-4 h-4" />}
+              onClick={() => openEdit('Groceries', 10000)}
             >
-              <X className="w-5 h-5" />
-            </button>
-
-            <h3 className="font-bold text-base text-text-main mb-1">Set Category Budget</h3>
-            <p className="text-xs text-text-muted mb-4">Set spending limit for {currentMonth}</p>
-
-            <form onSubmit={handleSaveBudget} className="space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-text-muted mb-1">Category</label>
-                <select
-                  value={targetCategory}
-                  onChange={(e) => setTargetCategory(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-xl border border-border bg-cream-50 text-xs font-bold text-text-main focus:outline-none"
-                >
-                  {['Groceries', 'Food', 'Travel', 'Utilities', 'Shopping', 'Health', 'Entertainment', 'Bills & Subscriptions', 'Misc'].map((c) => (
-                    <option key={c} value={c}>{c}</option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-text-muted mb-1">Monthly Limit (INR)</label>
-                <div className="relative">
-                  <span className="absolute left-3.5 top-1/2 -translate-y-1/2 font-bold text-text-soft">₹</span>
-                  <input
-                    type="number"
-                    step="100"
-                    required
-                    value={limitInput}
-                    onChange={(e) => setLimitInput(e.target.value)}
-                    className="w-full pl-8 pr-3 py-2 rounded-xl border border-border bg-cream-50 font-bold text-sm text-text-main focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2 border-t border-border">
-                <button
-                  type="button"
-                  onClick={() => setIsModalOpen(false)}
-                  className="px-3.5 py-1.5 rounded-xl text-xs font-bold text-text-muted hover:bg-cream-200"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="px-4 py-1.5 rounded-xl text-xs font-bold bg-terracotta-500 text-white shadow-card hover:bg-terracotta-600"
-                >
-                  Save Limit
-                </button>
-              </div>
-            </form>
+              Set Category Limit
+            </Button>
           </div>
         </div>
+      </Card>
+
+      {/* 2. Month Pacing Tracker */}
+      <Card className="space-y-4">
+        <CardHeader
+          title="Monthly Pacing"
+          subtitle={`Day ${overview?.days_elapsed || 0} of ${totalDays} (${
+            overview?.month_progress_pct || 0
+          }% of month elapsed • ${overview?.days_remaining || 0} days remaining)`}
+          action={
+            <span className="text-sm font-bold text-ink tabular-nums">
+              {(overview?.overall_utilization_pct || 0).toFixed(1)}% utilized
+            </span>
+          }
+        />
+        <ProgressBar
+          value={overview?.overall_utilization_pct || 0}
+          tone={overallBarTone}
+          heightClass="h-3"
+          ariaLabel="Overall budget utilization"
+        />
+      </Card>
+
+      {/* 3. Category Cards */}
+      {overview && overview.categories.length > 0 ? (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {overview.categories.map((cat) => {
+            const badgeTone =
+              cat.color === 'crimson'
+                ? 'danger'
+                : cat.color === 'amber'
+                ? 'warning'
+                : cat.color === 'neutral'
+                ? 'neutral'
+                : 'success';
+            const barTone =
+              cat.color === 'crimson'
+                ? 'danger'
+                : cat.color === 'amber'
+                ? 'warning'
+                : cat.color === 'neutral'
+                ? 'brand'
+                : 'action';
+
+            return (
+              <Card key={cat.category} className="flex flex-col justify-between space-y-4">
+                <div className="space-y-3">
+                  <div className="flex justify-between items-start gap-2">
+                    <div className="space-y-1">
+                      <h4 className="font-bold text-ink text-base">{cat.category}</h4>
+                      <Badge tone={badgeTone}>{cat.status}</Badge>
+                    </div>
+                    <div className="text-right">
+                      <div className="font-bold text-ink text-base tabular-nums">
+                        {formatCurrency(cat.spent, currency)}
+                      </div>
+                      <span className="text-[11px] text-slate tabular-nums">
+                        {cat.limit > 0 ? `of ${formatCurrency(cat.limit, currency)}` : 'No limit set'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <ProgressBar
+                    value={cat.utilization_pct}
+                    tone={barTone}
+                    ariaLabel={`${cat.category} budget progress`}
+                  />
+
+                  <div className="flex justify-between text-xs text-slate font-medium tabular-nums">
+                    <span>{cat.exact_utilization.toFixed(1)}% used</span>
+                    <span>
+                      {cat.limit > 0
+                        ? `${formatCurrency(cat.remaining, currency)} left`
+                        : 'Set a limit to track'}
+                    </span>
+                  </div>
+                </div>
+
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="w-full"
+                  icon={<SlidersHorizontal className="w-3.5 h-3.5" />}
+                  onClick={() => openEdit(cat.category, cat.limit)}
+                >
+                  {cat.limit > 0 ? 'Adjust Limit' : 'Set Limit'}
+                </Button>
+              </Card>
+            );
+          })}
+        </div>
+      ) : (
+        <EmptyState
+          icon={<Wallet className="w-6 h-6" />}
+          title="No category budgets configured"
+          description="Set spending limits for categories like Groceries, Food, or Travel to track your monthly pace."
+          action={
+            <Button
+              variant="primary"
+              size="sm"
+              icon={<Plus className="w-4 h-4" />}
+              onClick={() => openEdit('Groceries', 10000)}
+            >
+              Add First Budget Limit
+            </Button>
+          }
+        />
       )}
+
+      {/* 4. Add / Edit Budget Modal */}
+      <Modal
+        isOpen={isModalOpen}
+        onClose={() => setIsModalOpen(false)}
+        title="Set Category Budget"
+        subtitle={`Monthly spending limit for ${formatMonthLabel(currentMonth)}`}
+        maxWidthClass="max-w-sm"
+      >
+        <form onSubmit={handleSaveBudget} className="space-y-4">
+          <Select
+            label="Category"
+            value={targetCategory}
+            onChange={(e) => setTargetCategory(e.target.value)}
+          >
+            {BUDGET_CATEGORIES.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </Select>
+
+          <Input
+            label={`Monthly Limit (${currency})`}
+            type="number"
+            step="100"
+            min="0"
+            required
+            value={limitInput}
+            onChange={(e) => setLimitInput(e.target.value)}
+            leftAddon={<span className="font-bold text-sm">{currency}</span>}
+            className="font-bold tabular-nums"
+          />
+
+          <div className="flex justify-end gap-2 pt-3 border-t border-border">
+            <Button variant="outline" size="sm" onClick={() => setIsModalOpen(false)} disabled={saving}>
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" size="sm" loading={saving}>
+              Save Limit
+            </Button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 };
