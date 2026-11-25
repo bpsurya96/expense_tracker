@@ -1,31 +1,21 @@
 import React, { useState } from 'react';
 import { api } from '../../lib/api';
+import { DEFAULT_TRANSACTION_CATEGORIES } from '../../lib/categories';
 import { friendlyErrorMessage } from '../../lib/format';
 import { Modal, Button, Input, useToast } from '../ui';
 
 interface AddExpenseModalProps {
   isOpen: boolean;
   currency: string;
+  categories?: string[];
   onClose: () => void;
   onCreated: () => void;
 }
 
-const CATEGORIES = [
-  'Food',
-  'Groceries',
-  'Travel',
-  'Utilities',
-  'Shopping',
-  'Health',
-  'Entertainment',
-  'Bills & Subscriptions',
-  'Personal / Family',
-  'Misc',
-];
-
 export const AddExpenseModal: React.FC<AddExpenseModalProps> = ({
   isOpen,
   currency,
+  categories = DEFAULT_TRANSACTION_CATEGORIES,
   onClose,
   onCreated,
 }) => {
@@ -131,7 +121,7 @@ export const AddExpenseModal: React.FC<AddExpenseModalProps> = ({
         <div className="space-y-1.5">
           <span className="block text-xs font-semibold text-ink">Category</span>
           <div className="flex flex-wrap gap-1.5">
-            {CATEGORIES.map((cat) => (
+            {categories.map((cat) => (
               <button
                 type="button"
                 key={cat}

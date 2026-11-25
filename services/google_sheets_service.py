@@ -38,6 +38,22 @@ APPROVED_HEADERS = [
     "year", "month", "week", "day_of_week"
 ]
 
+RECEIPT_ITEMS_SHEET_NAME = "Receipt Items"
+PRODUCT_SUMMARY_SHEET_NAME = "Product Summary"
+
+RECEIPT_ITEMS_HEADERS = [
+    "item_id", "txn_id", "date", "merchant", "transaction_category",
+    "original_description", "normalized_product", "brand", "variant",
+    "micro_category", "quantity", "unit", "unit_price", "line_price",
+    "item_type", "verified"
+]
+
+PRODUCT_SUMMARY_HEADERS = [
+    "product_id", "product_name", "variant", "brand", "micro_category",
+    "default_unit", "total_quantity", "total_spent", "purchase_count",
+    "avg_purchase_price", "last_purchased_at"
+]
+
 class GoogleSheetsService:
     def __init__(self, service_account_file: str = SERVICE_ACCOUNT_FILE):
         self.creds = Credentials.from_service_account_file(service_account_file, scopes=SCOPES)
@@ -86,6 +102,24 @@ class GoogleSheetsService:
                 ws = wb.add_worksheet(title=APPROVED_SHEET_NAME, rows=1000, cols=len(APPROVED_HEADERS) + 2)
                 ws.append_row(APPROVED_HEADERS)
                 return ws
+
+    def get_receipt_items_sheet(self, wb: gspread.Spreadsheet) -> gspread.Worksheet:
+        """Returns or creates the 'Receipt Items' worksheet without modifying transaction totals."""
+        try:
+            return wb.worksheet(RECEIPT_ITEMS_SHEET_NAME)
+        except gspread.WorksheetNotFound:
+            ws = wb.add_worksheet(title=RECEIPT_ITEMS_SHEET_NAME, rows=2000, cols=len(RECEIPT_ITEMS_HEADERS) + 2)
+            ws.append_row(RECEIPT_ITEMS_HEADERS)
+            return ws
+
+    def get_product_summary_sheet(self, wb: gspread.Spreadsheet) -> gspread.Worksheet:
+        """Returns or creates the 'Product Summary' worksheet."""
+        try:
+            return wb.worksheet(PRODUCT_SUMMARY_SHEET_NAME)
+        except gspread.WorksheetNotFound:
+            ws = wb.add_worksheet(title=PRODUCT_SUMMARY_SHEET_NAME, rows=1000, cols=len(PRODUCT_SUMMARY_HEADERS) + 2)
+            ws.append_row(PRODUCT_SUMMARY_HEADERS)
+            return ws
 
     def backup_spreadsheet(self, sheet_id: str, backup_title: str, folder_id: Optional[str] = None) -> Dict[str, Any]:
         """

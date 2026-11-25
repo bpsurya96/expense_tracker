@@ -12,26 +12,95 @@ from pydantic import BaseModel, Field
 from backend.ai.base_agent import BaseAgent, AgentMetadata, AgentRegistry
 from backend.ai.contracts import (
     ExtractionItemData,
+    ExtractionDiscountData,
     ExtractionPayloadData,
     ReceiptProcessingInput,
     build_agent_response,
 )
+from backend.core.categories import (
+    TRANSACTION_CATEGORIES,
+    MICRO_CATEGORIES,
+    resolve_ai_transaction_category,
+    resolve_ai_micro_category,
+)
+from backend.services.product_normalizer import normalize_product_item
 from analytics.merchant_normalizer import clean_merchant_name
 
 
 class ParsedItem(BaseModel):
-    name: str = Field(description="Item name, e.g. Amul Milk 500ml")
-    category: str = Field(default="Misc", description="Micro category: Dairy, Fruits & Veg, Snacks, Pantry, Bakery, Fees, Dining, Personal Care, Misc")
+    name: str = Field(description="Exact item description as printed on receipt, e.g. Amul Toned Milk 500ml")
+    normalized_name: Optional[str] = Field(
+        default=None,
+        description="Clean generic product name preserving variants, e.g. Milk, Toned Milk, Brown Eggs, Chicken Breast, Basmati Rice"
+    )
+    brand: Optional[str] = Field(default=None, description="Brand if printed on receipt, e.g. Amul, Aashirvaad")
+    variant: Optional[str] = Field(default=None, description="Product variant if printed, e.g. Toned, Full Cream, Brown, Basmati")
+    category: str = Field(
+        default="Misc",
+        description="Strictly ONE micro-category: " + ", ".join(MICRO_CATEGORIES)
+    )
     qty: float = Field(default=1.0)
-    unit: str = Field(default="pcs")
-    price: float = Field(description="Line total in INR")
+    unit: str = Field(default="pcs", description="Unit: kg, g, L, ml, pcs, pack")
+    unit_price: Optional[float] = Field(default=None, description="Price per unit in INR if shown")
+    original_price: Optional[float] = Field(default=None, description="Line amount before item-level discount, or null if not shown")
+    discount: float = Field(default=0.0, description="Item-level discount in INR if printed on this item line, else 0")
+    tax: Optional[float] = Field(default=None, description="Item-level tax in INR if printed, else null")
+    price: float = Field(description="Final line amount in INR after item-level discount")
+    item_type: str = Field(default="PRODUCT", description="PRODUCT, FEE, TAX, DISCOUNT, or ADJUSTMENT")
+    confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    uncertain: bool = Field(default=False, description="True if item name, qty, or price was blurry or ambiguous")
+
+
+class ParsedDiscount(BaseModel):
+    type: str = Field(
+        default="invoice",
+        description="One of: coupon, promo, bogo, loyalty, cashback, bank_offer, platform, delivery, invoice"
+    )
+    label: str = Field(default="Discount", description="Exact discount label on receipt, e.g. ZOMATO50, Membership Discount")
+    amount: float = Field(default=0.0, description="Discount amount in INR (positive number)")
+    allocated_to_items: bool = Field(
+        default=False,
+        description="True ONLY if this discount is already subtracted from individual item `price` values"
+    )
 
 
 class ReceiptSchema(BaseModel):
     merchant: str = Field(description="Merchant name printed on bill")
+    merchant_address: Optional[str] = Field(default=None, description="Merchant address or branch if printed, else null")
+    receipt_number: Optional[str] = Field(default=None, description="Invoice/bill/order number if printed, else null")
+    invoice_date: Optional[str] = Field(default=None, description="Purchase date in YYYY-MM-DD if printed, else null")
+    invoice_time: Optional[str] = Field(default=None, description="Purchase time (HH:MM) if printed, else null")
+    gstin: Optional[str] = Field(default=None, description="15-char GSTIN if printed, else null")
+    payment_method: Optional[str] = Field(default=None, description="Payment method if printed (UPI, Card, Cash, NetBanking), else null")
+    linked_account_or_card: Optional[str] = Field(default=None, description="Masked card/UPI ID/bank if printed, else null")
     bill_total: Optional[float] = Field(default=None, description="Grand total printed on receipt, or null if unreadable")
-    category: str = Field(default="Misc", description="One of: Food, Groceries, Travel, Utilities, Shopping, Health, Entertainment, Bills & Subscriptions, Personal / Family, Misc")
+    subtotal: Optional[float] = Field(default=None, description="Subtotal before taxes/receipt discounts/charges, or null")
+    total_discount: Optional[float] = Field(default=None, description="Total discount/savings printed, or null")
+    taxable_amount: Optional[float] = Field(default=None, description="Taxable value if printed, or null")
+    cgst: Optional[float] = Field(default=None)
+    sgst: Optional[float] = Field(default=None)
+    igst: Optional[float] = Field(default=None)
+    other_taxes: Optional[float] = Field(default=None)
+    tax_inclusive: Optional[bool] = Field(default=None, description="True if item prices already include GST/tax, False if tax is added on top, null if unclear")
+    delivery_charge: Optional[float] = Field(default=None)
+    handling_charge: Optional[float] = Field(default=None)
+    packaging_charge: Optional[float] = Field(default=None)
+    platform_fee: Optional[float] = Field(default=None)
+    other_charges: Optional[float] = Field(default=None)
+    round_off: Optional[float] = Field(default=None, description="Signed round-off adjustment if printed")
+    amount_paid: Optional[float] = Field(default=None, description="Actual amount paid if printed")
+    balance_due: Optional[float] = Field(default=None, description="Balance due if printed")
+    category: str = Field(
+        default="Misc",
+        description="Strictly ONE transaction category: " + ", ".join(TRANSACTION_CATEGORIES)
+    )
     items: List[ParsedItem] = Field(default_factory=list)
+    discounts: List[ParsedDiscount] = Field(default_factory=list, description="Receipt-level discounts/coupons/offers not already inside item prices")
+    fees_total: Optional[float] = Field(default=None, description="Delivery/packaging/handling fees if separate")
+    tax_total: Optional[float] = Field(default=None, description="Total tax/GST if separate")
+    discount_total: Optional[float] = Field(default=None, description="Total discount if separate")
+    raw_text: Optional[str] = Field(default=None, description="Key raw receipt text transcribed")
+    uncertain_fields: List[str] = Field(default_factory=list, description="Field names that were hard to read")
     is_spend: bool = Field(default=True)
     summary: str = Field(default="", description="Brief 1-line summary")
     confidence: float = Field(default=0.9, ge=0.0, le=1.0)
@@ -50,7 +119,9 @@ class ReceiptProcessingAgent(BaseAgent):
     def execute(self, payload: Dict[str, Any], context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         req = ReceiptProcessingInput(
             image_path=payload.get("image_path"),
+            image_paths=payload.get("image_paths"),
             image_bytes=payload.get("image_bytes"),
+            raw_text_hint=payload.get("raw_text_hint"),
             user_note=str(payload.get("user_note") or ""),
             sms_amount=float(payload.get("sms_amount") if payload.get("sms_amount") is not None else (payload.get("amount") or 0.0)),
             filename=str(payload.get("filename") or "receipt.jpg"),
@@ -66,19 +137,22 @@ class ReceiptProcessingAgent(BaseAgent):
             )
 
         temp_created_path: Optional[str] = None
-        target_image_path: Optional[str] = None
+        target_images: List[str] = []
 
         try:
-            if req.image_path and Path(req.image_path).is_file():
-                target_image_path = req.image_path
+            if req.image_paths:
+                target_images = [p for p in req.image_paths if p and Path(p).is_file()]
+            elif req.image_path and Path(req.image_path).is_file():
+                target_images = [req.image_path]
             elif req.image_bytes:
                 suffix = Path(req.filename).suffix or ".jpg"
                 tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
                 tmp.write(req.image_bytes)
                 tmp.close()
                 temp_created_path = tmp.name
-                target_image_path = temp_created_path
-            else:
+                target_images = [temp_created_path]
+
+            if not target_images:
                 return build_agent_response(
                     ok=False,
                     data=None,
@@ -87,19 +161,32 @@ class ReceiptProcessingAgent(BaseAgent):
                     confidence=0.0,
                 )
 
+            raw_text_section = (
+                f"\nExtracted digital PDF text (use alongside image, verify numbers carefully):\n{req.raw_text_hint[:4000]}\n"
+                if req.raw_text_hint
+                else ""
+            )
             prompt = (
-                "Read this receipt photo carefully.\n"
-                "Extract: merchant name, printed grand total, expense category, "
-                "and ALL line items with quantity, unit, and item price in INR.\n"
-                f"Context note: {req.user_note or 'None'}\n"
-                "If the receipt is blurry or unreadable, return bill_total as null and empty items.\n"
+                "Read this receipt/invoice carefully across all provided pages.\n"
+                "Extract ONLY values visible on the receipt — store unavailable fields as null (never invent values).\n"
+                "Extract: merchant_name, merchant_address, receipt_number, invoice_date (YYYY-MM-DD), invoice_time, gstin, payment_method, "
+                "subtotal, total_discount, taxable_amount, cgst, sgst, igst, other_taxes, tax_inclusive, "
+                "delivery_charge, handling_charge, packaging_charge, platform_fee, other_charges, round_off, bill_total, amount_paid, balance_due, "
+                "transaction category, and ALL line items.\n"
+                f"Allowed transaction categories: {', '.join(TRANSACTION_CATEGORIES)}. Use Misc if unsure.\n"
+                f"Allowed item micro-categories: {', '.join(MICRO_CATEGORIES)}. Use Meat & Seafood for chicken, mutton, fish, prawns; use Misc if unsure.\n"
+                "For each line item: preserve exact printed text in `name`, set `original_price` (before item discount) and `discount` (item-level discount), and `price` (final item amount after item discount). Set `uncertain=true` if blurry.\n"
+                "Distinguish item-level discounts from receipt-level discounts (coupon, promo, bogo, loyalty, cashback, bank_offer, platform, delivery, invoice) in `discounts` so nothing is double-counted.\n"
+                f"Context note: {req.user_note or 'None'}"
+                f"{raw_text_section}\n"
+                "If unreadable, return bill_total as null and empty items.\n"
                 "Output strictly valid JSON matching schema."
             )
 
             res = self.model_adapter.chat_structured(
                 messages=[{"role": "user", "content": prompt}],
                 schema=ReceiptSchema,
-                images=[target_image_path],
+                images=target_images,
                 temperature=0.0
             )
             if not res.get("ok") or res.get("structured") is None:
@@ -126,24 +213,98 @@ class ReceiptProcessingAgent(BaseAgent):
                     confidence=0.0,
                 )
 
-            items_payload = [
-                ExtractionItemData(
-                    name=itm.name,
-                    category=itm.category or "Misc",
-                    qty=float(itm.qty or 1.0),
-                    unit=itm.unit or "pcs",
-                    price=float(itm.price or 0.0),
+            resolved_txn_category, _ = resolve_ai_transaction_category(structured.category)
+
+            items_payload = []
+            for itm in structured.items:
+                norm = normalize_product_item(
+                    raw_description=itm.name,
+                    ai_micro_category=itm.category,
+                    quantity=itm.qty,
+                    unit=itm.unit,
+                    line_price=itm.price,
+                    unit_price=itm.unit_price,
+                    explicit_brand=itm.brand,
+                    explicit_variant=itm.variant,
+                    explicit_item_type=itm.item_type if itm.item_type in ("PRODUCT", "FEE", "TAX", "DISCOUNT", "ADJUSTMENT") else None,
+                    ai_normalized_name=itm.normalized_name,
+                )
+                micro_cat, _ = resolve_ai_micro_category(norm["micro_category"])
+                item_disc = round(float(getattr(itm, "discount", 0.0) or 0.0), 2)
+                orig_price = getattr(itm, "original_price", None)
+                if orig_price is None:
+                    orig_price = round(norm["line_price"] + item_disc, 2)
+                else:
+                    orig_price = round(float(orig_price), 2)
+
+                items_payload.append(
+                    ExtractionItemData(
+                        name=norm["original_description"],
+                        original_description=norm["original_description"],
+                        normalized_name=norm["normalized_name"],
+                        brand=norm["brand"] or None,
+                        variant=norm["variant"] or None,
+                        category=micro_cat,
+                        qty=norm["quantity"],
+                        unit=norm["unit"],
+                        unit_price=norm["unit_price"],
+                        original_price=orig_price,
+                        discount=item_disc,
+                        tax=float(itm.tax) if getattr(itm, "tax", None) is not None else None,
+                        price=norm["line_price"],
+                        item_type=norm["item_type"],
+                        confidence=itm.confidence if itm.confidence is not None else float(structured.confidence),
+                        uncertain=bool(getattr(itm, "uncertain", False)),
+                    ).model_dump()
+                )
+
+            discounts_payload = [
+                ExtractionDiscountData(
+                    type=d.type or "invoice",
+                    label=d.label or "Discount",
+                    amount=round(abs(float(d.amount or 0.0)), 2),
+                    allocated_to_items=bool(d.allocated_to_items),
                 ).model_dump()
-                for itm in structured.items
+                for d in (getattr(structured, "discounts", None) or [])
+                if float(d.amount or 0.0) > 0
             ]
 
             data = ExtractionPayloadData(
                 merchant=merchant_clean or "Unknown Merchant",
+                merchant_address=getattr(structured, "merchant_address", None),
+                receipt_number=getattr(structured, "receipt_number", None),
+                invoice_date=getattr(structured, "invoice_date", None),
+                invoice_time=getattr(structured, "invoice_time", None),
+                gstin=getattr(structured, "gstin", None),
+                payment_method=getattr(structured, "payment_method", None),
+                linked_account_or_card=getattr(structured, "linked_account_or_card", None),
                 bill_total=float(structured.bill_total) if structured.bill_total is not None else None,
-                category=structured.category or "Misc",
+                subtotal=float(structured.subtotal) if getattr(structured, "subtotal", None) is not None else None,
+                total_discount=float(structured.total_discount) if getattr(structured, "total_discount", None) is not None else None,
+                taxable_amount=float(structured.taxable_amount) if getattr(structured, "taxable_amount", None) is not None else None,
+                cgst=float(structured.cgst) if getattr(structured, "cgst", None) is not None else None,
+                sgst=float(structured.sgst) if getattr(structured, "sgst", None) is not None else None,
+                igst=float(structured.igst) if getattr(structured, "igst", None) is not None else None,
+                other_taxes=float(structured.other_taxes) if getattr(structured, "other_taxes", None) is not None else None,
+                tax_inclusive=getattr(structured, "tax_inclusive", None),
+                delivery_charge=float(structured.delivery_charge) if getattr(structured, "delivery_charge", None) is not None else None,
+                handling_charge=float(structured.handling_charge) if getattr(structured, "handling_charge", None) is not None else None,
+                packaging_charge=float(structured.packaging_charge) if getattr(structured, "packaging_charge", None) is not None else None,
+                platform_fee=float(structured.platform_fee) if getattr(structured, "platform_fee", None) is not None else None,
+                other_charges=float(structured.other_charges) if getattr(structured, "other_charges", None) is not None else None,
+                round_off=float(structured.round_off) if getattr(structured, "round_off", None) is not None else None,
+                amount_paid=float(structured.amount_paid) if getattr(structured, "amount_paid", None) is not None else None,
+                balance_due=float(structured.balance_due) if getattr(structured, "balance_due", None) is not None else None,
+                category=resolved_txn_category,
                 summary=structured.summary or req.user_note or f"Receipt from {merchant_clean or 'merchant'}",
                 is_spend=bool(structured.is_spend),
                 items=items_payload,
+                discounts=discounts_payload,
+                raw_text=getattr(structured, "raw_text", None) or req.raw_text_hint,
+                uncertain_fields=list(getattr(structured, "uncertain_fields", None) or []),
+                fees_total=float(structured.fees_total) if structured.fees_total is not None else None,
+                tax_total=float(structured.tax_total) if structured.tax_total is not None else None,
+                discount_total=float(structured.discount_total) if structured.discount_total is not None else None,
             ).model_dump()
 
             return build_agent_response(

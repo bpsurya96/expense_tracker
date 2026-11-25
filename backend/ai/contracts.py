@@ -10,19 +10,66 @@ from pydantic import BaseModel, Field
 
 class ExtractionItemData(BaseModel):
     name: str
+    original_description: Optional[str] = None
+    normalized_name: Optional[str] = None
+    brand: Optional[str] = None
+    variant: Optional[str] = None
     category: str = "Misc"
     qty: float = 1.0
     unit: str = "pcs"
+    unit_price: Optional[float] = None
+    original_price: Optional[float] = None
+    discount: float = 0.0
+    tax: Optional[float] = None
     price: float = 0.0
+    item_type: str = "PRODUCT"
+    confidence: Optional[float] = None
+    uncertain: bool = False
+
+
+class ExtractionDiscountData(BaseModel):
+    type: str = "invoice"  # coupon, promo, bogo, loyalty, cashback, bank_offer, platform, delivery, invoice
+    label: str = "Discount"
+    amount: float = 0.0
+    allocated_to_items: bool = False
 
 
 class ExtractionPayloadData(BaseModel):
     merchant: str = "Unknown"
+    merchant_address: Optional[str] = None
+    receipt_number: Optional[str] = None
+    invoice_date: Optional[str] = None
+    invoice_time: Optional[str] = None
+    gstin: Optional[str] = None
+    payment_method: Optional[str] = None
+    linked_account_or_card: Optional[str] = None
     bill_total: Optional[float] = None
+    subtotal: Optional[float] = None
+    total_discount: Optional[float] = None
+    taxable_amount: Optional[float] = None
+    cgst: Optional[float] = None
+    sgst: Optional[float] = None
+    igst: Optional[float] = None
+    other_taxes: Optional[float] = None
+    tax_inclusive: Optional[bool] = None
+    delivery_charge: Optional[float] = None
+    handling_charge: Optional[float] = None
+    packaging_charge: Optional[float] = None
+    platform_fee: Optional[float] = None
+    other_charges: Optional[float] = None
+    round_off: Optional[float] = None
+    amount_paid: Optional[float] = None
+    balance_due: Optional[float] = None
     category: str = "Misc"
     summary: str = ""
     is_spend: bool = True
     items: List[ExtractionItemData] = Field(default_factory=list)
+    discounts: List[ExtractionDiscountData] = Field(default_factory=list)
+    raw_text: Optional[str] = None
+    uncertain_fields: List[str] = Field(default_factory=list)
+    fees_total: Optional[float] = None
+    tax_total: Optional[float] = None
+    discount_total: Optional[float] = None
 
 
 class SMSCategorisationInput(BaseModel):
@@ -33,7 +80,9 @@ class SMSCategorisationInput(BaseModel):
 
 class ReceiptProcessingInput(BaseModel):
     image_path: Optional[str] = None
+    image_paths: Optional[List[str]] = None
     image_bytes: Optional[bytes] = None
+    raw_text_hint: Optional[str] = None
     user_note: str = ""
     sms_amount: float = 0.0
     filename: str = "receipt.jpg"

@@ -15,6 +15,10 @@ import {
   TableMeta,
   TableRecordsResponse,
   SqlQueryResult,
+  ProductMasterItem,
+  ProductAnalyticsResponse,
+  ProductHistoryResponse,
+  ReceiptMatchCandidate,
 } from '../types';
 
 const API_BASE = '/api/v1';
@@ -241,4 +245,238 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ query }),
     }),
+
+  // Categories
+  getCategories: () =>
+    fetchJson<{ transaction_categories: string[]; micro_categories: string[] }>(`${API_BASE}/categories`),
+
+  // Products & Product Analytics
+  getProductAnalytics: (params?: {
+    start_date?: string;
+    end_date?: string;
+    month?: string;
+    category?: string;
+    micro_category?: string;
+    product?: string;
+    merchant?: string;
+    brand?: string;
+    source?: string;
+    include_fees?: boolean;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params?.start_date) sp.set('start_date', params.start_date);
+    if (params?.end_date) sp.set('end_date', params.end_date);
+    if (params?.month) sp.set('month', params.month);
+    if (params?.category) sp.set('category', params.category);
+    if (params?.micro_category) sp.set('micro_category', params.micro_category);
+    if (params?.product) sp.set('product', params.product);
+    if (params?.merchant) sp.set('merchant', params.merchant);
+    if (params?.brand) sp.set('brand', params.brand);
+    if (params?.source) sp.set('source', params.source);
+    if (params?.include_fees) sp.set('include_fees', 'true');
+    return fetchJson<ProductAnalyticsResponse>(`${API_BASE}/products/analytics?${sp.toString()}`);
+  },
+
+  getProducts: (params?: { search?: string; micro_category?: string; needs_review?: boolean }) => {
+    const sp = new URLSearchParams();
+    if (params?.search) sp.set('search', params.search);
+    if (params?.micro_category) sp.set('micro_category', params.micro_category);
+    if (params?.needs_review !== undefined) sp.set('needs_review', String(params.needs_review));
+    return fetchJson<{ products: ProductMasterItem[]; count: number; micro_categories: string[] }>(
+      `${API_BASE}/products?${sp.toString()}`
+    );
+  },
+
+  createProduct: (data: {
+    canonical_name: string;
+    micro_category: string;
+    variant?: string;
+    brand?: string;
+    default_unit?: string;
+  }) =>
+    fetchJson<{ ok: boolean; product: ProductMasterItem }>(`${API_BASE}/products`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  updateProduct: (
+    productId: string,
+    data: {
+      canonical_name?: string;
+      micro_category?: string;
+      variant?: string;
+      brand?: string;
+      default_unit?: string;
+      needs_review?: boolean;
+    }
+  ) =>
+    fetchJson<{ ok: boolean; product: ProductMasterItem }>(
+      `${API_BASE}/products/${encodeURIComponent(productId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(data),
+      }
+    ),
+
+  mergeProducts: (sourceProductIds: string[], targetProductId: string) =>
+    fetchJson<{ ok: boolean; moved_items: number; moved_aliases: number }>(
+      `${API_BASE}/products/merge`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ source_product_ids: sourceProductIds, target_product_id: targetProductId }),
+      }
+    ),
+
+  getProductHistory: (productId: string, params?: { start_date?: string; end_date?: string }) => {
+    const sp = new URLSearchParams();
+    if (params?.start_date) sp.set('start_date', params.start_date);
+    if (params?.end_date) sp.set('end_date', params.end_date);
+    return fetchJson<ProductHistoryResponse>(
+      `${API_BASE}/products/${encodeURIComponent(productId)}/history?${sp.toString()}`
+    );
+  },
+
+  syncProductsToSheets: () =>
+    fetchJson<{ ok: boolean; status: string; receipt_items_appended?: number; product_summary_rows?: number; message?: string }>(
+      `${API_BASE}/products/sync-sheets`,
+      { method: 'POST' }
+    ),
+
+  // Receipts & Line Items
+  getReceiptMatchCandidates: (params: { merchant: string; amount?: number; receipt_date?: string }) => {
+    const sp = new URLSearchParams();
+    sp.set('merchant', params.merchant);
+    if (params.amount !== undefined) sp.set('amount', String(params.amount));
+    if (params.receipt_date) sp.set('receipt_date', params.receipt_date);
+    return fetchJson<{ candidates: ReceiptMatchCandidate[] }>(
+      `${API_BASE}/receipts/match-candidates?${sp.toString()}`
+    );
+  },
+
+  ingestReceipt: (data: {
+    merchant: string;
+    category: string;
+    bill_total?: number;
+    receipt_date?: string;
+    user_note?: string;
+    target_txn_id?: string;
+    auto_link?: boolean;
+    create_if_unmatched?: boolean;
+    approve_immediately?: boolean;
+    items: {
+      name: string;
+      micro_category: string;
+      qty: number;
+      unit: string;
+      price: number;
+      brand?: string;
+      variant?: string;
+      item_type?: string;
+    }[];
+  }) =>
+    fetchJson<any>(`${API_BASE}/receipts/ingest`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  uploadReceiptImage: async (formData: FormData) => {
+    const res = await fetch(`${API_BASE}/receipts/upload`, {
+      method: 'POST',
+      body: formData,
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}: ${res.statusText}`;
+      try {
+        const d = await res.json();
+        if (d.detail) msg = String(d.detail);
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    return res.json();
+  },
+
+  extractReceiptPreview: async (formData: FormData) => {
+    const res = await fetch(`${API_BASE}/receipts/extract-preview`, {
+      method: 'POST',
+      body: formData,
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}: ${res.statusText}`;
+      try {
+        const d = await res.json();
+        if (d.detail) msg = String(d.detail);
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    return res.json();
+  },
+
+  confirmReceipt: (receiptId: string, payload: Record<string, any>) =>
+    fetchJson<any>(`${API_BASE}/receipts/${encodeURIComponent(receiptId)}/confirm`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  rejectReceipt: (receiptId: string, reason?: string) =>
+    fetchJson<any>(
+      `${API_BASE}/receipts/${encodeURIComponent(receiptId)}/reject${
+        reason ? `?reason=${encodeURIComponent(reason)}` : ''
+      }`,
+      { method: 'POST' }
+    ),
+
+  getReceiptRecordDetail: (receiptId: string) =>
+    fetchJson<any>(`${API_BASE}/receipts/${encodeURIComponent(receiptId)}`),
+
+  updateReceiptItem: (
+    itemId: string,
+    data: {
+      item_name?: string;
+      normalized_name?: string;
+      micro_category?: string;
+      brand?: string;
+      variant?: string;
+      quantity?: number;
+      unit?: string;
+      line_price?: number;
+      item_type?: string;
+      verified_by_user?: boolean;
+      save_alias?: boolean;
+    }
+  ) =>
+    fetchJson<{ ok: boolean; item: any }>(
+      `${API_BASE}/receipts/items/${encodeURIComponent(itemId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(data),
+      }
+    ),
+
+  addTransactionItem: (
+    txnId: string,
+    data: {
+      name: string;
+      micro_category: string;
+      qty: number;
+      unit: string;
+      price: number;
+      brand?: string;
+      variant?: string;
+      item_type?: string;
+    }
+  ) =>
+    fetchJson<any>(`${API_BASE}/receipts/transactions/${encodeURIComponent(txnId)}/items`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  deleteReceiptItem: (itemId: string) =>
+    fetchJson<{ ok: boolean; reconciliation: any }>(
+      `${API_BASE}/receipts/items/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' }
+    ),
 };

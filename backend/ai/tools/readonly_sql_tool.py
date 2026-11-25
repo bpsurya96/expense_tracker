@@ -9,7 +9,7 @@ from backend.core.config import settings
 from database.connection import get_db_connection
 from database.repositories.query_repository import QueryRepository
 
-ALLOWED_TABLES = {"transactions", "bill_items", "category_rules"}
+ALLOWED_TABLES = {"transactions", "bill_items", "category_rules", "products", "product_aliases", "receipts"}
 FORBIDDEN_KEYWORDS = [
     r"\binsert\b", r"\bupdate\b", r"\bdelete\b", r"\bdrop\b",
     r"\balter\b", r"\btruncate\b", r"\bcreate\b", r"\battach\b",

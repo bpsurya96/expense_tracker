@@ -1,0 +1,921 @@
+"""
+Product Master, Alias Resolution, Receipt Reconciliation, and Item Management Service
+"""
+
+import uuid
+from datetime import datetime, timezone
+from typing import Dict, Any, List, Optional, Tuple
+from sqlalchemy.orm import Session
+from sqlalchemy import func
+
+from backend.core.categories import (
+    validate_micro_category_strict,
+    resolve_ai_micro_category,
+)
+from backend.models.models import Transaction, BillItem, Product, ProductAlias
+from backend.services.product_normalizer import (
+    clean_alias_key,
+    normalize_product_item,
+    normalize_unit,
+    to_base_quantity_and_unit,
+)
+
+
+def compute_receipt_reconciliation(
+    items: List[Dict[str, Any]],
+    printed_bill_total: Optional[float] = None,
+    fees_total: Optional[float] = None,
+    tax_total: Optional[float] = None,
+    discount_total: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Calculate receipt item totals, fees, discounts, and detect any discrepancy
+    against printed bill total without silently altering transaction amounts.
+    """
+    products_sum = 0.0
+    fees_sum = 0.0
+    discounts_sum = 0.0
+    has_fee_lines = False
+    has_tax_lines = False
+    has_discount_lines = False
+
+    for itm in items:
+        itype = (itm.get("item_type") or "PRODUCT").upper()
+        price = float(itm.get("line_price") if itm.get("line_price") is not None else itm.get("price") or 0.0)
+        if itype == "DISCOUNT":
+            has_discount_lines = True
+            discounts_sum += abs(price)
+        elif itype == "FEE":
+            has_fee_lines = True
+            fees_sum += price
+        elif itype == "TAX":
+            has_tax_lines = True
+            fees_sum += price
+        elif itype == "ADJUSTMENT":
+            fees_sum += price
+        else:
+            products_sum += price
+
+    if fees_total is not None and not has_fee_lines:
+        fees_sum += float(fees_total)
+    if tax_total is not None and not has_tax_lines:
+        fees_sum += float(tax_total)
+    if discount_total is not None and not has_discount_lines:
+        discounts_sum += abs(float(discount_total))
+
+    computed_total = round(products_sum + fees_sum - discounts_sum, 2)
+    mismatch_amount = 0.0
+    mismatch_flag = False
+    if printed_bill_total is not None:
+        mismatch_amount = round(float(printed_bill_total) - computed_total, 2)
+        mismatch_flag = abs(mismatch_amount) > 1.0
+
+    return {
+        "products_total": round(products_sum, 2),
+        "fees_total": round(fees_sum, 2),
+        "discount_total": round(discounts_sum, 2),
+        "items_total": computed_total,
+        "printed_bill_total": round(float(printed_bill_total), 2) if printed_bill_total is not None else None,
+        "mismatch_amount": mismatch_amount,
+        "mismatch_flag": mismatch_flag,
+    }
+
+
+def _find_or_create_product_sqlalchemy(
+    db: Session,
+    canonical_name: str,
+    variant: str,
+    brand: str,
+    micro_category: str,
+    default_unit: str,
+    now_iso: str,
+) -> Product:
+    clean_name = canonical_name.strip() or "Item"
+    clean_variant = (variant or "").strip()
+    existing = (
+        db.query(Product)
+        .filter(
+            func.lower(Product.canonical_name) == clean_name.lower(),
+            func.lower(Product.variant) == clean_variant.lower(),
+        )
+        .first()
+    )
+    if existing:
+        if existing.micro_category == "Misc" and micro_category != "Misc":
+            existing.micro_category = micro_category
+            existing.needs_review = 0
+            existing.updated_at = now_iso
+        if not existing.brand and brand:
+            existing.brand = brand
+        return existing
+
+    needs_review = 1 if micro_category == "Misc" else 0
+    prod = Product(
+        product_id=f"prod_{uuid.uuid4().hex[:12]}",
+        canonical_name=clean_name,
+        variant=clean_variant,
+        brand=(brand or "").strip(),
+        micro_category=micro_category,
+        default_unit=default_unit or "pcs",
+        needs_review=needs_review,
+        created_at=now_iso,
+        updated_at=now_iso,
+    )
+    db.add(prod)
+    db.flush()
+    return prod
+
+
+class ProductService:
+    def __init__(self, db: Session):
+        self.db = db
+
+    def resolve_item_with_aliases(self, raw_item: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Normalize a raw receipt item and resolve against user-learned aliases
+        and the product master table.
+        """
+        raw_desc = str(
+            raw_item.get("original_description")
+            or raw_item.get("name")
+            or raw_item.get("item_name")
+            or "Item"
+        ).strip()
+        qty = raw_item.get("qty") if raw_item.get("qty") is not None else raw_item.get("quantity")
+        unit = raw_item.get("unit")
+        line_price = float(
+            raw_item.get("price") if raw_item.get("price") is not None else (raw_item.get("line_price") or 0.0)
+        )
+        unit_price = raw_item.get("unit_price")
+        ai_micro = raw_item.get("category") or raw_item.get("micro_category")
+
+        norm = normalize_product_item(
+            raw_description=raw_desc,
+            ai_micro_category=ai_micro,
+            quantity=float(qty) if qty is not None else None,
+            unit=unit,
+            line_price=line_price,
+            unit_price=float(unit_price) if unit_price is not None else None,
+            explicit_brand=raw_item.get("brand"),
+            explicit_variant=raw_item.get("variant"),
+            explicit_item_type=raw_item.get("item_type"),
+            ai_normalized_name=raw_item.get("normalized_name"),
+        )
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        alias_key = clean_alias_key(raw_desc)
+        product_id: Optional[str] = None
+
+        if norm["item_type"] == "PRODUCT":
+            alias_row = (
+                self.db.query(ProductAlias)
+                .filter(ProductAlias.normalized_alias == alias_key)
+                .first()
+            )
+            if alias_row and alias_row.product:
+                prod = alias_row.product
+                product_id = prod.product_id
+                norm["normalized_name"] = prod.canonical_name
+                norm["variant"] = prod.variant or norm["variant"]
+                norm["micro_category"] = prod.micro_category or norm["micro_category"]
+                if alias_row.brand and not norm["brand"]:
+                    norm["brand"] = alias_row.brand
+                alias_row.usage_count = (alias_row.usage_count or 0) + 1
+                alias_row.updated_at = now_iso
+            else:
+                prod = _find_or_create_product_sqlalchemy(
+                    self.db,
+                    canonical_name=norm["normalized_name"],
+                    variant=norm["variant"],
+                    brand=norm["brand"],
+                    micro_category=norm["micro_category"],
+                    default_unit=norm["normalized_unit"],
+                    now_iso=now_iso,
+                )
+                product_id = prod.product_id
+                if alias_key:
+                    self.db.add(
+                        ProductAlias(
+                            alias_text=raw_desc,
+                            normalized_alias=alias_key,
+                            product_id=product_id,
+                            brand=norm["brand"] or None,
+                            variant=norm["variant"] or None,
+                            micro_category=norm["micro_category"],
+                            source="ai" if raw_item.get("normalized_name") else "system",
+                            confidence=float(raw_item.get("confidence") or 0.9),
+                            usage_count=1,
+                            created_at=now_iso,
+                            updated_at=now_iso,
+                        )
+                    )
+                    self.db.flush()
+
+        norm["product_id"] = product_id
+        norm["ai_confidence"] = raw_item.get("confidence")
+        item_disc = round(max(0.0, float(raw_item.get("discount") if raw_item.get("discount") is not None else (raw_item.get("item_discount") or 0.0))), 2)
+        orig_amt = raw_item.get("original_price") if raw_item.get("original_price") is not None else raw_item.get("original_amount")
+        norm["item_discount"] = item_disc
+        norm["original_amount"] = round(float(orig_amt), 2) if orig_amt is not None else round(norm["line_price"] + item_disc, 2)
+        norm["item_tax"] = round(float(raw_item["tax"]), 2) if raw_item.get("tax") is not None else (
+            round(float(raw_item["item_tax"]), 2) if raw_item.get("item_tax") is not None else None
+        )
+        norm["uncertain_flag"] = 1 if (raw_item.get("uncertain") or raw_item.get("uncertain_flag")) else 0
+        norm["extraction_source"] = raw_item.get("extraction_source") or "ai_receipt"
+        return norm
+
+    def save_transaction_items(
+        self,
+        txn_id: str,
+        raw_items: List[Dict[str, Any]],
+        bill_link: str = "",
+        printed_bill_total: Optional[float] = None,
+        fees_total: Optional[float] = None,
+        tax_total: Optional[float] = None,
+        discount_total: Optional[float] = None,
+        receipt_id: Optional[str] = None,
+        replace_existing: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Normalize, resolve products, persist BillItems, and reconcile totals on parent Transaction.
+        Does NOT modify Transaction.final_amount.
+        """
+        txn = self.db.query(Transaction).filter(Transaction.txn_id == txn_id).first()
+        if not txn:
+            raise ValueError(f"Transaction '{txn_id}' not found.")
+
+        if replace_existing:
+            self.db.query(BillItem).filter(BillItem.txn_id == txn_id).delete()
+            self.db.flush()
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        resolved_items: List[Dict[str, Any]] = []
+        for idx, raw_itm in enumerate(raw_items, 1):
+            norm = self.resolve_item_with_aliases(raw_itm)
+            item_id = raw_itm.get("item_id") or f"{txn_id}_i{idx}_{uuid.uuid4().hex[:4]}"
+            b_item = BillItem(
+                item_id=item_id,
+                txn_id=txn_id,
+                item_name=norm["original_description"],
+                original_description=norm["original_description"],
+                normalized_name=norm["normalized_name"],
+                product_id=norm.get("product_id"),
+                brand=norm.get("brand") or None,
+                variant=norm.get("variant") or None,
+                micro_category=norm["micro_category"],
+                quantity=norm["quantity"],
+                unit=norm["unit"],
+                normalized_quantity=norm["normalized_quantity"],
+                normalized_unit=norm["normalized_unit"],
+                unit_price=norm["unit_price"],
+                original_amount=norm.get("original_amount"),
+                item_discount=norm.get("item_discount", 0.0),
+                item_tax=norm.get("item_tax"),
+                line_price=norm["line_price"],
+                item_type=norm["item_type"],
+                ai_confidence=norm.get("ai_confidence"),
+                extraction_source=norm.get("extraction_source", "ai_receipt"),
+                uncertain_flag=norm.get("uncertain_flag", 0),
+                verified_by_user=1 if (raw_itm.get("verified_by_user") and not norm.get("uncertain_flag")) else 0,
+                receipt_id=receipt_id or txn.receipt_id,
+                bill_link=bill_link or txn.bill_link or "",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+            self.db.add(b_item)
+            resolved_items.append({**norm, "item_id": item_id})
+
+        self.db.flush()
+        reconcile = self.recalculate_transaction_receipt(
+            txn_id=txn_id,
+            printed_bill_total=printed_bill_total,
+            fees_total=fees_total,
+            tax_total=tax_total,
+            discount_total=discount_total,
+        )
+        self.db.commit()
+        return {"items": resolved_items, "reconciliation": reconcile}
+
+    def recalculate_transaction_receipt(
+        self,
+        txn_id: str,
+        printed_bill_total: Optional[float] = None,
+        fees_total: Optional[float] = None,
+        tax_total: Optional[float] = None,
+        discount_total: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        txn = self.db.query(Transaction).filter(Transaction.txn_id == txn_id).first()
+        if not txn:
+            return {}
+        db_items = self.db.query(BillItem).filter(BillItem.txn_id == txn_id).all()
+        item_dicts = [
+            {
+                "item_type": i.item_type or "PRODUCT",
+                "line_price": float(i.line_price or 0.0),
+            }
+            for i in db_items
+        ]
+        target_total = (
+            printed_bill_total
+            if printed_bill_total is not None
+            else (txn.bill_amount if txn.bill_amount is not None else txn.final_amount)
+        )
+        reconcile = compute_receipt_reconciliation(
+            item_dicts,
+            printed_bill_total=target_total,
+            fees_total=fees_total,
+            tax_total=tax_total,
+            discount_total=discount_total,
+        )
+        txn.receipt_items_total = reconcile["items_total"]
+        txn.receipt_fees_total = reconcile["fees_total"]
+        txn.receipt_discount_total = reconcile["discount_total"]
+        txn.receipt_mismatch_amount = reconcile["mismatch_amount"]
+        txn.receipt_mismatch_flag = 1 if reconcile["mismatch_flag"] else 0
+        txn.updated_at = datetime.now(timezone.utc).isoformat()
+        self.db.flush()
+        return reconcile
+
+    # ── Product Master Management ─────────────────────────────────────────
+    def list_products(
+        self,
+        search: Optional[str] = None,
+        micro_category: Optional[str] = None,
+        needs_review: Optional[bool] = None,
+    ) -> List[Dict[str, Any]]:
+        query = self.db.query(Product)
+        if micro_category and micro_category != "All":
+            query = query.filter(Product.micro_category == micro_category)
+        if needs_review is not None:
+            query = query.filter(Product.needs_review == (1 if needs_review else 0))
+        if search and search.strip():
+            term = f"%{search.strip()}%"
+            query = query.filter(
+                Product.canonical_name.ilike(term)
+                | Product.variant.ilike(term)
+                | Product.brand.ilike(term)
+                | Product.micro_category.ilike(term)
+            )
+        products = query.order_by(Product.canonical_name.asc(), Product.variant.asc()).all()
+
+        # Aggregate approved spending per product_id
+        rows = (
+            self.db.query(
+                BillItem.product_id,
+                func.coalesce(func.sum(BillItem.line_price), 0.0).label("total_spent"),
+                func.count(BillItem.item_id).label("purchase_count"),
+                func.coalesce(func.sum(func.coalesce(BillItem.normalized_quantity, BillItem.quantity, 1.0)), 0.0).label("total_qty"),
+                func.max(func.coalesce(Transaction.transaction_date, func.substr(Transaction.sms_timestamp, 1, 10))).label("last_date"),
+            )
+            .join(Transaction, BillItem.txn_id == Transaction.txn_id)
+            .filter(
+                BillItem.product_id.isnot(None),
+                Transaction.status == "APPROVED",
+                Transaction.is_spend == 1,
+            )
+            .group_by(BillItem.product_id)
+            .all()
+        )
+        stats_map = {
+            r.product_id: {
+                "total_spent": round(float(r.total_spent or 0.0), 2),
+                "purchase_count": int(r.purchase_count or 0),
+                "total_quantity": round(float(r.total_qty or 0.0), 3),
+                "last_purchased_at": r.last_date,
+            }
+            for r in rows
+        }
+
+        alias_counts = {
+            pid: cnt
+            for pid, cnt in self.db.query(ProductAlias.product_id, func.count(ProductAlias.id))
+            .group_by(ProductAlias.product_id)
+            .all()
+        }
+
+        results = []
+        for p in products:
+            st = stats_map.get(
+                p.product_id,
+                {"total_spent": 0.0, "purchase_count": 0, "total_quantity": 0.0, "last_purchased_at": None},
+            )
+            avg_price = round(st["total_spent"] / st["purchase_count"], 2) if st["purchase_count"] > 0 else 0.0
+            results.append({
+                "product_id": p.product_id,
+                "canonical_name": p.canonical_name,
+                "variant": p.variant or "",
+                "brand": p.brand or "",
+                "micro_category": p.micro_category,
+                "default_unit": p.default_unit or "pcs",
+                "needs_review": bool(p.needs_review),
+                "total_spent": st["total_spent"],
+                "purchase_count": st["purchase_count"],
+                "total_quantity": st["total_quantity"],
+                "avg_purchase_price": avg_price,
+                "last_purchased_at": st["last_purchased_at"],
+                "aliases_count": int(alias_counts.get(p.product_id, 0)),
+            })
+        return results
+
+    def create_product(
+        self,
+        canonical_name: str,
+        micro_category: str,
+        variant: str = "",
+        brand: str = "",
+        default_unit: str = "pcs",
+    ) -> Dict[str, Any]:
+        clean_name = canonical_name.strip()
+        if not clean_name:
+            raise ValueError("Product name is required.")
+        validated_micro = validate_micro_category_strict(micro_category)
+        clean_variant = (variant or "").strip()
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        existing = (
+            self.db.query(Product)
+            .filter(
+                func.lower(Product.canonical_name) == clean_name.lower(),
+                func.lower(Product.variant) == clean_variant.lower(),
+            )
+            .first()
+        )
+        if existing:
+            raise ValueError(f"Product '{clean_name}' ({clean_variant or 'standard'}) already exists.")
+
+        prod = Product(
+            product_id=f"prod_{uuid.uuid4().hex[:12]}",
+            canonical_name=clean_name,
+            variant=clean_variant,
+            brand=(brand or "").strip(),
+            micro_category=validated_micro,
+            default_unit=normalize_unit(default_unit),
+            needs_review=1 if validated_micro == "Misc" else 0,
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        self.db.add(prod)
+        alias_key = clean_alias_key(f"{clean_name} {clean_variant}".strip())
+        if alias_key:
+            existing_alias = (
+                self.db.query(ProductAlias).filter(ProductAlias.normalized_alias == alias_key).first()
+            )
+            if not existing_alias:
+                self.db.add(
+                    ProductAlias(
+                        alias_text=clean_name,
+                        normalized_alias=alias_key,
+                        product_id=prod.product_id,
+                        brand=prod.brand or None,
+                        variant=prod.variant or None,
+                        micro_category=validated_micro,
+                        source="user_correction",
+                        confidence=1.0,
+                        usage_count=1,
+                        created_at=now_iso,
+                        updated_at=now_iso,
+                    )
+                )
+        self.db.commit()
+        self.db.refresh(prod)
+        return {
+            "product_id": prod.product_id,
+            "canonical_name": prod.canonical_name,
+            "variant": prod.variant,
+            "brand": prod.brand,
+            "micro_category": prod.micro_category,
+            "default_unit": prod.default_unit,
+            "needs_review": bool(prod.needs_review),
+        }
+
+    def update_product(self, product_id: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        prod = self.db.query(Product).filter(Product.product_id == product_id).first()
+        if not prod:
+            return None
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        if "canonical_name" in data and data["canonical_name"] is not None:
+            cleaned = str(data["canonical_name"]).strip()
+            if not cleaned:
+                raise ValueError("Product name cannot be empty.")
+            prod.canonical_name = cleaned
+        if "variant" in data and data["variant"] is not None:
+            prod.variant = str(data["variant"]).strip()
+        if "brand" in data and data["brand"] is not None:
+            prod.brand = str(data["brand"]).strip()
+        if "micro_category" in data and data["micro_category"] is not None:
+            prod.micro_category = validate_micro_category_strict(data["micro_category"])
+            if prod.micro_category != "Misc":
+                prod.needs_review = 0
+        if "default_unit" in data and data["default_unit"] is not None:
+            prod.default_unit = normalize_unit(data["default_unit"])
+        if "needs_review" in data and data["needs_review"] is not None:
+            prod.needs_review = 1 if data["needs_review"] else 0
+
+        prod.updated_at = now_iso
+
+        # Propagate canonical name & micro-category updates to linked bill_items
+        linked_items = self.db.query(BillItem).filter(BillItem.product_id == product_id).all()
+        for itm in linked_items:
+            itm.normalized_name = prod.canonical_name
+            itm.item_name = prod.canonical_name
+            itm.micro_category = prod.micro_category
+            if prod.variant:
+                itm.variant = prod.variant
+            itm.updated_at = now_iso
+
+        # Update aliases to reflect user correction
+        for alias in self.db.query(ProductAlias).filter(ProductAlias.product_id == product_id).all():
+            alias.micro_category = prod.micro_category
+            alias.variant = prod.variant or None
+            alias.source = "user_correction"
+            alias.updated_at = now_iso
+
+        self.db.commit()
+        return {
+            "product_id": prod.product_id,
+            "canonical_name": prod.canonical_name,
+            "variant": prod.variant,
+            "brand": prod.brand,
+            "micro_category": prod.micro_category,
+            "default_unit": prod.default_unit,
+            "needs_review": bool(prod.needs_review),
+        }
+
+    def merge_products(self, source_product_ids: List[str], target_product_id: str) -> Dict[str, Any]:
+        target = self.db.query(Product).filter(Product.product_id == target_product_id).first()
+        if not target:
+            raise ValueError(f"Target product '{target_product_id}' not found.")
+
+        source_ids = [pid for pid in source_product_ids if pid and pid != target_product_id]
+        if not source_ids:
+            raise ValueError("Select at least one source product different from the target product.")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        moved_items = 0
+        moved_aliases = 0
+
+        for src_id in source_ids:
+            src = self.db.query(Product).filter(Product.product_id == src_id).first()
+            if not src:
+                continue
+
+            # Repoint bill items to target product
+            items = self.db.query(BillItem).filter(BillItem.product_id == src_id).all()
+            for itm in items:
+                itm.product_id = target.product_id
+                itm.normalized_name = target.canonical_name
+                itm.item_name = target.canonical_name
+                itm.micro_category = target.micro_category
+                if target.variant:
+                    itm.variant = target.variant
+                itm.verified_by_user = 1
+                itm.updated_at = now_iso
+                moved_items += 1
+
+            # Repoint aliases to target product (handle unique normalized_alias conflicts safely)
+            aliases = self.db.query(ProductAlias).filter(ProductAlias.product_id == src_id).all()
+            for al in aliases:
+                al.product_id = target.product_id
+                al.micro_category = target.micro_category
+                al.variant = target.variant or None
+                al.source = "user_correction"
+                al.updated_at = now_iso
+                moved_aliases += 1
+
+            # Record source's old canonical name as an alias for future receipts
+            src_alias_key = clean_alias_key(f"{src.canonical_name} {src.variant}".strip())
+            if src_alias_key:
+                existing_al = (
+                    self.db.query(ProductAlias).filter(ProductAlias.normalized_alias == src_alias_key).first()
+                )
+                if existing_al:
+                    existing_al.product_id = target.product_id
+                    existing_al.source = "user_correction"
+                    existing_al.micro_category = target.micro_category
+                    existing_al.updated_at = now_iso
+                else:
+                    self.db.add(
+                        ProductAlias(
+                            alias_text=src.canonical_name,
+                            normalized_alias=src_alias_key,
+                            product_id=target.product_id,
+                            variant=target.variant or None,
+                            micro_category=target.micro_category,
+                            source="user_correction",
+                            confidence=1.0,
+                            usage_count=1,
+                            created_at=now_iso,
+                            updated_at=now_iso,
+                        )
+                    )
+                    moved_aliases += 1
+
+            self.db.flush()
+            self.db.query(Product).filter(Product.product_id == src_id).delete(synchronize_session=False)
+
+        self.db.commit()
+        return {
+            "ok": True,
+            "target_product_id": target.product_id,
+            "target_name": target.canonical_name,
+            "merged_count": len(source_ids),
+            "moved_items": moved_items,
+            "moved_aliases": moved_aliases,
+        }
+
+    def update_receipt_item(self, item_id: str, data: Dict[str, Any], save_alias: bool = True) -> Optional[Dict[str, Any]]:
+        itm = self.db.query(BillItem).filter(BillItem.item_id == item_id).first()
+        if not itm:
+            return None
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        orig_desc = itm.original_description or itm.item_name
+
+        new_name = (
+            str(data.get("normalized_name") or data.get("item_name") or itm.normalized_name or itm.item_name).strip()
+        )
+        new_micro = (
+            validate_micro_category_strict(data["micro_category"])
+            if data.get("micro_category") is not None
+            else (itm.micro_category or "Misc")
+        )
+        new_variant = str(data["variant"]).strip() if data.get("variant") is not None else (itm.variant or "")
+        new_brand = str(data["brand"]).strip() if data.get("brand") is not None else (itm.brand or "")
+        new_qty = float(data["quantity"]) if data.get("quantity") is not None else float(itm.quantity or 1.0)
+        new_unit = normalize_unit(data["unit"]) if data.get("unit") is not None else normalize_unit(itm.unit)
+        new_price = float(data["line_price"]) if data.get("line_price") is not None else float(itm.line_price or 0.0)
+        new_type = str(data.get("item_type") or itm.item_type or "PRODUCT").upper()
+
+        norm_qty, norm_unit = to_base_quantity_and_unit(new_qty, new_unit)
+        unit_price = round(new_price / new_qty, 2) if new_qty > 0 else round(new_price, 2)
+
+        itm.original_description = orig_desc
+        itm.normalized_name = new_name
+        itm.item_name = new_name
+        itm.micro_category = new_micro
+        itm.variant = new_variant or None
+        itm.brand = new_brand or None
+        itm.quantity = new_qty
+        itm.unit = new_unit
+        itm.normalized_quantity = norm_qty
+        itm.normalized_unit = norm_unit
+        itm.unit_price = unit_price
+        itm.line_price = round(new_price, 2)
+        itm.item_type = new_type
+        itm.verified_by_user = 1 if data.get("verified_by_user", True) else 0
+        itm.updated_at = now_iso
+
+        if new_type == "PRODUCT":
+            prod = _find_or_create_product_sqlalchemy(
+                self.db,
+                canonical_name=new_name,
+                variant=new_variant,
+                brand=new_brand,
+                micro_category=new_micro,
+                default_unit=norm_unit,
+                now_iso=now_iso,
+            )
+            prod.micro_category = new_micro
+            if new_micro != "Misc":
+                prod.needs_review = 0
+            prod.updated_at = now_iso
+            itm.product_id = prod.product_id
+
+            if save_alias and orig_desc:
+                alias_key = clean_alias_key(orig_desc)
+                if alias_key:
+                    existing_al = (
+                        self.db.query(ProductAlias).filter(ProductAlias.normalized_alias == alias_key).first()
+                    )
+                    if existing_al:
+                        existing_al.product_id = prod.product_id
+                        existing_al.brand = new_brand or None
+                        existing_al.variant = new_variant or None
+                        existing_al.micro_category = new_micro
+                        existing_al.source = "user_correction"
+                        existing_al.confidence = 1.0
+                        existing_al.updated_at = now_iso
+                    else:
+                        self.db.add(
+                            ProductAlias(
+                                alias_text=orig_desc,
+                                normalized_alias=alias_key,
+                                product_id=prod.product_id,
+                                brand=new_brand or None,
+                                variant=new_variant or None,
+                                micro_category=new_micro,
+                                source="user_correction",
+                                confidence=1.0,
+                                usage_count=1,
+                                created_at=now_iso,
+                                updated_at=now_iso,
+                            )
+                        )
+
+        self.db.flush()
+        reconcile = self.recalculate_transaction_receipt(itm.txn_id)
+        self.db.commit()
+        return {
+            "item_id": itm.item_id,
+            "txn_id": itm.txn_id,
+            "item_name": itm.item_name,
+            "original_description": itm.original_description,
+            "normalized_name": itm.normalized_name,
+            "product_id": itm.product_id,
+            "brand": itm.brand,
+            "variant": itm.variant,
+            "micro_category": itm.micro_category,
+            "quantity": itm.quantity,
+            "unit": itm.unit,
+            "normalized_quantity": itm.normalized_quantity,
+            "normalized_unit": itm.normalized_unit,
+            "unit_price": itm.unit_price,
+            "line_price": itm.line_price,
+            "item_type": itm.item_type,
+            "verified_by_user": bool(itm.verified_by_user),
+            "reconciliation": reconcile,
+        }
+
+    def add_receipt_item(self, txn_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        txn = self.db.query(Transaction).filter(Transaction.txn_id == txn_id).first()
+        if not txn:
+            raise ValueError(f"Transaction '{txn_id}' not found.")
+        res = self.save_transaction_items(
+            txn_id=txn_id,
+            raw_items=[{**data, "verified_by_user": True}],
+            bill_link=txn.bill_link or "",
+            replace_existing=False,
+        )
+        return res
+
+    def delete_receipt_item(self, item_id: str) -> Optional[Dict[str, Any]]:
+        itm = self.db.query(BillItem).filter(BillItem.item_id == item_id).first()
+        if not itm:
+            return None
+        txn_id = itm.txn_id
+        self.db.delete(itm)
+        self.db.flush()
+        reconcile = self.recalculate_transaction_receipt(txn_id)
+        self.db.commit()
+        return {"ok": True, "deleted_item_id": item_id, "txn_id": txn_id, "reconciliation": reconcile}
+
+    def get_product_history(
+        self,
+        product_id: str,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        prod = self.db.query(Product).filter(Product.product_id == product_id).first()
+        if not prod:
+            return None
+
+        q = (
+            self.db.query(BillItem, Transaction)
+            .join(Transaction, BillItem.txn_id == Transaction.txn_id)
+            .filter(
+                BillItem.product_id == product_id,
+                Transaction.status == "APPROVED",
+                Transaction.is_spend == 1,
+            )
+        )
+        if start_date:
+            q = q.filter(
+                func.coalesce(Transaction.transaction_date, func.substr(Transaction.sms_timestamp, 1, 10)) >= start_date
+            )
+        if end_date:
+            q = q.filter(
+                func.coalesce(Transaction.transaction_date, func.substr(Transaction.sms_timestamp, 1, 10)) <= end_date
+            )
+
+        rows = q.order_by(
+            func.coalesce(Transaction.transaction_date, func.substr(Transaction.sms_timestamp, 1, 10)).desc(),
+            BillItem.created_at.desc(),
+        ).all()
+
+        purchases = []
+        unit_prices: List[float] = []
+        line_prices: List[float] = []
+        total_spent = 0.0
+        unit_totals: Dict[str, float] = {}
+
+        # Group for comparable merchant price comparison: (normalized_unit, variant) -> merchant -> stats
+        merchant_buckets: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+
+        for itm, txn in rows:
+            dt = txn.transaction_date or (str(txn.sms_timestamp)[:10] if txn.sms_timestamp else "")
+            merch = txn.merchant or "Unknown"
+            qty = float(itm.quantity or 1.0)
+            unit = normalize_unit(itm.unit)
+            norm_qty = float(itm.normalized_quantity) if itm.normalized_quantity is not None else to_base_quantity_and_unit(qty, unit)[0]
+            norm_unit = itm.normalized_unit or to_base_quantity_and_unit(qty, unit)[1]
+            lp = float(itm.line_price or 0.0)
+            up = round(lp / norm_qty, 2) if norm_qty > 0 else round(lp, 2)
+            variant_val = (itm.variant or prod.variant or "").strip()
+
+            total_spent += lp
+            line_prices.append(lp)
+            if norm_qty > 0:
+                unit_prices.append(up)
+            unit_totals[norm_unit] = round(unit_totals.get(norm_unit, 0.0) + norm_qty, 3)
+
+            purchases.append({
+                "item_id": itm.item_id,
+                "txn_id": txn.txn_id,
+                "date": dt,
+                "merchant": merch,
+                "original_description": itm.original_description or itm.item_name,
+                "brand": itm.brand or prod.brand or "",
+                "variant": variant_val,
+                "quantity": qty,
+                "unit": unit,
+                "normalized_quantity": norm_qty,
+                "normalized_unit": norm_unit,
+                "unit_price": up,
+                "line_price": round(lp, 2),
+                "verified_by_user": bool(itm.verified_by_user),
+                "bill_link": itm.bill_link or txn.bill_link or "",
+            })
+
+            b_key = (merch, norm_unit, variant_val.lower())
+            if b_key not in merchant_buckets:
+                merchant_buckets[b_key] = {
+                    "merchant": merch,
+                    "product_name": prod.canonical_name,
+                    "variant": variant_val,
+                    "unit": norm_unit,
+                    "total_spent": 0.0,
+                    "total_qty": 0.0,
+                    "purchase_count": 0,
+                    "latest_unit_price": up,
+                    "latest_date": dt,
+                }
+            mb = merchant_buckets[b_key]
+            mb["total_spent"] += lp
+            mb["total_qty"] += norm_qty
+            mb["purchase_count"] += 1
+
+        merchant_comparison = []
+        for mb in merchant_buckets.values():
+            avg_up = round(mb["total_spent"] / mb["total_qty"], 2) if mb["total_qty"] > 0 else 0.0
+            merchant_comparison.append({
+                "merchant": mb["merchant"],
+                "product_name": mb["product_name"],
+                "variant": mb["variant"],
+                "unit": mb["unit"],
+                "comparable_unit_label": f"1 {mb['unit']}",
+                "avg_unit_price": avg_up,
+                "latest_unit_price": mb["latest_unit_price"],
+                "latest_date": mb["latest_date"],
+                "purchase_count": mb["purchase_count"],
+                "total_qty": round(mb["total_qty"], 3),
+                "total_spent": round(mb["total_spent"], 2),
+            })
+        merchant_comparison.sort(key=lambda x: x["avg_unit_price"])
+
+        aliases = [
+            {
+                "id": a.id,
+                "alias_text": a.alias_text,
+                "source": a.source,
+                "usage_count": a.usage_count,
+            }
+            for a in self.db.query(ProductAlias).filter(ProductAlias.product_id == product_id).all()
+        ]
+
+        return {
+            "product": {
+                "product_id": prod.product_id,
+                "canonical_name": prod.canonical_name,
+                "variant": prod.variant or "",
+                "brand": prod.brand or "",
+                "micro_category": prod.micro_category,
+                "default_unit": prod.default_unit,
+                "needs_review": bool(prod.needs_review),
+            },
+            "stats": {
+                "total_spent": round(total_spent, 2),
+                "purchase_count": len(purchases),
+                "unit_totals": unit_totals,
+                "avg_purchase_price": round(total_spent / len(purchases), 2) if purchases else 0.0,
+                "avg_unit_price": round(sum(unit_prices) / len(unit_prices), 2) if unit_prices else 0.0,
+                "latest_unit_price": purchases[0]["unit_price"] if purchases else 0.0,
+                "latest_price": purchases[0]["line_price"] if purchases else 0.0,
+                "min_unit_price": min(unit_prices) if unit_prices else 0.0,
+                "max_unit_price": max(unit_prices) if unit_prices else 0.0,
+            },
+            "purchases": purchases,
+            "price_history": [
+                {
+                    "date": p["date"],
+                    "merchant": p["merchant"],
+                    "unit_price": p["unit_price"],
+                    "line_price": p["line_price"],
+                    "quantity": p["normalized_quantity"],
+                    "unit": p["normalized_unit"],
+                }
+                for p in reversed(purchases)
+            ],
+            "merchant_comparison": merchant_comparison,
+            "aliases": aliases,
+        }

@@ -119,7 +119,9 @@ class AgentSupervisor:
     def process_receipt(
         self,
         image_path: Optional[str] = None,
+        image_paths: Optional[list] = None,
         image_bytes: Optional[bytes] = None,
+        raw_text_hint: Optional[str] = None,
         user_note: str = "",
         sms_amount: float = 0.0,
         filename: str = "receipt.jpg",
@@ -129,7 +131,9 @@ class AgentSupervisor:
             "process_receipt",
             {
                 "image_path": image_path,
+                "image_paths": image_paths,
                 "image_bytes": image_bytes,
+                "raw_text_hint": raw_text_hint,
                 "user_note": user_note or "",
                 "sms_amount": float(sms_amount or 0.0),
                 "filename": filename or "receipt.jpg",

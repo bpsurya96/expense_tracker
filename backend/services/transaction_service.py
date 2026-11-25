@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from sqlalchemy.orm import Session
 
+from backend.core.categories import validate_transaction_category_strict
 from backend.models.models import Transaction
 from backend.repositories.transaction_repository import TransactionRepository
 from backend.repositories.bill_item_repository import BillItemRepository
@@ -171,14 +172,38 @@ class TransactionService:
             "source": txn.source,
             "created_at": txn.created_at,
             "approved_at": txn.approved_at,
+            "receipt_id": txn.receipt_id,
+            "receipt_number": txn.receipt_number,
+            "receipt_image_path": txn.receipt_image_path,
+            "receipt_items_total": txn.receipt_items_total,
+            "receipt_fees_total": txn.receipt_fees_total,
+            "receipt_discount_total": txn.receipt_discount_total,
+            "receipt_mismatch_amount": txn.receipt_mismatch_amount,
+            "receipt_mismatch_flag": bool(txn.receipt_mismatch_flag),
             "line_items": [
                 {
                     "item_id": itm.item_id,
                     "item_name": itm.item_name,
+                    "original_description": itm.original_description or itm.item_name,
+                    "normalized_name": itm.normalized_name or itm.item_name,
+                    "product_id": itm.product_id,
+                    "brand": itm.brand,
+                    "variant": itm.variant,
                     "micro_category": itm.micro_category,
                     "quantity": itm.quantity,
                     "unit": itm.unit,
+                    "normalized_quantity": itm.normalized_quantity,
+                    "normalized_unit": itm.normalized_unit,
+                    "unit_price": itm.unit_price,
+                    "original_amount": itm.original_amount,
+                    "item_discount": itm.item_discount or 0.0,
+                    "item_tax": itm.item_tax,
                     "line_price": itm.line_price,
+                    "item_type": itm.item_type or "PRODUCT",
+                    "ai_confidence": itm.ai_confidence,
+                    "extraction_source": itm.extraction_source or "ai_receipt",
+                    "uncertain_flag": bool(itm.uncertain_flag),
+                    "verified_by_user": bool(itm.verified_by_user),
                     "bill_link": itm.bill_link
                 }
                 for itm in items
@@ -192,6 +217,7 @@ class TransactionService:
         date_str = data.get("date") or datetime.now().strftime("%Y-%m-%d")
         month_key = date_str[:7]
         amount = float(data.get("amount") or 0.0)
+        validated_category = validate_transaction_category_strict(data.get("category", "Misc"))
 
         txn = Transaction(
             txn_id=txn_id,
@@ -203,7 +229,7 @@ class TransactionService:
             final_amount=amount,
             merchant=data.get("merchant", "Custom Spend"),
             bill_amount=amount if data.get("bill_link") else None,
-            category=data.get("category", "Misc"),
+            category=validated_category,
             description=data.get("description", data.get("note", "")),
             user_note=data.get("note", ""),
             bill_link=data.get("bill_link", ""),
@@ -229,8 +255,8 @@ class TransactionService:
 
         if "merchant" in data and data["merchant"]:
             txn.merchant = data["merchant"]
-        if "category" in data and data["category"]:
-            txn.category = data["category"]
+        if "category" in data and data["category"] is not None:
+            txn.category = validate_transaction_category_strict(data["category"])
         if "amount" in data and data["amount"] is not None:
             txn.final_amount = float(data["amount"])
         if "payment_mode" in data and data["payment_mode"]:

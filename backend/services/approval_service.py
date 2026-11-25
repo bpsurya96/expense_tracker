@@ -10,6 +10,7 @@ from typing import List, Dict, Any, Optional
 from sqlalchemy.orm import Session
 
 from backend.core.config import settings
+from backend.core.categories import validate_transaction_category_strict, resolve_ai_transaction_category
 from backend.models.models import Transaction, ApprovalHistory, SyncLog
 from backend.repositories.transaction_repository import TransactionRepository
 from backend.repositories.bill_item_repository import BillItemRepository
@@ -43,14 +44,27 @@ class ApprovalService:
                 "has_receipt": bool(t.bill_file_id or t.bill_link),
                 "status": t.status,
                 "parse_check": t.parse_check or "OK",
+                "receipt_items_total": t.receipt_items_total,
+                "receipt_mismatch_amount": t.receipt_mismatch_amount,
+                "receipt_mismatch_flag": bool(t.receipt_mismatch_flag),
                 "line_items_count": len(line_items),
                 "line_items": [
                     {
+                        "item_id": itm.item_id,
                         "name": itm.item_name,
+                        "original_description": itm.original_description or itm.item_name,
+                        "normalized_name": itm.normalized_name or itm.item_name,
+                        "product_id": itm.product_id,
+                        "brand": itm.brand,
+                        "variant": itm.variant,
                         "category": itm.micro_category,
+                        "micro_category": itm.micro_category,
                         "quantity": itm.quantity,
                         "unit": itm.unit,
-                        "price": itm.line_price
+                        "unit_price": itm.unit_price,
+                        "price": itm.line_price,
+                        "item_type": itm.item_type or "PRODUCT",
+                        "verified_by_user": bool(itm.verified_by_user),
                     }
                     for itm in line_items
                 ]
@@ -82,8 +96,14 @@ class ApprovalService:
 
         if not already_approved:
             prev_status = txn.status
-            if category:
-                txn.category = category
+            if category is not None:
+                txn.category = validate_transaction_category_strict(category)
+            elif not txn.category:
+                txn.category = "Misc"
+            else:
+                # If existing category was legacy/unknown and user didn't supply a new one,
+                # preserve legacy historical value OR leave existing untouched if already set.
+                pass
             if merchant:
                 txn.merchant = merchant
             if final_amount is not None:
@@ -252,6 +272,37 @@ class ApprovalService:
                     "",
                     ""
                 ])
+
+            # 3. Sync itemised receipt rows to 'Receipt Items' tab if this transaction has items
+            txn_items = self.item_repo.get_by_txn_id(txn.txn_id)
+            if txn_items and hasattr(sheets_svc, "get_receipt_items_sheet"):
+                try:
+                    items_ws = sheets_svc.get_receipt_items_sheet(wb)
+                    item_vals = items_ws.get_all_values()
+                    existing_item_ids = {str(r[0]).strip() for r in item_vals[1:] if r and r[0]}
+                    dt_str = txn.transaction_date or datetime.now().strftime("%Y-%m-%d")
+                    for itm in txn_items:
+                        if itm.item_id not in existing_item_ids:
+                            items_ws.append_row([
+                                itm.item_id,
+                                txn.txn_id,
+                                dt_str,
+                                txn.merchant or "Unknown",
+                                txn.category or "Misc",
+                                itm.original_description or itm.item_name,
+                                itm.normalized_name or itm.item_name,
+                                itm.brand or "",
+                                itm.variant or "",
+                                itm.micro_category or "Misc",
+                                itm.quantity,
+                                itm.unit or "pcs",
+                                itm.unit_price if itm.unit_price is not None else itm.line_price,
+                                itm.line_price,
+                                itm.item_type or "PRODUCT",
+                                "TRUE" if itm.verified_by_user else "FALSE",
+                            ])
+                except Exception:
+                    pass
 
             self._record_sync_log(txn.txn_id, "APPROVE_SYNC", "SUCCESS")
             return {"status": "SUCCESS", "error": None}

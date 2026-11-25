@@ -42,6 +42,7 @@ interface DashboardScreenProps {
   onGoToInbox: () => void;
   onGoToBackup: () => void;
   onGoToBudgets: () => void;
+  onGoToProducts: () => void;
   onInspectReceipt: (txnId: string) => void;
   onOpenAddModal: () => void;
 }
@@ -54,6 +55,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
   onGoToInbox,
   onGoToBackup,
   onGoToBudgets,
+  onGoToProducts,
   onInspectReceipt,
   onOpenAddModal,
 }) => {
@@ -324,6 +326,65 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
           </Button>
         </Card>
       </div>
+
+      {/* 3b. Product & Micro-Category Insights Strip */}
+      {summary.product_overview && (
+        <Card>
+          <CardHeader
+            title="Product & Micro-Category Insights"
+            subtitle={`Tracked across ${summary.product_overview.distinct_products} products this month (itemised receipts)`}
+            action={
+              <Button variant="secondary" size="sm" onClick={onGoToProducts}>
+                Explore Product Analytics <ChevronRight className="w-3.5 h-3.5 inline" />
+              </Button>
+            }
+            className="mb-4"
+          />
+          {summary.product_overview.top_products.length > 0 || summary.product_overview.micro_categories.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              <div className="space-y-2.5">
+                <p className="text-xs font-bold text-slate uppercase tracking-wider">Top Micro-Categories</p>
+                {summary.product_overview.micro_categories.slice(0, 5).map((mc) => (
+                  <div key={mc.micro_category} className="space-y-1">
+                    <div className="flex justify-between text-xs">
+                      <span className="font-semibold text-ink">{mc.micro_category}</span>
+                      <span className="text-slate font-semibold tabular-nums">
+                        {formatCurrency(mc.spent, currency)} ({mc.percentage}%)
+                      </span>
+                    </div>
+                    <ProgressBar value={mc.percentage} tone="brand" ariaLabel={mc.micro_category} />
+                  </div>
+                ))}
+              </div>
+              <div className="space-y-2">
+                <p className="text-xs font-bold text-slate uppercase tracking-wider">Top Products Purchased</p>
+                <div className="divide-y divide-border-subtle border border-border rounded-xl bg-surface-muted/40">
+                  {summary.product_overview.top_products.map((tp) => (
+                    <div key={tp.product_id} className="px-3.5 py-2.5 flex items-center justify-between text-xs">
+                      <div className="min-w-0">
+                        <p className="font-semibold text-ink truncate">{tp.display_name}</p>
+                        <p className="text-[11px] text-slate">
+                          {tp.micro_category} • {tp.formatted_quantity} • {tp.purchase_count}x
+                        </p>
+                      </div>
+                      <span className="font-bold text-ink tabular-nums shrink-0">
+                        {formatCurrency(tp.total_spent, currency)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="p-4 rounded-xl bg-surface-muted border border-dashed border-border text-xs text-slate flex items-center justify-between gap-3">
+              <span>No itemised receipt products recorded for {formatMonthLabel(summary.month_key)} yet.</span>
+              <Button variant="outline" size="sm" onClick={onGoToProducts}>
+                View All Products
+              </Button>
+            </div>
+          )}
+        </Card>
+      )}
 
       {/* 4. Recent Approved Transactions */}
       <Card>

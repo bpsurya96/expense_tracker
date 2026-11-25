@@ -6,6 +6,8 @@ from typing import Optional
 from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator
 
+from backend.core.categories import validate_transaction_category_strict
+
 
 def _validate_safe_http_url(v: Optional[str]) -> Optional[str]:
     if v is None:
@@ -29,6 +31,11 @@ class TransactionCreate(BaseModel):
     note: Optional[str] = None
     bill_link: Optional[str] = None
 
+    @field_validator("category")
+    @classmethod
+    def check_category(cls, v: str) -> str:
+        return validate_transaction_category_strict(v)
+
     @field_validator("bill_link")
     @classmethod
     def check_bill_link(cls, v: Optional[str]) -> Optional[str]:
@@ -44,10 +51,18 @@ class TransactionUpdate(BaseModel):
     date: Optional[str] = None
     bill_link: Optional[str] = None
 
+    @field_validator("category")
+    @classmethod
+    def check_category(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return validate_transaction_category_strict(v)
+
     @field_validator("bill_link")
     @classmethod
     def check_bill_link(cls, v: Optional[str]) -> Optional[str]:
         return _validate_safe_http_url(v)
+
 
 class ApprovalRequest(BaseModel):
     category: Optional[str] = None
@@ -55,13 +70,40 @@ class ApprovalRequest(BaseModel):
     final_amount: Optional[float] = None
     description: Optional[str] = None
 
+    @field_validator("category")
+    @classmethod
+    def check_category(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        return validate_transaction_category_strict(v)
+
+
 class RejectRequest(BaseModel):
     reason: Optional[str] = "Not a spend / Ignored in UI"
+
 
 class BudgetSetRequest(BaseModel):
     month_key: str = Field(pattern=r"^\d{4}-\d{2}$", description="Month in YYYY-MM format")
     category: str
     amount_limit: float = Field(ge=0, description="Budget limit in INR")
+
+    @field_validator("category")
+    @classmethod
+    def check_category(cls, v: str) -> str:
+        return validate_transaction_category_strict(v)
+
+
+class CategoryRuleRequest(BaseModel):
+    keyword_or_vpa: str = Field(min_length=1)
+    default_category: str = Field(default="Misc")
+    auto_ignore: bool = False
+    enabled: bool = True
+
+    @field_validator("default_category")
+    @classmethod
+    def check_category(cls, v: str) -> str:
+        return validate_transaction_category_strict(v)
+
 
 class SettingUpdateRequest(BaseModel):
     currency: Optional[str] = None

@@ -34,8 +34,9 @@ from analytics.merchant_normalizer import (
     build_sql_merchant_filter,
     matches_merchant
 )
+from backend.core.categories import TRANSACTION_CATEGORIES, MICRO_CATEGORIES
 
-ALLOWED_TABLES = {"transactions", "bill_items", "category_rules"}
+ALLOWED_TABLES = {"transactions", "bill_items", "category_rules", "products", "product_aliases", "receipts"}
 FORBIDDEN_KEYWORDS = [
     r"\binsert\b", r"\bupdate\b", r"\bdelete\b", r"\bdrop\b",
     r"\balter\b", r"\btruncate\b", r"\bcreate\b", r"\battach\b",
@@ -87,7 +88,7 @@ Columns:
 - final_amount REAL (The actual approved expense amount in INR)
 - merchant TEXT (Payee / shop name, e.g. 'Blinkit', 'BLINKIT', 'Swiggy', 'Amazon', 'Zepto')
 - bill_amount REAL
-- category TEXT ('Food', 'Groceries', 'Travel', 'Utilities', 'Shopping', 'Health', 'Entertainment', 'Bills & Subscriptions', 'Personal / Family', 'Misc')
+- category TEXT ({', '.join(repr(c) for c in TRANSACTION_CATEGORIES)})
 - description TEXT (1-line description of spend)
 - is_spend INTEGER (1 for spend, 0 for transfer/credit card payment)
 - status TEXT ('APPROVED', 'PENDING_APPROVAL', 'WAITING_INPUT', 'IGNORED')
@@ -97,11 +98,28 @@ Table 2: bill_items (Line items from receipts)
 Columns:
 - item_id TEXT PRIMARY KEY
 - txn_id TEXT (foreign key to transactions.txn_id)
-- item_name TEXT (e.g. 'Amul Taaza Milk 500ml', 'Carrot 500g')
-- micro_category TEXT ('Dairy', 'Fruits & Veg', 'Snacks', 'Pantry', 'Bakery', 'Fees')
+- item_name TEXT (e.g. 'Milk', 'Amul Taaza Milk 500ml', 'Carrot 500g')
+- original_description TEXT (raw description printed on receipt)
+- normalized_name TEXT (normalized product name e.g. 'Milk', 'Eggs', 'Chicken', 'Rice')
+- product_id TEXT (foreign key to products.product_id)
+- brand TEXT (optional brand e.g. 'Amul', 'Aashirvaad')
+- variant TEXT (optional variant e.g. 'Toned', 'Full Cream', 'Brown', 'Basmati')
+- micro_category TEXT ({', '.join(repr(m) for m in MICRO_CATEGORIES)})
 - quantity REAL
-- unit TEXT ('kg', 'g', 'L', 'pcs', 'pack')
+- unit TEXT ('kg', 'g', 'L', 'ml', 'pcs', 'pack')
+- normalized_quantity REAL (standardized in base unit: L, kg, pcs, pack)
+- normalized_unit TEXT ('L', 'kg', 'pcs', 'pack')
+- unit_price REAL
 - line_price REAL (price in INR for this line item)
+- item_type TEXT ('PRODUCT', 'FEE', 'TAX', 'DISCOUNT', 'ADJUSTMENT')
+
+Table 3: products (Product Master)
+Columns:
+- product_id TEXT PRIMARY KEY
+- canonical_name TEXT
+- variant TEXT
+- micro_category TEXT
+- default_unit TEXT
 
 CRITICAL RULES FOR SQL GENERATION:
 1. ONLY return a valid SQLite SELECT query. Do NOT include markdown code blocks, explanations, or comments.

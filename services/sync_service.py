@@ -19,7 +19,13 @@ from config import (
 from database.connection import get_db_connection
 from database.repositories.transaction_repository import TransactionRepository
 from database.repositories.audit_repository import AuditRepository
-from services.google_sheets_service import GoogleSheetsService, INBOX_HEADERS, APPROVED_HEADERS
+from services.google_sheets_service import (
+    GoogleSheetsService,
+    INBOX_HEADERS,
+    APPROVED_HEADERS,
+    RECEIPT_ITEMS_HEADERS,
+    PRODUCT_SUMMARY_HEADERS,
+)
 
 def parse_iso(ts_str: Optional[str]) -> Optional[datetime]:
     if not ts_str:
@@ -294,6 +300,120 @@ class SyncService:
             "items_needing_ai_count": len(items_needing_ai),
             "items_needing_ai": items_needing_ai
         }
+
+    def sync_receipt_items_to_sheet(self, wb: gspread.Spreadsheet, txn_id: Optional[str] = None) -> int:
+        """
+        Idempotently exports approved receipt line items to the 'Receipt Items' tab
+        without duplicating transaction totals in the 'Approved' tab.
+        """
+        ws = self.sheets_svc.get_receipt_items_sheet(wb)
+        existing_vals = ws.get_all_values()
+        if not existing_vals:
+            ws.append_row(RECEIPT_ITEMS_HEADERS)
+            existing_ids = set()
+        else:
+            existing_ids = {str(r[0]).strip() for r in existing_vals[1:] if r and r[0]}
+
+        cur = self.conn.cursor()
+        query = """
+            SELECT
+                bi.item_id, bi.txn_id,
+                COALESCE(t.transaction_date, SUBSTR(t.sms_timestamp, 1, 10), '') AS txn_date,
+                COALESCE(t.merchant, 'Unknown') AS merchant,
+                COALESCE(t.category, 'Misc') AS txn_category,
+                COALESCE(bi.original_description, bi.item_name) AS original_description,
+                COALESCE(bi.normalized_name, bi.item_name) AS normalized_name,
+                COALESCE(bi.brand, '') AS brand,
+                COALESCE(bi.variant, '') AS variant,
+                COALESCE(bi.micro_category, 'Misc') AS micro_category,
+                COALESCE(bi.quantity, 1.0) AS quantity,
+                COALESCE(bi.unit, 'pcs') AS unit,
+                COALESCE(bi.unit_price, bi.line_price) AS unit_price,
+                bi.line_price,
+                COALESCE(bi.item_type, 'PRODUCT') AS item_type,
+                COALESCE(bi.verified_by_user, 0) AS verified
+            FROM bill_items bi
+            JOIN transactions t ON bi.txn_id = t.txn_id
+            WHERE t.status = 'APPROVED' AND t.is_spend = 1
+        """
+        params: List[Any] = []
+        if txn_id:
+            query += " AND bi.txn_id = ?"
+            params.append(txn_id)
+        query += " ORDER BY txn_date DESC, bi.item_id ASC"
+
+        cur.execute(query, params)
+        rows = [dict(r) for r in cur.fetchall()]
+        appended = 0
+        for r in rows:
+            if r["item_id"] in existing_ids:
+                continue
+            ws.append_row([
+                r["item_id"],
+                r["txn_id"],
+                r["txn_date"],
+                r["merchant"],
+                r["txn_category"],
+                r["original_description"],
+                r["normalized_name"],
+                r["brand"],
+                r["variant"],
+                r["micro_category"],
+                r["quantity"],
+                r["unit"],
+                r["unit_price"],
+                r["line_price"],
+                r["item_type"],
+                "TRUE" if r["verified"] else "FALSE",
+            ])
+            existing_ids.add(r["item_id"])
+            appended += 1
+        return appended
+
+    def sync_product_summary_to_sheet(self, wb: gspread.Spreadsheet) -> int:
+        """Refreshes the 'Product Summary' tab with aggregated product spending from SQLite."""
+        ws = self.sheets_svc.get_product_summary_sheet(wb)
+        cur = self.conn.cursor()
+        cur.execute("""
+            SELECT
+                COALESCE(bi.product_id, bi.item_name) AS product_id,
+                COALESCE(p.canonical_name, bi.normalized_name, bi.item_name) AS product_name,
+                COALESCE(p.variant, bi.variant, '') AS variant,
+                COALESCE(p.brand, bi.brand, '') AS brand,
+                COALESCE(p.micro_category, bi.micro_category, 'Misc') AS micro_category,
+                COALESCE(p.default_unit, bi.normalized_unit, bi.unit, 'pcs') AS default_unit,
+                ROUND(SUM(COALESCE(bi.normalized_quantity, bi.quantity, 1.0)), 3) AS total_quantity,
+                ROUND(SUM(bi.line_price), 2) AS total_spent,
+                COUNT(*) AS purchase_count,
+                ROUND(AVG(bi.line_price), 2) AS avg_purchase_price,
+                MAX(COALESCE(t.transaction_date, SUBSTR(t.sms_timestamp, 1, 10), '')) AS last_purchased_at
+            FROM bill_items bi
+            JOIN transactions t ON bi.txn_id = t.txn_id
+            LEFT JOIN products p ON bi.product_id = p.product_id
+            WHERE t.status = 'APPROVED' AND t.is_spend = 1 AND COALESCE(bi.item_type, 'PRODUCT') = 'PRODUCT'
+            GROUP BY COALESCE(bi.product_id, LOWER(COALESCE(bi.normalized_name, bi.item_name)))
+            ORDER BY total_spent DESC
+        """)
+        rows = [dict(r) for r in cur.fetchall()]
+        ws.clear()
+        payload = [PRODUCT_SUMMARY_HEADERS] + [
+            [
+                r["product_id"],
+                r["product_name"],
+                r["variant"],
+                r["brand"],
+                r["micro_category"],
+                r["default_unit"],
+                r["total_quantity"],
+                r["total_spent"],
+                r["purchase_count"],
+                r["avg_purchase_price"],
+                r["last_purchased_at"],
+            ]
+            for r in rows
+        ]
+        ws.update(range_name="A1", values=payload)
+        return len(rows)
 
     def close(self):
         """Closes underlying SQLite connection."""

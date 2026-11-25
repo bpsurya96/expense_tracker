@@ -9,6 +9,7 @@ from typing import Dict, Any, Optional
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 
+from backend.core.categories import validate_transaction_category_strict
 from backend.models.models import Transaction
 from backend.repositories.budget_repository import BudgetRepository
 
@@ -122,7 +123,8 @@ class BudgetService:
         }
 
     def set_budget(self, month_key: str, category: str, amount_limit: float) -> Dict[str, Any]:
-        budget = self.budget_repo.upsert_budget(month_key, category, amount_limit)
+        validated_category = validate_transaction_category_strict(category)
+        budget = self.budget_repo.upsert_budget(month_key, validated_category, amount_limit)
         return {
             "id": budget.id,
             "month_key": budget.month_key,

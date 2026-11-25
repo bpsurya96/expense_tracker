@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Plus, Wallet, SlidersHorizontal } from 'lucide-react';
 import { api } from '../../lib/api';
+import { DEFAULT_TRANSACTION_CATEGORIES } from '../../lib/categories';
 import { formatCurrency, formatMonthLabel, friendlyErrorMessage } from '../../lib/format';
 import { BudgetOverview } from '../../types';
 import {
@@ -20,22 +21,14 @@ import {
 interface BudgetsScreenProps {
   currentMonth: string;
   currency: string;
+  categories?: string[];
 }
 
-const BUDGET_CATEGORIES = [
-  'Groceries',
-  'Food',
-  'Travel',
-  'Utilities',
-  'Shopping',
-  'Health',
-  'Entertainment',
-  'Bills & Subscriptions',
-  'Personal / Family',
-  'Misc',
-];
-
-export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ currentMonth, currency }) => {
+export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({
+  currentMonth,
+  currency,
+  categories = DEFAULT_TRANSACTION_CATEGORIES,
+}) => {
   const { showToast } = useToast();
   const [overview, setOverview] = useState<BudgetOverview | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
@@ -291,7 +284,7 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ currentMonth, curr
             value={targetCategory}
             onChange={(e) => setTargetCategory(e.target.value)}
           >
-            {BUDGET_CATEGORIES.map((c) => (
+            {categories.map((c) => (
               <option key={c} value={c}>
                 {c}
               </option>

@@ -9,6 +9,7 @@ import {
   Ban,
 } from 'lucide-react';
 import { api } from '../../lib/api';
+import { DEFAULT_TRANSACTION_CATEGORIES } from '../../lib/categories';
 import { formatCurrency, formatDate, friendlyErrorMessage } from '../../lib/format';
 import { InboxItem } from '../../types';
 import {
@@ -24,22 +25,10 @@ import type { BadgeTone } from '../ui';
 
 interface InboxScreenProps {
   currency: string;
+  categories?: string[];
   onInspectReceipt: (txnId: string) => void;
   onRefreshNeeded: () => void;
 }
-
-const CATEGORIES = [
-  'Food',
-  'Groceries',
-  'Travel',
-  'Utilities',
-  'Shopping',
-  'Health',
-  'Entertainment',
-  'Bills & Subscriptions',
-  'Personal / Family',
-  'Misc',
-];
 
 interface DraftEdit {
   merchant: string;
@@ -106,6 +95,7 @@ function getReviewStatusMeta(item: InboxItem): {
 
 export const InboxScreen: React.FC<InboxScreenProps> = ({
   currency,
+  categories = DEFAULT_TRANSACTION_CATEGORIES,
   onInspectReceipt,
   onRefreshNeeded,
 }) => {
@@ -347,7 +337,7 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
                       onChange={(e) => updateDraft(item.txn_id, { category: e.target.value })}
                       className="w-full px-3 py-2 rounded-xl border border-border bg-surface text-xs font-semibold text-ink"
                     >
-                      {CATEGORIES.map((c) => (
+                      {categories.map((c) => (
                         <option key={c} value={c}>
                           {c}
                         </option>

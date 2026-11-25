@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Check } from 'lucide-react';
 import { api } from '../../lib/api';
+import { DEFAULT_TRANSACTION_CATEGORIES } from '../../lib/categories';
 import { friendlyErrorMessage } from '../../lib/format';
 import { TransactionItem } from '../../types';
 import { Modal, Button, Input, Select, useToast } from '../ui';
@@ -8,29 +9,18 @@ import { Modal, Button, Input, Select, useToast } from '../ui';
 interface EditExpenseModalProps {
   isOpen: boolean;
   currency: string;
+  categories?: string[];
   transaction: TransactionItem | null;
   onClose: () => void;
   onUpdated: () => void;
 }
-
-const CATEGORIES = [
-  'Food',
-  'Groceries',
-  'Travel',
-  'Utilities',
-  'Shopping',
-  'Health',
-  'Entertainment',
-  'Bills & Subscriptions',
-  'Personal / Family',
-  'Misc',
-];
 
 const PAYMENT_MODES = ['UPI', 'Card', 'NetBanking', 'Cash'];
 
 export const EditExpenseModal: React.FC<EditExpenseModalProps> = ({
   isOpen,
   currency,
+  categories = DEFAULT_TRANSACTION_CATEGORIES,
   transaction,
   onClose,
   onUpdated,
@@ -46,6 +36,9 @@ export const EditExpenseModal: React.FC<EditExpenseModalProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   if (!isOpen || !transaction) return null;
+
+  const isLegacyCategory = Boolean(category && !categories.includes(category));
+  const categoryChanged = category !== (transaction.category || 'Misc');
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -65,7 +58,7 @@ export const EditExpenseModal: React.FC<EditExpenseModalProps> = ({
       await api.updateTransaction(transaction.txn_id, {
         amount: parsedAmount,
         merchant: merchant.trim(),
-        category,
+        ...(categoryChanged || !isLegacyCategory ? { category } : {}),
         payment_mode: paymentMode,
         date: date || undefined,
         description: description.trim() || undefined,
@@ -121,7 +114,12 @@ export const EditExpenseModal: React.FC<EditExpenseModalProps> = ({
             value={category}
             onChange={(e) => setCategory(e.target.value)}
           >
-            {CATEGORIES.map((cat) => (
+            {isLegacyCategory && (
+              <option value={category} disabled>
+                {category} (Legacy)
+              </option>
+            )}
+            {categories.map((cat) => (
               <option key={cat} value={cat}>
                 {cat}
               </option>

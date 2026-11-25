@@ -11,17 +11,15 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from backend.core.config import settings
+from backend.core.categories import get_transaction_categories, get_micro_categories
 from backend.core.database import get_db
-from backend.models.models import AppSetting
-from backend.api.schemas.schemas import SettingUpdateRequest
+from backend.models.models import AppSetting, CategoryRule
+from backend.api.schemas.schemas import SettingUpdateRequest, CategoryRuleRequest
 
 router = APIRouter(prefix="/settings", tags=["Settings"])
 
-STANDARD_CATEGORIES = [
-    "Food", "Groceries", "Travel", "Utilities", "Shopping",
-    "Health", "Entertainment", "Bills & Subscriptions",
-    "Personal / Family", "Misc"
-]
+STANDARD_CATEGORIES = get_transaction_categories()
+STANDARD_MICRO_CATEGORIES = get_micro_categories()
 
 SUPPORTED_CURRENCIES = [
     {"symbol": "₹", "code": "INR", "label": "Indian Rupee (INR)"},
@@ -59,13 +57,79 @@ def _build_settings_response(persisted: Dict[str, str]) -> Dict:
         "supported_currencies": SUPPORTED_CURRENCIES,
         "ollama_model": ollama_model,
         "timezone": "Asia/Kolkata",
-        "categories": STANDARD_CATEGORIES,
+        "categories": get_transaction_categories(),
+        "micro_categories": get_micro_categories(),
         "integrations": {
             "telegram": bool(settings.TELEGRAM_BOT_TOKEN and settings.TELEGRAM_CHAT_ID),
             "google_sheets": bool(settings.SHEET_ID and os.path.exists(settings.SERVICE_ACCOUNT_FILE)),
             "google_drive": bool(settings.BILLS_ROOT_FOLDER_ID and os.path.exists(settings.SERVICE_ACCOUNT_FILE)),
             "macro_droid": bool(settings.APPS_SCRIPT_URL and settings.SMS_SECRET),
             "ollama": bool(settings.OLLAMA_HOST),
+        },
+    }
+
+
+@router.get("/categories")
+def get_categories():
+    """Returns the canonical transaction-level and receipt micro-category lists."""
+    return {
+        "transaction_categories": get_transaction_categories(),
+        "micro_categories": get_micro_categories(),
+    }
+
+
+@router.get("/rules")
+def list_category_rules(db: Session = Depends(get_db)):
+    rules = db.query(CategoryRule).order_by(CategoryRule.keyword_or_vpa.asc()).all()
+    return {
+        "rules": [
+            {
+                "id": r.id,
+                "keyword_or_vpa": r.keyword_or_vpa,
+                "default_category": r.default_category,
+                "auto_ignore": bool(r.auto_ignore),
+                "enabled": bool(r.enabled),
+            }
+            for r in rules
+        ]
+    }
+
+
+@router.post("/rules")
+def upsert_category_rule_endpoint(payload: CategoryRuleRequest, db: Session = Depends(get_db)):
+    now_iso = datetime.now(timezone.utc).isoformat()
+    kw = payload.keyword_or_vpa.strip().lower()
+    if not kw:
+        raise HTTPException(status_code=400, detail="keyword_or_vpa cannot be empty")
+    existing = db.query(CategoryRule).filter(CategoryRule.keyword_or_vpa == kw).first()
+    if existing:
+        existing.default_category = payload.default_category
+        existing.auto_ignore = 1 if payload.auto_ignore else 0
+        existing.enabled = 1 if payload.enabled else 0
+        existing.updated_at = now_iso
+        db.commit()
+        db.refresh(existing)
+        rule = existing
+    else:
+        rule = CategoryRule(
+            keyword_or_vpa=kw,
+            default_category=payload.default_category,
+            auto_ignore=1 if payload.auto_ignore else 0,
+            enabled=1 if payload.enabled else 0,
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        db.add(rule)
+        db.commit()
+        db.refresh(rule)
+    return {
+        "ok": True,
+        "rule": {
+            "id": rule.id,
+            "keyword_or_vpa": rule.keyword_or_vpa,
+            "default_category": rule.default_category,
+            "auto_ignore": bool(rule.auto_ignore),
+            "enabled": bool(rule.enabled),
         },
     }
 

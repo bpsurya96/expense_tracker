@@ -7,49 +7,78 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 
+from backend.core.categories import resolve_ai_micro_category
+
 class BillItemRepository:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
+
+    def _has_extended_columns(self) -> bool:
+        cur = self.conn.cursor()
+        cur.execute("PRAGMA table_info(bill_items);")
+        cols = {row[1] for row in cur.fetchall()}
+        return "normalized_name" in cols
 
     def upsert(self, item: Dict[str, Any]) -> str:
         cur = self.conn.cursor()
         now_iso = datetime.now(timezone.utc).isoformat()
         item_id = item.get("item_id")
         created_at = item.get("created_at") or now_iso
+        micro_cat, _ = resolve_ai_micro_category(item.get("micro_category", "Misc"))
 
-        cur.execute("""
-            INSERT INTO bill_items (item_id, txn_id, item_name, micro_category, quantity, unit, line_price, bill_link, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(item_id) DO UPDATE SET
-                txn_id=excluded.txn_id,
-                item_name=excluded.item_name,
-                micro_category=excluded.micro_category,
-                quantity=excluded.quantity,
-                unit=excluded.unit,
-                line_price=excluded.line_price,
-                bill_link=excluded.bill_link
-        """, (
-            item_id,
-            item["txn_id"],
-            item["item_name"],
-            item.get("micro_category", "Misc"),
-            float(item.get("quantity", 1.0)),
-            item.get("unit", "pcs"),
-            float(item["line_price"]),
-            item.get("bill_link", ""),
-            created_at
-        ))
-        self.conn.commit()
-        return item_id
-
-    def insert_batch(self, items: List[Dict[str, Any]]) -> int:
-        if not items:
-            return 0
-        cur = self.conn.cursor()
-        now_iso = datetime.now(timezone.utc).isoformat()
-        for item in items:
-            item_id = item.get("item_id")
-            created_at = item.get("created_at") or now_iso
+        if self._has_extended_columns():
+            cur.execute("""
+                INSERT INTO bill_items (
+                    item_id, txn_id, item_name, original_description, normalized_name,
+                    product_id, brand, variant, micro_category, quantity, unit,
+                    normalized_quantity, normalized_unit, unit_price, line_price,
+                    item_type, ai_confidence, verified_by_user, bill_link, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(item_id) DO UPDATE SET
+                    txn_id=excluded.txn_id,
+                    item_name=excluded.item_name,
+                    original_description=excluded.original_description,
+                    normalized_name=excluded.normalized_name,
+                    product_id=excluded.product_id,
+                    brand=excluded.brand,
+                    variant=excluded.variant,
+                    micro_category=excluded.micro_category,
+                    quantity=excluded.quantity,
+                    unit=excluded.unit,
+                    normalized_quantity=excluded.normalized_quantity,
+                    normalized_unit=excluded.normalized_unit,
+                    unit_price=excluded.unit_price,
+                    line_price=excluded.line_price,
+                    item_type=excluded.item_type,
+                    ai_confidence=excluded.ai_confidence,
+                    verified_by_user=excluded.verified_by_user,
+                    bill_link=excluded.bill_link,
+                    updated_at=excluded.updated_at
+            """, (
+                item_id,
+                item["txn_id"],
+                item["item_name"],
+                item.get("original_description") or item["item_name"],
+                item.get("normalized_name") or item["item_name"],
+                item.get("product_id"),
+                item.get("brand"),
+                item.get("variant"),
+                micro_cat,
+                float(item.get("quantity", 1.0)),
+                item.get("unit", "pcs"),
+                item.get("normalized_quantity"),
+                item.get("normalized_unit"),
+                item.get("unit_price"),
+                float(item["line_price"]),
+                item.get("item_type", "PRODUCT"),
+                item.get("ai_confidence"),
+                int(item.get("verified_by_user", 0)),
+                item.get("bill_link", ""),
+                created_at,
+                item.get("updated_at") or now_iso,
+            ))
+        else:
             cur.execute("""
                 INSERT INTO bill_items (item_id, txn_id, item_name, micro_category, quantity, unit, line_price, bill_link, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -65,7 +94,7 @@ class BillItemRepository:
                 item_id,
                 item["txn_id"],
                 item["item_name"],
-                item.get("micro_category", "Misc"),
+                micro_cat,
                 float(item.get("quantity", 1.0)),
                 item.get("unit", "pcs"),
                 float(item["line_price"]),
@@ -73,6 +102,13 @@ class BillItemRepository:
                 created_at
             ))
         self.conn.commit()
+        return item_id
+
+    def insert_batch(self, items: List[Dict[str, Any]]) -> int:
+        if not items:
+            return 0
+        for item in items:
+            self.upsert(item)
         return len(items)
 
     def get_by_txn_id(self, txn_id: str) -> List[Dict[str, Any]]:

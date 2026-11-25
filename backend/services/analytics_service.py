@@ -10,6 +10,7 @@ from sqlalchemy import func, desc
 
 from backend.models.models import Transaction, Budget
 from backend.services.backup_service import BackupDomainService
+from backend.services.product_analytics_service import ProductAnalyticsService
 
 
 class AnalyticsService:
@@ -136,6 +137,18 @@ class AnalyticsService:
         except Exception:
             backup_health = None
 
+        # 10. Product & Micro-Category Summary Preview (no double counting)
+        try:
+            prod_analytics = ProductAnalyticsService(self.db).get_analytics(month=month_key)
+            product_summary_preview = {
+                "total_product_spend": prod_analytics["summary"]["total_product_spend"],
+                "distinct_products": prod_analytics["summary"]["distinct_products"],
+                "micro_categories": prod_analytics["micro_categories"][:6],
+                "top_products": prod_analytics["products"][:5],
+            }
+        except Exception:
+            product_summary_preview = None
+
         return {
             "month_key": month_key,
             "total_spent": float(this_month_spent),
@@ -151,4 +164,5 @@ class AnalyticsService:
             "recent_transactions": recent_items,
             "available_months": available_months,
             "data_health": backup_health,
+            "product_overview": product_summary_preview,
         }

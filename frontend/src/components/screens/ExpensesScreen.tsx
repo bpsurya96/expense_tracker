@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../../lib/api';
+import { DEFAULT_TRANSACTION_CATEGORIES } from '../../lib/categories';
 import { formatCurrency, formatDate, friendlyErrorMessage } from '../../lib/format';
 import { TransactionItem } from '../../types';
 import {
@@ -25,37 +26,28 @@ import {
 
 interface ExpensesScreenProps {
   currency: string;
+  categories?: string[];
   currentMonth: string;
   refreshTrigger: number;
   onOpenAddModal: () => void;
+  onOpenReceiptModal: () => void;
   onOpenEditModal: (txn: TransactionItem) => void;
   onInspectReceipt: (txnId: string) => void;
   onMutated: () => void;
 }
 
-const CATEGORIES = [
-  'All Categories',
-  'Groceries',
-  'Food',
-  'Travel',
-  'Utilities',
-  'Shopping',
-  'Health',
-  'Entertainment',
-  'Bills & Subscriptions',
-  'Personal / Family',
-  'Misc',
-];
-
 export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
   currency,
+  categories = DEFAULT_TRANSACTION_CATEGORIES,
   currentMonth,
   refreshTrigger,
   onOpenAddModal,
+  onOpenReceiptModal,
   onOpenEditModal,
   onInspectReceipt,
   onMutated,
 }) => {
+  const categoryOptions = ['All Categories', ...categories];
   const { showToast } = useToast();
   const [transactions, setTransactions] = useState<TransactionItem[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -194,14 +186,24 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
             </div>
           </div>
 
-          <Button
-            variant="primary"
-            size="sm"
-            icon={<Plus className="w-4 h-4" />}
-            onClick={onOpenAddModal}
-          >
-            Add Expense
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              icon={<Receipt className="w-4 h-4" />}
+              onClick={onOpenReceiptModal}
+            >
+              Add / Link Receipt
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              icon={<Plus className="w-4 h-4" />}
+              onClick={onOpenAddModal}
+            >
+              Add Expense
+            </Button>
+          </div>
         </div>
       </Card>
 
@@ -265,7 +267,7 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
             }}
             className="rounded-xl border border-border bg-surface-muted px-3 py-2 text-xs font-semibold text-ink"
           >
-            {CATEGORIES.map((c) => (
+            {categoryOptions.map((c) => (
               <option key={c} value={c}>
                 {c}
               </option>

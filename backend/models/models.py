@@ -38,6 +38,14 @@ class Transaction(Base):
     updated_at = Column(String, nullable=True)
     approved_at = Column(String, nullable=True)
     rejected_at = Column(String, nullable=True)
+    receipt_items_total = Column(Float, nullable=True)
+    receipt_fees_total = Column(Float, nullable=True)
+    receipt_discount_total = Column(Float, nullable=True)
+    receipt_mismatch_amount = Column(Float, nullable=True)
+    receipt_mismatch_flag = Column(Integer, default=0)
+    receipt_id = Column(String, nullable=True, index=True)
+    receipt_number = Column(String, nullable=True)
+    receipt_image_path = Column(Text, nullable=True)
 
     # Relationships
     bill_items = relationship("BillItem", back_populates="transaction", cascade="all, delete-orphan")
@@ -49,14 +57,125 @@ class BillItem(Base):
     item_id = Column(String, primary_key=True, index=True)
     txn_id = Column(String, ForeignKey("transactions.txn_id", ondelete="CASCADE"), nullable=False, index=True)
     item_name = Column(String, nullable=False, index=True)
+    original_description = Column(Text, nullable=True)
+    normalized_name = Column(String, nullable=True, index=True)
+    product_id = Column(String, ForeignKey("products.product_id", ondelete="SET NULL"), nullable=True, index=True)
+    brand = Column(String, nullable=True)
+    variant = Column(String, nullable=True)
     micro_category = Column(String, nullable=True, index=True)
     quantity = Column(Float, default=1.0)
     unit = Column(String, default="pcs")
+    normalized_quantity = Column(Float, nullable=True)
+    normalized_unit = Column(String, nullable=True)
+    unit_price = Column(Float, nullable=True)
+    original_amount = Column(Float, nullable=True)
+    item_discount = Column(Float, default=0.0)
+    item_tax = Column(Float, nullable=True)
     line_price = Column(Float, nullable=False)
+    item_type = Column(String, default="PRODUCT", index=True)
+    ai_confidence = Column(Float, nullable=True)
+    extraction_source = Column(String, default="ai_receipt")
+    uncertain_flag = Column(Integer, default=0)
+    verified_by_user = Column(Integer, default=0)
+    receipt_id = Column(String, nullable=True, index=True)
     bill_link = Column(Text, nullable=True)
     created_at = Column(String, nullable=True)
+    updated_at = Column(String, nullable=True)
 
     transaction = relationship("Transaction", back_populates="bill_items")
+    product = relationship("Product", back_populates="bill_items")
+
+
+class ReceiptRecord(Base):
+    __tablename__ = "receipts"
+
+    receipt_id = Column(String, primary_key=True, index=True)
+    txn_id = Column(String, ForeignKey("transactions.txn_id", ondelete="SET NULL"), nullable=True, index=True)
+    status = Column(String, nullable=False, default="EXTRACTED_PREVIEW")
+    file_paths = Column(Text, nullable=True)
+    original_filename = Column(String, nullable=True)
+    mime_type = Column(String, nullable=True)
+    content_hash = Column(String, nullable=True, index=True)
+    raw_extracted_text = Column(Text, nullable=True)
+    original_ai_json = Column(Text, nullable=True)
+    confirmed_json = Column(Text, nullable=True)
+
+    merchant_name = Column(String, nullable=True)
+    merchant_address = Column(Text, nullable=True)
+    receipt_number = Column(String, nullable=True)
+    invoice_date = Column(String, nullable=True)
+    invoice_time = Column(String, nullable=True)
+    gstin = Column(String, nullable=True)
+    payment_method = Column(String, nullable=True)
+    linked_account_or_card = Column(String, nullable=True)
+    transaction_category = Column(String, nullable=True)
+
+    subtotal = Column(Float, nullable=True)
+    total_discount = Column(Float, nullable=True)
+    taxable_amount = Column(Float, nullable=True)
+    cgst = Column(Float, nullable=True)
+    sgst = Column(Float, nullable=True)
+    igst = Column(Float, nullable=True)
+    other_taxes = Column(Float, nullable=True)
+    tax_inclusive = Column(Integer, nullable=True)
+    delivery_charge = Column(Float, nullable=True)
+    handling_charge = Column(Float, nullable=True)
+    packaging_charge = Column(Float, nullable=True)
+    platform_fee = Column(Float, nullable=True)
+    other_charges = Column(Float, nullable=True)
+    round_off = Column(Float, nullable=True)
+    grand_total = Column(Float, nullable=True)
+    amount_paid = Column(Float, nullable=True)
+    balance_due = Column(Float, nullable=True)
+
+    discount_breakdown_json = Column(Text, nullable=True)
+    item_discounts_total = Column(Float, default=0.0)
+    receipt_discounts_total = Column(Float, default=0.0)
+    computed_expected_total = Column(Float, nullable=True)
+    reconciliation_diff = Column(Float, nullable=True)
+    reconciliation_ok = Column(Integer, default=1)
+    ai_confidence = Column(Float, nullable=True)
+    review_required = Column(Integer, default=0)
+    flags_json = Column(Text, nullable=True)
+    created_at = Column(String, nullable=False)
+    updated_at = Column(String, nullable=False)
+    confirmed_at = Column(String, nullable=True)
+
+
+class Product(Base):
+    __tablename__ = "products"
+
+    product_id = Column(String, primary_key=True, index=True)
+    canonical_name = Column(String, nullable=False, index=True)
+    variant = Column(String, nullable=False, default="")
+    brand = Column(String, nullable=False, default="")
+    micro_category = Column(String, nullable=False, default="Misc", index=True)
+    default_unit = Column(String, nullable=False, default="pcs")
+    needs_review = Column(Integer, default=0)
+    created_at = Column(String, nullable=False)
+    updated_at = Column(String, nullable=False)
+
+    bill_items = relationship("BillItem", back_populates="product")
+    aliases = relationship("ProductAlias", back_populates="product", cascade="all, delete-orphan")
+
+
+class ProductAlias(Base):
+    __tablename__ = "product_aliases"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    alias_text = Column(String, nullable=False)
+    normalized_alias = Column(String, unique=True, nullable=False, index=True)
+    product_id = Column(String, ForeignKey("products.product_id", ondelete="CASCADE"), nullable=False, index=True)
+    brand = Column(String, nullable=True)
+    variant = Column(String, nullable=True)
+    micro_category = Column(String, nullable=True)
+    source = Column(String, default="system")
+    confidence = Column(Float, default=1.0)
+    usage_count = Column(Integer, default=1)
+    created_at = Column(String, nullable=False)
+    updated_at = Column(String, nullable=False)
+
+    product = relationship("Product", back_populates="aliases")
 
 
 class AIExtractionLog(Base):

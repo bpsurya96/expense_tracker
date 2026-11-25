@@ -1,0 +1,573 @@
+"""
+Product Name Normalizer, Unit Standardizer, and Variant-Preserving Classifier
+Normalizes noisy receipt descriptions into clean canonical product names while
+strictly preserving meaningful distinctions (variants) and audit trails.
+"""
+
+import re
+from typing import Dict, Any, Optional, Tuple
+
+from backend.core.categories import resolve_ai_micro_category
+
+# Known brands stripped into the `brand` field when present in receipt descriptions
+KNOWN_BRANDS = [
+    "mother dairy",
+    "country delight",
+    "milky mist",
+    "india gate",
+    "surf excel",
+    "24 mantra",
+    "organic tattva",
+    "id fresh",
+    "amul",
+    "nandini",
+    "aavin",
+    "heritage",
+    "britannia",
+    "parle",
+    "sunfeast",
+    "lay's",
+    "lays",
+    "kurkure",
+    "haldiram's",
+    "haldirams",
+    "haldiram",
+    "bikano",
+    "aashirvaad",
+    "fortune",
+    "saffola",
+    "tata",
+    "daawat",
+    "kohinoor",
+    "licious",
+    "freshtohome",
+    "nestle",
+    "maggi",
+    "kissan",
+    "dettol",
+    "dove",
+    "colgate",
+    "nivea",
+    "cadbury",
+    "oreo",
+    "mtr",
+    "everest",
+    "mdh",
+    "epigamia",
+    "yakult",
+    "itc",
+    "godrej",
+    "patanjali",
+    "dabur",
+    "himalaya",
+    "pepsi",
+    "coca cola",
+    "coke",
+    "sprite",
+    "tropicana",
+    "real",
+]
+
+# Brand sub-line / product-line words stripped only after extracting brand (e.g. Amul Taaza -> Toned Milk)
+_BRAND_SUBLINE_MAP = {
+    "taaza": "toned",
+    "gold": "full cream",
+    "shakti": "standardized",
+}
+
+# Meaningful variant keywords that MUST NEVER be stripped or merged away
+VARIANT_TOKENS = {
+    "full cream": "Full Cream",
+    "double toned": "Double Toned",
+    "toned": "Toned",
+    "skimmed": "Skimmed",
+    "standardized": "Standardized",
+    "a2": "A2",
+    "cow": "Cow",
+    "buffalo": "Buffalo",
+    "soy": "Soy",
+    "almond": "Almond",
+    "oat": "Oat",
+    "brown": "Brown",
+    "country": "Country",
+    "desi": "Country",
+    "organic": "Organic",
+    "free range": "Free Range",
+    "breast": "Breast",
+    "boneless": "Boneless",
+    "whole": "Whole",
+    "drumstick": "Drumstick",
+    "thigh": "Thigh",
+    "wings": "Wings",
+    "keema": "Keema",
+    "mince": "Mince",
+    "curry cut": "Curry Cut",
+    "basmati": "Basmati",
+    "sona masoori": "Sona Masoori",
+    "idli": "Idli",
+    "multigrain": "Multigrain",
+    "whole wheat": "Whole Wheat",
+    "olive": "Olive",
+    "mustard": "Mustard",
+    "coconut": "Coconut",
+    "sunflower": "Sunflower",
+    "groundnut": "Groundnut",
+    "sesame": "Sesame",
+    "unsalted": "Unsalted",
+    "salted": "Salted",
+    "green": "Green",
+    "dark": "Dark",
+}
+
+# Abbreviation / synonym normalization on individual tokens
+_TOKEN_SYNONYMS = {
+    "chkn": "chicken",
+    "chk": "chicken",
+    "tom": "tomato",
+    "tomatoes": "tomato",
+    "onions": "onion",
+    "potatoes": "potato",
+    "apples": "apple",
+    "bananas": "banana",
+    "oranges": "orange",
+    "carrots": "carrot",
+    "egg": "eggs",
+    "dahi": "curd",
+    "atta": "wheat flour",
+    "biscuit": "biscuits",
+    "chip": "chips",
+    "prawns": "prawns",
+    "prawn": "prawns",
+    "shrimp": "prawns",
+    "mutton": "mutton",
+    "goat": "mutton",
+    "mtn": "mutton",
+    "chilli": "chilli",
+    "mirchi": "chilli",
+}
+
+# Multi-word canonical product mappings (checked on lowered cleaned name)
+_CANONICAL_PRODUCT_PHRASES = {
+    "potato chips": "Potato Chips",
+    "wheat flour": "Wheat Flour",
+    "whole wheat flour": "Whole Wheat Flour",
+    "cooking oil": "Cooking Oil",
+    "olive oil": "Olive Oil",
+    "mustard oil": "Mustard Oil",
+    "sunflower oil": "Sunflower Oil",
+    "coconut oil": "Coconut Oil",
+    "groundnut oil": "Groundnut Oil",
+    "full cream milk": "Full Cream Milk",
+    "double toned milk": "Double Toned Milk",
+    "toned milk": "Toned Milk",
+    "skimmed milk": "Skimmed Milk",
+    "cow milk": "Cow Milk",
+    "buffalo milk": "Buffalo Milk",
+    "almond milk": "Almond Milk",
+    "soy milk": "Soy Milk",
+    "brown eggs": "Brown Eggs",
+    "country eggs": "Country Eggs",
+    "chicken breast": "Chicken Breast",
+    "boneless chicken": "Boneless Chicken",
+    "whole chicken": "Whole Chicken",
+    "chicken drumstick": "Chicken Drumstick",
+    "basmati rice": "Basmati Rice",
+    "brown rice": "Brown Rice",
+    "sona masoori rice": "Sona Masoori Rice",
+    "brown bread": "Brown Bread",
+    "multigrain bread": "Multigrain Bread",
+    "whole wheat bread": "Whole Wheat Bread",
+    "peanut butter": "Peanut Butter",
+    "green tea": "Green Tea",
+    "brown sugar": "Brown Sugar",
+}
+
+# Generic packaging / marketing noise words (only stripped if NOT a variant)
+_NOISE_WORDS = {
+    "fresh",
+    "farm",
+    "pure",
+    "premium",
+    "classic",
+    "natural",
+    "select",
+    "choice",
+    "best",
+    "quality",
+    "pack",
+    "pouch",
+    "tetra",
+    "tetrapack",
+    "carton",
+    "bottle",
+    "jar",
+    "tin",
+    "poly",
+    "box",
+    "cup",
+    "tub",
+    "combo",
+    "offer",
+    "super",
+}
+
+_UNIT_MAP = {
+    "l": "L",
+    "lt": "L",
+    "ltr": "L",
+    "ltrs": "L",
+    "litre": "L",
+    "litres": "L",
+    "liter": "L",
+    "liters": "L",
+    "ml": "ml",
+    "millilitre": "ml",
+    "millilitres": "ml",
+    "milliliter": "ml",
+    "kg": "kg",
+    "kgs": "kg",
+    "kilogram": "kg",
+    "kilograms": "kg",
+    "g": "g",
+    "gm": "g",
+    "gms": "g",
+    "gram": "g",
+    "grams": "g",
+    "pc": "pcs",
+    "pcs": "pcs",
+    "piece": "pcs",
+    "pieces": "pcs",
+    "no": "pcs",
+    "nos": "pcs",
+    "unit": "pcs",
+    "units": "pcs",
+    "ea": "pcs",
+    "each": "pcs",
+    "pack": "pack",
+    "packs": "pack",
+    "pkt": "pack",
+    "pkts": "pack",
+    "dozen": "dozen",
+    "dz": "dozen",
+}
+
+_QTY_UNIT_RE = re.compile(
+    r"(?<!\w)(\d+(?:\.\d+)?)\s*(ltrs?|litres?|liters?|lt|l|ml|kgs?|gms?|grams?|g|pcs?|pieces?|nos?|pack|packs|pkts?|dozen|dz)(?!\w)",
+    re.IGNORECASE,
+)
+
+# Product keyword -> micro-category fallback table
+_PRODUCT_MICRO_CATEGORY_HINTS = {
+    "milk": "Dairy",
+    "curd": "Dairy",
+    "butter": "Dairy",
+    "cheese": "Dairy",
+    "eggs": "Dairy",
+    "paneer": "Dairy",
+    "ghee": "Dairy",
+    "yogurt": "Dairy",
+    "lassi": "Dairy",
+    "buttermilk": "Dairy",
+    "cream": "Dairy",
+    "chicken": "Meat & Seafood",
+    "mutton": "Meat & Seafood",
+    "fish": "Meat & Seafood",
+    "prawns": "Meat & Seafood",
+    "crab": "Meat & Seafood",
+    "lamb": "Meat & Seafood",
+    "rice": "Pantry",
+    "wheat flour": "Pantry",
+    "flour": "Pantry",
+    "cooking oil": "Pantry",
+    "olive oil": "Pantry",
+    "mustard oil": "Pantry",
+    "sunflower oil": "Pantry",
+    "coconut oil": "Pantry",
+    "oil": "Pantry",
+    "sugar": "Pantry",
+    "salt": "Pantry",
+    "dal": "Pantry",
+    "masala": "Pantry",
+    "spice": "Pantry",
+    "tea": "Pantry",
+    "coffee": "Pantry",
+    "pasta": "Pantry",
+    "noodles": "Pantry",
+    "oats": "Pantry",
+    "tomato": "Fruits & Veg",
+    "onion": "Fruits & Veg",
+    "potato": "Fruits & Veg",
+    "apple": "Fruits & Veg",
+    "banana": "Fruits & Veg",
+    "orange": "Fruits & Veg",
+    "mango": "Fruits & Veg",
+    "carrot": "Fruits & Veg",
+    "spinach": "Fruits & Veg",
+    "coriander": "Fruits & Veg",
+    "cucumber": "Fruits & Veg",
+    "capsicum": "Fruits & Veg",
+    "lemon": "Fruits & Veg",
+    "garlic": "Fruits & Veg",
+    "ginger": "Fruits & Veg",
+    "potato chips": "Snacks",
+    "chips": "Snacks",
+    "biscuits": "Snacks",
+    "cookies": "Snacks",
+    "namkeen": "Snacks",
+    "chocolate": "Snacks",
+    "popcorn": "Snacks",
+    "nuts": "Snacks",
+    "bread": "Bakery",
+    "bun": "Bakery",
+    "cake": "Bakery",
+    "croissant": "Bakery",
+    "muffin": "Bakery",
+    "pav": "Bakery",
+    "soap": "Personal Care",
+    "shampoo": "Personal Care",
+    "toothpaste": "Personal Care",
+    "toothbrush": "Personal Care",
+    "face wash": "Personal Care",
+    "deodorant": "Personal Care",
+    "lotion": "Personal Care",
+    "sanitizer": "Personal Care",
+}
+
+_FEE_KEYWORDS = (
+    "delivery fee",
+    "delivery charge",
+    "handling fee",
+    "handling charge",
+    "convenience fee",
+    "platform fee",
+    "packaging fee",
+    "packaging charge",
+    "small cart fee",
+    "surge fee",
+    "rain fee",
+    "service charge",
+    "bag fee",
+    "carry bag",
+)
+_TAX_KEYWORDS = ("gst", "cgst", "sgst", "igst", "vat", "tax", "cess")
+_DISCOUNT_KEYWORDS = ("discount", "coupon", "promo", "cashback", "savings", "off ")
+_ADJUSTMENT_KEYWORDS = ("round off", "rounding", "tip", "adjustment")
+
+
+def clean_alias_key(text: Optional[str]) -> str:
+    """Normalized lower-case alias key preserving exact words & numbers for lookup."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"\s+", " ", str(text).strip().lower())
+    return cleaned
+
+
+def normalize_unit(unit: Optional[str]) -> str:
+    """Canonicalize unit string (L, ml, kg, g, pcs, pack, dozen)."""
+    if not unit or not str(unit).strip():
+        return "pcs"
+    low = str(unit).strip().lower()
+    return _UNIT_MAP.get(low, low)
+
+
+def to_base_quantity_and_unit(quantity: float, unit: str) -> Tuple[float, str]:
+    """Convert comparable quantities to base unit (L, kg, pcs, pack)."""
+    u = normalize_unit(unit)
+    q = float(quantity or 0.0)
+    if u == "ml":
+        return round(q / 1000.0, 4), "L"
+    if u == "g":
+        return round(q / 1000.0, 4), "kg"
+    if u == "dozen":
+        return round(q * 12.0, 4), "pcs"
+    return round(q, 4), u
+
+
+def detect_item_type(description: str, line_price: float = 0.0) -> str:
+    """Classify a receipt line as PRODUCT, FEE, TAX, DISCOUNT, or ADJUSTMENT."""
+    low = f" {description.lower()} "
+    if line_price < 0 or any(k in low for k in _DISCOUNT_KEYWORDS):
+        return "DISCOUNT"
+    if any(k in low for k in _TAX_KEYWORDS):
+        return "TAX"
+    if any(k in low for k in _FEE_KEYWORDS):
+        return "FEE"
+    if any(k in low for k in _ADJUSTMENT_KEYWORDS):
+        return "ADJUSTMENT"
+    return "PRODUCT"
+
+
+def _extract_brand(text_lower: str, explicit_brand: Optional[str] = None) -> Tuple[str, str]:
+    """Extract brand if present and return (brand, text_without_brand)."""
+    if explicit_brand and explicit_brand.strip():
+        b_clean = explicit_brand.strip()
+        pattern = re.compile(rf"\b{re.escape(b_clean.lower())}\b", re.IGNORECASE)
+        remaining = pattern.sub(" ", text_lower).strip()
+        return b_clean, re.sub(r"\s+", " ", remaining)
+
+    for b in sorted(KNOWN_BRANDS, key=lambda x: -len(x)):
+        pattern = re.compile(rf"(?<!\w){re.escape(b)}(?!\w)", re.IGNORECASE)
+        if pattern.search(text_lower):
+            remaining = pattern.sub(" ", text_lower).strip()
+            pretty_brand = "Lay's" if b in ("lay's", "lays") else "Haldiram's" if "haldiram" in b else b.title()
+            return pretty_brand, re.sub(r"\s+", " ", remaining)
+    return "", text_lower
+
+
+def _extract_embedded_qty_unit(text: str) -> Tuple[Optional[float], Optional[str], str]:
+    """Extract embedded quantity and unit from a product description."""
+    match = _QTY_UNIT_RE.search(text)
+    if not match:
+        return None, None, text
+    qty_val = float(match.group(1))
+    unit_val = normalize_unit(match.group(2))
+    stripped = (text[: match.start()] + " " + text[match.end() :]).strip()
+    stripped = re.sub(r"\s+", " ", stripped)
+    return qty_val, unit_val, stripped
+
+
+def infer_micro_category(product_name: str, item_type: str = "PRODUCT", ai_micro_category: Optional[str] = None) -> str:
+    """Resolve canonical micro-category using AI suggestion + product keyword hints."""
+    if item_type in ("FEE", "TAX", "DISCOUNT", "ADJUSTMENT"):
+        return "Fees"
+
+    resolved, fell_back = resolve_ai_micro_category(ai_micro_category)
+    if not fell_back and resolved != "Misc":
+        return resolved
+
+    low = product_name.lower()
+    # Check longest hint phrase first
+    for phrase in sorted(_PRODUCT_MICRO_CATEGORY_HINTS.keys(), key=lambda x: -len(x)):
+        if re.search(rf"\b{re.escape(phrase)}\b", low):
+            return _PRODUCT_MICRO_CATEGORY_HINTS[phrase]
+    return resolved
+
+
+def normalize_product_item(
+    raw_description: str,
+    ai_micro_category: Optional[str] = None,
+    quantity: Optional[float] = None,
+    unit: Optional[str] = None,
+    line_price: float = 0.0,
+    unit_price: Optional[float] = None,
+    explicit_brand: Optional[str] = None,
+    explicit_variant: Optional[str] = None,
+    explicit_item_type: Optional[str] = None,
+    ai_normalized_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Normalize a raw receipt line item into structured product & quantity fields
+    while preserving the original receipt description and meaningful variants.
+    """
+    original = str(raw_description or "").strip() or "Item"
+    item_type = explicit_item_type or detect_item_type(original, line_price)
+
+    # 1. Quantity & unit extraction / normalization
+    emb_qty, emb_unit, without_qty = _extract_embedded_qty_unit(original)
+    raw_unit = normalize_unit(unit) if unit and str(unit).strip() else None
+    final_qty = float(quantity) if quantity is not None and float(quantity) > 0 else None
+
+    if emb_qty is not None and emb_unit is not None:
+        # If caller left defaults (1.0 / pcs) while description explicitly states e.g. '500ML' or '12 PCS'
+        if final_qty is None or (final_qty == 1.0 and (raw_unit is None or raw_unit == "pcs")):
+            final_qty = emb_qty
+            final_unit = emb_unit
+        else:
+            final_unit = raw_unit or emb_unit
+    else:
+        final_qty = final_qty if final_qty is not None else 1.0
+        final_unit = raw_unit or "pcs"
+
+    norm_qty, norm_unit = to_base_quantity_and_unit(final_qty, final_unit)
+
+    # 2. Fees / Taxes / Discounts keep clean descriptive names
+    if item_type != "PRODUCT":
+        clean_fee_name = re.sub(r"\s+", " ", original).strip()
+        micro = "Fees"
+        calc_unit_price = round(float(unit_price), 2) if unit_price is not None else round(float(line_price) / final_qty, 2)
+        return {
+            "original_description": original,
+            "normalized_name": clean_fee_name,
+            "brand": "",
+            "variant": "",
+            "micro_category": micro,
+            "quantity": final_qty,
+            "unit": final_unit,
+            "normalized_quantity": norm_qty,
+            "normalized_unit": norm_unit,
+            "unit_price": calc_unit_price,
+            "line_price": round(float(line_price), 2),
+            "item_type": item_type,
+        }
+
+    # 3. Clean product name while preserving variants and extracting brand
+    candidate = re.sub(r"[^\w\s'&/-]", " ", without_qty.lower())
+    candidate = re.sub(r"\s+", " ", candidate).strip()
+
+    brand, after_brand = _extract_brand(candidate, explicit_brand=explicit_brand)
+
+    # Replace brand sublines like "taaza" -> "toned"
+    tokens = after_brand.split()
+    mapped_tokens = []
+    for tok in tokens:
+        if tok in _BRAND_SUBLINE_MAP:
+            mapped_tokens.extend(_BRAND_SUBLINE_MAP[tok].split())
+        elif tok in _TOKEN_SYNONYMS:
+            mapped_tokens.extend(_TOKEN_SYNONYMS[tok].split())
+        else:
+            mapped_tokens.append(tok)
+
+    # Remove generic noise words ONLY (never remove variant tokens)
+    filtered_tokens = [t for t in mapped_tokens if t not in _NOISE_WORDS]
+    if not filtered_tokens:
+        filtered_tokens = mapped_tokens or original.lower().split()
+
+    # Check variant tokens (ordered longest first)
+    joined = " ".join(filtered_tokens)
+    detected_variant = explicit_variant.strip() if explicit_variant and explicit_variant.strip() else ""
+    if not detected_variant:
+        for v_phrase, v_label in sorted(VARIANT_TOKENS.items(), key=lambda x: -len(x[0])):
+            if re.search(rf"(?<!\w){re.escape(v_phrase)}(?!\w)", joined):
+                detected_variant = v_label
+                break
+
+    # Match canonical multi-word product phrase or title-case cleanly
+    canonical_name = ""
+    for phrase, canon_label in sorted(_CANONICAL_PRODUCT_PHRASES.items(), key=lambda x: -len(x[0])):
+        if re.search(rf"(?<!\w){re.escape(phrase)}(?!\w)", joined):
+            canonical_name = canon_label
+            break
+
+    if not canonical_name:
+        if ai_normalized_name and ai_normalized_name.strip():
+            # Strip any embedded size/unit from AI suggestion too
+            _, _, ai_no_qty = _extract_embedded_qty_unit(ai_normalized_name.strip())
+            canonical_name = re.sub(r"\s+", " ", ai_no_qty).strip().title()
+        else:
+            canonical_name = " ".join(filtered_tokens).strip().title()
+
+    if not canonical_name:
+        canonical_name = original.title()
+
+    micro_category = infer_micro_category(canonical_name, item_type=item_type, ai_micro_category=ai_micro_category)
+
+    calc_unit_price = (
+        round(float(unit_price), 2)
+        if unit_price is not None and float(unit_price) >= 0
+        else round(float(line_price) / final_qty, 2) if final_qty > 0 else round(float(line_price), 2)
+    )
+
+    return {
+        "original_description": original,
+        "normalized_name": canonical_name,
+        "brand": brand,
+        "variant": detected_variant,
+        "micro_category": micro_category,
+        "quantity": final_qty,
+        "unit": final_unit,
+        "normalized_quantity": norm_qty,
+        "normalized_unit": norm_unit,
+        "unit_price": calc_unit_price,
+        "line_price": round(float(line_price), 2),
+        "item_type": item_type,
+    }

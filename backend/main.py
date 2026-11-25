@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.core.config import settings
+from backend.core.categories import get_transaction_categories, get_micro_categories
 from backend.core.database import initialize_database
 
 # API Routers
@@ -29,6 +30,8 @@ from backend.api.v1.backup import router as backup_router
 from backend.api.v1.settings import router as settings_router
 from backend.api.v1.ai import router as ai_router
 from backend.api.v1.database import router as database_router
+from backend.api.v1.products import router as products_router
+from backend.api.v1.receipts import router as receipts_router
 
 # Safely initialize tables and run non-destructive migrations
 initialize_database()
@@ -86,6 +89,16 @@ app.include_router(backup_router, prefix="/api/v1")
 app.include_router(settings_router, prefix="/api/v1")
 app.include_router(ai_router, prefix="/api/v1")
 app.include_router(database_router, prefix="/api/v1")
+app.include_router(products_router, prefix="/api/v1")
+app.include_router(receipts_router, prefix="/api/v1")
+
+@app.get("/api/v1/categories", tags=["Settings"])
+def list_canonical_categories():
+    return {
+        "transaction_categories": get_transaction_categories(),
+        "micro_categories": get_micro_categories(),
+    }
+
 
 @app.get("/api/health", tags=["Health"])
 @app.get("/api/v1/health", tags=["Health"])

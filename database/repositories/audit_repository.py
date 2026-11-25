@@ -7,6 +7,11 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 
+from backend.core.categories import (
+    validate_transaction_category_strict,
+    is_non_spend_category_marker,
+)
+
 class AuditRepository:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
@@ -77,6 +82,10 @@ class AuditRepository:
         cur = self.conn.cursor()
         now_iso = datetime.now(timezone.utc).isoformat()
         kw = keyword_or_vpa.strip().lower()
+        if auto_ignore and is_non_spend_category_marker(default_category):
+            validated_category = "Misc"
+        else:
+            validated_category = validate_transaction_category_strict(default_category)
         cur.execute("""
             INSERT INTO category_rules (keyword_or_vpa, default_category, auto_ignore, enabled, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?)
@@ -85,7 +94,7 @@ class AuditRepository:
                 auto_ignore=excluded.auto_ignore,
                 enabled=excluded.enabled,
                 updated_at=excluded.updated_at
-        """, (kw, default_category, 1 if auto_ignore else 0, 1 if enabled else 0, now_iso, now_iso))
+        """, (kw, validated_category, 1 if auto_ignore else 0, 1 if enabled else 0, now_iso, now_iso))
         self.conn.commit()
         return cur.lastrowid
 

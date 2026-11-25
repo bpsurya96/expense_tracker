@@ -45,6 +45,7 @@ from database.repositories.audit_repository import AuditRepository
 from services.google_sheets_service import GoogleSheetsService, APPROVED_HEADERS
 from services.sync_service import SyncService, parse_iso
 from backend.ai.supervisor import agent_supervisor
+from backend.core.categories import resolve_ai_transaction_category, resolve_ai_micro_category
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -83,9 +84,10 @@ class SyncWorker:
         for r in rules:
             kw = str(r.get("keyword_or_vpa", "")).strip().lower()
             if kw:
+                resolved_cat, _ = resolve_ai_transaction_category(r.get("default_category", "Misc"))
                 formatted.append({
                     "kw": kw,
-                    "category": r.get("default_category", "Misc"),
+                    "category": resolved_cat,
                     "auto_ignore": bool(r.get("auto_ignore", False)),
                 })
         return formatted
@@ -312,10 +314,13 @@ class SyncWorker:
                         data = ai_res["data"]
                         merchant = data.get("merchant") or "Unknown"
                         bill_total = data.get("bill_total")
-                        category = data.get("category") or "Misc"
+                        category, _ = resolve_ai_transaction_category(data.get("category") or "Misc")
                         summary = data.get("summary") or user_note or raw_sms[:100]
                         is_spend = bool(data.get("is_spend", True))
                         line_items = data.get("items") or []
+                        fees_total = data.get("fees_total")
+                        tax_total = data.get("tax_total")
+                        discount_total = data.get("discount_total")
                         raw_response = str(ai_res)
                     else:
                         merchant = "Unreadable Receipt" if bill_file_id else "Unknown Payee"
@@ -324,6 +329,9 @@ class SyncWorker:
                         summary = user_note or raw_sms[:100] or "Extraction requires manual review"
                         is_spend = True
                         line_items = []
+                        fees_total = None
+                        tax_total = None
+                        discount_total = None
                         raw_response = ai_res.get("error") or "AI Extraction failed"
 
                     ext_repo.log_extraction(
@@ -360,27 +368,7 @@ class SyncWorker:
                     sms_ts = row.get("sms_timestamp", "")
                     self.archive_bill_in_drive(drive, bill_file_id, sms_ts, sms_amount, merchant)
 
-                # Save parsed line items into SQLite
-                if line_items:
-                    bill_drive_url = row.get("bill_drive_url", "")
-                    db_items = []
-                    for itm_i, itm in enumerate(line_items, 1):
-                        db_items.append({
-                            "item_id": f"{txn_id}_i{itm_i}",
-                            "txn_id": txn_id,
-                            "item_name": itm.get("name") or itm.get("item_name") or "Item",
-                            "micro_category": itm.get("category") or itm.get("micro_category") or "Misc",
-                            "quantity": float(itm.get("qty") or itm.get("quantity") or 1.0),
-                            "unit": itm.get("unit") or "pcs",
-                            "line_price": float(itm.get("price") or itm.get("line_price") or 0.0),
-                            "bill_link": bill_drive_url or "",
-                            "created_at": now.isoformat()
-                        })
-                    if db_items:
-                        item_repo.insert_batch(db_items)
-                        print(f"[{datetime.now().strftime('%H:%M:%S')}] 🛒 Saved {len(db_items)} line items to SQLite 'bill_items'.")
-
-                # Update SQLite transactions table
+                # Upsert SQLite transactions table BEFORE saving normalized line items (FK integrity)
                 txn_repo.upsert({
                     "txn_id": txn_id,
                     "merchant": merchant,
@@ -391,6 +379,63 @@ class SyncWorker:
                     "parse_check": parse_check,
                     "status": "PENDING_APPROVAL"
                 })
+
+                # Save parsed & normalized line items into SQLite via ProductService
+                if line_items:
+                    bill_drive_url = row.get("bill_drive_url", "")
+                    saved_items_count = 0
+                    try:
+                        from sqlalchemy import create_engine
+                        from sqlalchemy.orm import sessionmaker
+                        from backend.core.database import Base
+                        from backend.services.product_service import ProductService
+
+                        w_engine = create_engine(
+                            f"sqlite:///{Path(self.db_path).resolve().as_posix()}",
+                            connect_args={"check_same_thread": False},
+                        )
+                        Base.metadata.create_all(bind=w_engine)
+                        WSession = sessionmaker(autocommit=False, autoflush=False, bind=w_engine)
+                        w_db = WSession()
+                        try:
+                            prod_svc = ProductService(w_db)
+                            res_items = prod_svc.save_transaction_items(
+                                txn_id=txn_id,
+                                raw_items=line_items,
+                                bill_link=bill_drive_url or "",
+                                printed_bill_total=bill_total,
+                                fees_total=locals().get("fees_total"),
+                                tax_total=locals().get("tax_total"),
+                                discount_total=locals().get("discount_total"),
+                                replace_existing=True,
+                            )
+                            saved_items_count = len(res_items.get("items", []))
+                        finally:
+                            w_db.close()
+                            w_engine.dispose()
+                    except Exception:
+                        # Fallback to direct sqlite repository if needed
+                        db_items = []
+                        for itm_i, itm in enumerate(line_items, 1):
+                            micro_cat, _ = resolve_ai_micro_category(itm.get("category") or itm.get("micro_category") or "Misc")
+                            db_items.append({
+                                "item_id": f"{txn_id}_i{itm_i}",
+                                "txn_id": txn_id,
+                                "item_name": itm.get("normalized_name") or itm.get("name") or itm.get("item_name") or "Item",
+                                "original_description": itm.get("original_description") or itm.get("name") or "Item",
+                                "normalized_name": itm.get("normalized_name") or itm.get("name") or "Item",
+                                "micro_category": micro_cat,
+                                "quantity": float(itm.get("qty") or itm.get("quantity") or 1.0),
+                                "unit": itm.get("unit") or "pcs",
+                                "line_price": float(itm.get("price") or itm.get("line_price") or 0.0),
+                                "bill_link": bill_drive_url or "",
+                                "created_at": now.isoformat()
+                            })
+                        if db_items:
+                            saved_items_count = item_repo.insert_batch(db_items)
+
+                    if saved_items_count:
+                        print(f"[{datetime.now().strftime('%H:%M:%S')}] 🛒 Saved {saved_items_count} line items to SQLite 'bill_items'.")
 
                 # Write results back to Google Sheet
                 sync_svc.write_ai_results_to_sheet(

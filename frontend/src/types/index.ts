@@ -27,12 +27,28 @@ export interface LineItem {
   item_id?: string;
   item_name?: string;
   name?: string;
+  original_description?: string;
+  normalized_name?: string;
+  product_id?: string | null;
+  brand?: string | null;
+  variant?: string | null;
   micro_category?: string;
   category?: string;
   quantity?: number;
   unit?: string;
+  normalized_quantity?: number | null;
+  normalized_unit?: string | null;
+  unit_price?: number | null;
+  original_amount?: number | null;
+  item_discount?: number;
+  item_tax?: number | null;
   line_price?: number;
   price?: number;
+  item_type?: string;
+  ai_confidence?: number | null;
+  extraction_source?: string;
+  uncertain_flag?: boolean;
+  verified_by_user?: boolean;
   bill_link?: string;
 }
 
@@ -44,6 +60,14 @@ export interface TransactionDetail extends TransactionItem {
   source: string;
   created_at: string;
   approved_at: string | null;
+  receipt_id?: string | null;
+  receipt_number?: string | null;
+  receipt_image_path?: string | null;
+  receipt_items_total?: number | null;
+  receipt_fees_total?: number | null;
+  receipt_discount_total?: number | null;
+  receipt_mismatch_amount?: number | null;
+  receipt_mismatch_flag?: boolean;
   line_items: LineItem[];
 }
 
@@ -63,6 +87,9 @@ export interface InboxItem {
   has_receipt: boolean;
   status: string;
   parse_check: string;
+  receipt_items_total?: number | null;
+  receipt_mismatch_amount?: number | null;
+  receipt_mismatch_flag?: boolean;
   line_items_count: number;
   line_items: LineItem[];
 }
@@ -103,6 +130,26 @@ export interface BackupStatus {
   validation_errors: string[];
 }
 
+export interface DashboardProductOverview {
+  total_product_spend: number;
+  distinct_products: number;
+  micro_categories: {
+    micro_category: string;
+    spent: number;
+    percentage: number;
+    item_count: number;
+    product_count: number;
+  }[];
+  top_products: {
+    product_id: string;
+    display_name: string;
+    micro_category: string;
+    total_spent: number;
+    purchase_count: number;
+    formatted_quantity: string;
+  }[];
+}
+
 export interface DashboardSummary {
   month_key: string;
   total_spent: number;
@@ -118,6 +165,7 @@ export interface DashboardSummary {
   recent_transactions: TransactionItem[];
   available_months: string[];
   data_health?: BackupStatus | null;
+  product_overview?: DashboardProductOverview | null;
 }
 
 export interface CategoryBudget {
@@ -157,6 +205,7 @@ export interface SettingsData {
   ollama_model: string;
   timezone: string;
   categories: string[];
+  micro_categories?: string[];
   integrations: {
     telegram: boolean;
     google_sheets: boolean;
@@ -164,6 +213,194 @@ export interface SettingsData {
     macro_droid: boolean;
     ollama?: boolean;
   };
+}
+
+export interface ProductMasterItem {
+  product_id: string;
+  canonical_name: string;
+  variant: string;
+  brand: string;
+  micro_category: string;
+  default_unit: string;
+  needs_review: boolean;
+  total_spent: number;
+  purchase_count: number;
+  total_quantity: number;
+  avg_purchase_price: number;
+  last_purchased_at: string | null;
+  aliases_count: number;
+}
+
+export interface ProductAnalyticsSummaryRow {
+  product_id: string;
+  product_name: string;
+  display_name: string;
+  variant: string;
+  micro_category: string;
+  total_spent: number;
+  item_discount_saved?: number;
+  purchase_count: number;
+  total_quantity: number;
+  unit: string;
+  formatted_quantity: string;
+  avg_purchase_price: number;
+  avg_unit_price: number | null;
+  min_unit_price?: number | null;
+  max_unit_price?: number | null;
+  top_merchant: string;
+  last_purchased_at: string | null;
+}
+
+export interface ProductAnalyticsResponse {
+  summary: {
+    total_product_spend: number;
+    total_item_discounts?: number;
+    total_receipt_discounts?: number;
+    total_savings?: number;
+    discount_by_type?: Record<string, number>;
+    distinct_products: number;
+    total_items: number;
+    unverified_items: number;
+    unitemised_transactions: number;
+    top_product: ProductAnalyticsSummaryRow | null;
+    most_frequent_product: ProductAnalyticsSummaryRow | null;
+  };
+  products: ProductAnalyticsSummaryRow[];
+  most_frequent: ProductAnalyticsSummaryRow[];
+  micro_categories: {
+    micro_category: string;
+    spent: number;
+    percentage: number;
+    item_count: number;
+    product_count: number;
+  }[];
+  monthly_comparison: {
+    months: string[];
+    products: {
+      product_id: string;
+      product_name: string;
+      micro_category: string;
+      total_spent: number;
+      monthly_spend: Record<string, number>;
+      monthly_qty: Record<string, number>;
+    }[];
+  };
+  drilldown: {
+    category: string;
+    spent: number;
+    micro_categories: {
+      micro_category: string;
+      spent: number;
+      products: {
+        product_id: string;
+        product_name: string;
+        spent: number;
+        purchases: number;
+        formatted_quantity: string;
+      }[];
+    }[];
+  }[];
+  merchant_comparison: {
+    product_id: string;
+    product_name: string;
+    variant: string;
+    unit: string;
+    comparable_unit: string;
+    merchant: string;
+    avg_unit_price: number;
+    latest_unit_price: number;
+    purchases: number;
+    total_qty: number;
+    total_spent: number;
+    is_best_price: boolean;
+  }[];
+  filter_options: {
+    categories: string[];
+    micro_categories: string[];
+    merchants: string[];
+    brands: string[];
+    sources: string[];
+  };
+}
+
+export interface ProductHistoryResponse {
+  product: {
+    product_id: string;
+    canonical_name: string;
+    variant: string;
+    brand: string;
+    micro_category: string;
+    default_unit: string;
+    needs_review: boolean;
+  };
+  stats: {
+    total_spent: number;
+    purchase_count: number;
+    unit_totals: Record<string, number>;
+    avg_purchase_price: number;
+    avg_unit_price: number;
+    latest_unit_price: number;
+    latest_price: number;
+    min_unit_price: number;
+    max_unit_price: number;
+  };
+  purchases: {
+    item_id: string;
+    txn_id: string;
+    date: string;
+    merchant: string;
+    original_description: string;
+    brand: string;
+    variant: string;
+    quantity: number;
+    unit: string;
+    normalized_quantity: number;
+    normalized_unit: string;
+    unit_price: number;
+    line_price: number;
+    verified_by_user: boolean;
+    bill_link: string;
+  }[];
+  price_history: {
+    date: string;
+    merchant: string;
+    unit_price: number;
+    line_price: number;
+    quantity: number;
+    unit: string;
+  }[];
+  merchant_comparison: {
+    merchant: string;
+    product_name: string;
+    variant: string;
+    unit: string;
+    comparable_unit_label: string;
+    avg_unit_price: number;
+    latest_unit_price: number;
+    latest_date: string;
+    purchase_count: number;
+    total_qty: number;
+    total_spent: number;
+  }[];
+  aliases: {
+    id: number;
+    alias_text: string;
+    source: string;
+    usage_count: number;
+  }[];
+}
+
+export interface ReceiptMatchCandidate {
+  txn_id: string;
+  date: string | null;
+  merchant: string;
+  amount: number;
+  category: string;
+  status: string;
+  source: string;
+  has_receipt: boolean;
+  match_score: number;
+  match_reasons: string[];
 }
 
 export interface TableColumn {

@@ -30,6 +30,10 @@ const TAB_META: Record<string, { title: string; subtitle: string }> = {
     title: 'Budgets & Pacing',
     subtitle: 'Plan monthly category limits and monitor your spending pace',
   },
+  products: {
+    title: 'Products & Item Analytics',
+    subtitle: 'Track individual products, micro-categories, price trends, and merchant comparisons',
+  },
   reports: {
     title: 'Reports & Exports',
     subtitle: 'Category summaries, monthly comparisons, and CSV downloads',
