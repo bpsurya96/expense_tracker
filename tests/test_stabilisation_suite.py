@@ -359,6 +359,43 @@ class TestBackupSafeguards(unittest.TestCase):
         self.assertEqual(after_status["drive_backup_status"], "Incomplete / Failed")
         self.assertEqual(after_status["missing_receipts_count"], 1)
 
+    def test_04_apps_script_relay_uploads_db_and_zip_using_user_quota(self):
+        svc = MonthlyBackupService(db_path=self.db_path, service_account_file="nonexistent_sa.json")
+        svc.backups_dir = Path(self.temp_dir.name) / "backups"
+        svc.backups_dir.mkdir(parents=True, exist_ok=True)
+        svc.lock_file = Path(self.temp_dir.name) / "backup.lock"
+
+        # Remove bill_file_id so bills zip has 0 missing bills
+        conn = get_db_connection(self.db_path)
+        conn.execute("UPDATE transactions SET bill_file_id = NULL")
+        conn.commit()
+        conn.close()
+
+        mock_resp = MagicMock()
+        mock_resp.json.return_value = {
+            "ok": True,
+            "file_id": "relay_file_id_1",
+            "web_view_link": "https://drive.google.com/file/d/relay_file_id_1/view",
+            "verified": True,
+        }
+
+        with patch("services.monthly_backup_service.APPS_SCRIPT_URL", "https://script.google.com/macros/s/mock/exec"), \
+             patch("services.monthly_backup_service.SMS_SECRET", "mock_secret"), \
+             patch("services.monthly_backup_service.requests.post", return_value=mock_resp) as mock_post:
+            db_res = svc.backup_sqlite_database("2026-11", upload_to_drive=True)
+            zip_res = svc.backup_monthly_bills("2026-11", upload_to_drive=True)
+
+        svc.close()
+        self.assertTrue(db_res["ok"])
+        self.assertTrue(db_res["drive_ok"])
+        self.assertEqual(db_res["drive_file_id"], "relay_file_id_1")
+        self.assertTrue(zip_res["ok"])
+        self.assertTrue(zip_res["drive_ok"])
+        self.assertEqual(zip_res["drive_file_id"], "relay_file_id_1")
+        self.assertEqual(mock_post.call_count, 2)
+        for call in mock_post.call_args_list:
+            self.assertEqual(call.kwargs["json"]["action"], "upload_backup_file")
+
 
 class TestApprovalAndSyncConsistency(unittest.TestCase):
     def setUp(self):

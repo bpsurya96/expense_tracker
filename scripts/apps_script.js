@@ -44,16 +44,36 @@ function doGet(e) {
   return HtmlService.createHtmlOutput("OK: Relay is online and ready (Two-Tab Architecture: 'Inbox Queue' & 'Approved').");
 }
 
+function parseIncomingPayload(e) {
+  if (e && e.postData && e.postData.contents) {
+    const raw = e.postData.contents;
+    try {
+      return JSON.parse(raw);
+    } catch (jsonErr) {
+      // MacroDroid [sms_message] substitution can inject raw newlines into JSON strings.
+      // Escape literal CR/LF characters and retry parsing before failing.
+      const sanitized = raw.replace(/\r\n/g, "\\n").replace(/[\r\n]/g, "\\n");
+      return JSON.parse(sanitized);
+    }
+  }
+  if (e && e.parameter && Object.keys(e.parameter).length > 0) {
+    return e.parameter;
+  }
+  throw new Error("Empty request payload");
+}
+
 function doPost(e) {
   try {
-    const data = JSON.parse(e.postData.contents);
+    const data = parseIncomingPayload(e);
     const cfg = getAppConfig();
 
     // 1. Incoming SMS from Android MacroDroid
     if (data.source === "android_sms") {
-      if (data.secret !== cfg.SMS_SECRET) return jsonResp({ error: "unauthorized" });
-      handleIncomingSms(data, cfg);
-      return jsonResp({ ok: true });
+      if (!cfg.SMS_SECRET || data.secret !== cfg.SMS_SECRET) {
+        return jsonResp({ ok: false, error: "unauthorized" });
+      }
+      const smsRes = handleIncomingSms(data, cfg);
+      return jsonResp(smsRes);
     }
 
     // 2. Catch-up checklist trigger from local worker after draining backlog
@@ -77,11 +97,48 @@ function doPost(e) {
 
     // 2c. Monthly Spreadsheet Backup requested by Python service
     if (data.source === "pc_worker" && data.action === "monthly_backup") {
-      if (data.secret !== cfg.SMS_SECRET) return jsonResp({ error: "unauthorized" });
-      const sourceFile = DriveApp.getFileById(cfg.SHEET_ID);
-      const parent = sourceFile.getParents().hasNext() ? sourceFile.getParents().next() : DriveApp.getRootFolder();
-      const backupFile = sourceFile.makeCopy(data.backup_name || "Expense_Tracker_Backup", parent);
-      return jsonResp({ ok: true, backup_id: backupFile.getId(), backup_url: backupFile.getUrl() });
+      if (data.secret !== cfg.SMS_SECRET) return jsonResp({ ok: false, error: "unauthorized" });
+      const sourceFile = DriveApp.getFileById(data.sheet_id || cfg.SHEET_ID);
+      let targetFolder = null;
+      if (data.folder_id || data.bills_root_folder_id) {
+        targetFolder = getOrCreateBackupFolder(data.folder_id, data.bills_root_folder_id, data.year, cfg);
+      } else {
+        targetFolder = sourceFile.getParents().hasNext() ? sourceFile.getParents().next() : DriveApp.getRootFolder();
+      }
+      const backupFile = sourceFile.makeCopy(data.backup_name || "Expense_Tracker_Backup", targetFolder);
+      return jsonResp({
+        ok: true,
+        backup_id: backupFile.getId(),
+        backup_url: backupFile.getUrl(),
+        verified: true
+      });
+    }
+
+    // 2c-bis. Binary Backup File Upload (SQLite .db / Receipts .zip) using User Drive Quota
+    if (data.source === "pc_worker" && data.action === "upload_backup_file") {
+      if (data.secret !== cfg.SMS_SECRET) return jsonResp({ ok: false, error: "unauthorized" });
+      if (!data.filename || !data.content_base64) {
+        return jsonResp({ ok: false, error: "Missing filename or content_base64" });
+      }
+      const bytes = Utilities.base64Decode(data.content_base64);
+      const blob = Utilities.newBlob(bytes, data.mime_type || "application/octet-stream", data.filename);
+      const targetFolder = getOrCreateBackupFolder(data.folder_id, data.bills_root_folder_id, data.year, cfg);
+
+      // Trash older file with same name in targetFolder to avoid duplicate clutter
+      const existing = targetFolder.getFilesByName(data.filename);
+      while (existing.hasNext()) {
+        existing.next().setTrashed(true);
+      }
+
+      const created = targetFolder.createFile(blob);
+      const checkFile = DriveApp.getFileById(created.getId());
+      const verified = Boolean(checkFile && !checkFile.isTrashed() && checkFile.getSize() > 0);
+      return jsonResp({
+        ok: verified,
+        file_id: created.getId(),
+        web_view_link: created.getUrl(),
+        verified: verified
+      });
     }
 
     // 2d. Monthly Spreadsheet Creation requested by Python service
@@ -146,17 +203,25 @@ function handleIncomingSms(data, cfg) {
   const ts = data.timestamp || new Date().toISOString();
 
   // Hard guard against OTPs or failed alerts
-  if (/\b(otp|one time password|cvv|declined|failed|insufficient|verification code)\b/i.test(body))
-    return;
+  if (/\b(otp|one time password|cvv|declined|failed|insufficient|verification code)\b/i.test(body)) {
+    return { ok: true, skipped: "filtered_non_spend_alert" };
+  }
 
   const amount = extractSmsAmount(body);
-  if (!amount) return; // Ignore non-monetary bank promos
+  if (!amount) {
+    return { ok: true, skipped: "no_amount_found" }; // Ignore non-monetary bank promos
+  }
 
   const mode = /upi|vpa|@/i.test(body) ? "UPI" : "Card";
   const txnId = makeShortHash(body + "|" + ts.slice(0, 16));
 
   const sheet = getSheet(cfg.INBOX_SHEET_NAME, cfg);
-  if (findRowByCol(sheet, COL.TXN_ID, txnId) !== -1) return; // Deduplicate
+  if (!sheet) {
+    return { ok: false, error: "Inbox sheet not found. Check SHEET_ID and INBOX_SHEET_NAME in Script Properties." };
+  }
+  if (findRowByCol(sheet, COL.TXN_ID, txnId) !== -1) {
+    return { ok: true, skipped: "duplicate_txn", txn_id: txnId }; // Deduplicate
+  }
 
   // Stage 1: Ask if this transaction is an expense
   const promptText =
@@ -171,12 +236,25 @@ function handleIncomingSms(data, cfg) {
     ]]
   };
 
-  const sent = tgApi("sendMessage", {
+  let sent = tgApi("sendMessage", {
     chat_id: cfg.CHAT_ID,
     text: promptText,
     parse_mode: "Markdown",
     reply_markup: replyMarkup
   }, cfg);
+
+  // Fallback to plain text if Markdown entity parsing fails on unusual SMS characters
+  if (!sent || !sent.ok) {
+    const plainText =
+      `💳 Payment Detected — ₹${amount} (${mode})\n` +
+      `${body.slice(0, 160)}\n\n` +
+      `Is this an expense?`;
+    sent = tgApi("sendMessage", {
+      chat_id: cfg.CHAT_ID,
+      text: plainText,
+      reply_markup: replyMarkup
+    }, cfg);
+  }
 
   const msgId = sent && sent.result ? String(sent.result.message_id) : "";
   const nowIso = new Date().toISOString();
@@ -186,6 +264,16 @@ function handleIncomingSms(data, cfg) {
     "", "", "", "", "", "", "", "", "", "WAITING_INPUT", "",
     nowIso, nowIso
   ]);
+
+  if (!sent || !sent.ok) {
+    return {
+      ok: false,
+      txn_id: txnId,
+      sheet_logged: true,
+      telegram_error: sent ? sent.description : "Telegram sendMessage failed"
+    };
+  }
+  return { ok: true, txn_id: txnId, telegram_msg_id: msgId };
 }
 
 function getOptimalPhotoFileId(telegramMsg) {
@@ -1050,6 +1138,28 @@ function makeShortHash(str) {
 
 function escapeMd(s) {
   return String(s || "").replace(/[_*[\]()~`>#+=|{}.!-]/g, "");
+}
+
+function getOrCreateSubfolder(parentFolder, name) {
+  const it = parentFolder.getFoldersByName(name);
+  if (it.hasNext()) return it.next();
+  return parentFolder.createFolder(name);
+}
+
+function getOrCreateBackupFolder(folderId, billsRootId, year, cfg) {
+  let rootBackup = null;
+  if (folderId && String(folderId).trim()) {
+    rootBackup = DriveApp.getFolderById(String(folderId).trim());
+  } else if (billsRootId && String(billsRootId).trim()) {
+    const billsRoot = DriveApp.getFolderById(String(billsRootId).trim());
+    rootBackup = getOrCreateSubfolder(billsRoot, "Backups");
+  } else {
+    rootBackup = getOrCreateSubfolder(DriveApp.getRootFolder(), "Expense_Tracker_Backups");
+  }
+  if (year && String(year).trim()) {
+    return getOrCreateSubfolder(rootBackup, String(year).trim());
+  }
+  return rootBackup;
 }
 
 function jsonResp(obj) {

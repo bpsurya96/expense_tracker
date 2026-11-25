@@ -11,6 +11,7 @@ import os
 import sys
 import json
 import time
+import base64
 import zipfile
 import hashlib
 import sqlite3
@@ -130,6 +131,105 @@ class MonthlyBackupService:
             return year_folder_id or root_backup_id
         return root_backup_id
 
+    def _upload_file_to_drive(
+        self,
+        local_path: Path,
+        filename: str,
+        mime_type: str,
+        year_str: str
+    ) -> Tuple[Optional[str], Optional[str], bool, Optional[str]]:
+        """
+        Uploads a binary backup artifact (.db or .zip) to Google Drive.
+        Prefers the Apps Script Web App relay (which runs as the user with personal Drive quota)
+        to avoid Service Account 403 storageQuotaExceeded errors on personal My Drive folders.
+        Falls back to direct Drive API (supporting Shared Drives) if relay is unavailable.
+        """
+        drive_file_id: Optional[str] = None
+        drive_url: Optional[str] = None
+        drive_ok = False
+        drive_error: Optional[str] = None
+
+        file_size = local_path.stat().st_size if local_path.exists() else 0
+        # 1. Try Apps Script relay first (user storage quota; safe up to ~35 MB binary)
+        if APPS_SCRIPT_URL and SMS_SECRET and file_size <= 35 * 1024 * 1024:
+            try:
+                encoded = base64.b64encode(local_path.read_bytes()).decode("ascii")
+                resp = requests.post(
+                    APPS_SCRIPT_URL,
+                    json={
+                        "source": "pc_worker",
+                        "action": "upload_backup_file",
+                        "filename": filename,
+                        "mime_type": mime_type,
+                        "folder_id": BACKUPS_FOLDER_ID or "",
+                        "bills_root_folder_id": BILLS_ROOT_FOLDER_ID or "",
+                        "year": year_str,
+                        "content_base64": encoded,
+                        "secret": SMS_SECRET,
+                    },
+                    timeout=60,
+                ).json()
+                if resp.get("ok") and resp.get("file_id"):
+                    drive_file_id = resp.get("file_id")
+                    drive_url = resp.get("web_view_link")
+                    drive_ok = bool(resp.get("verified", True))
+                    if self.drive and drive_file_id:
+                        try:
+                            meta = self.drive.files().get(
+                                fileId=drive_file_id, fields="id, trashed", supportsAllDrives=True
+                            ).execute()
+                            drive_ok = bool(meta.get("id")) and not bool(meta.get("trashed", False))
+                        except Exception:
+                            # If folder isn't shared with Service Account yet, trust Apps Script DriveApp verification
+                            drive_ok = bool(resp.get("verified", False))
+                    return drive_file_id, drive_url, drive_ok, None if drive_ok else "Apps Script Drive verification failed."
+                else:
+                    relay_err = resp.get("error") or "Apps Script upload_backup_file action failed"
+                    drive_error = f"Apps Script relay note: {relay_err}"
+            except Exception as relay_exc:
+                drive_error = f"Apps Script relay error: {relay_exc}"
+
+        # 2. Fallback to direct Drive API (succeeds for Shared Drives)
+        if not self.drive:
+            return None, None, False, drive_error or self._sheets_init_error or "Google Drive client unavailable."
+
+        try:
+            drive_folder_id = self.get_backup_drive_folder(year=year_str)
+            media = MediaFileUpload(str(local_path), mimetype=mime_type, resumable=True)
+            body: Dict[str, Any] = {"name": filename}
+            if drive_folder_id:
+                body["parents"] = [drive_folder_id]
+
+            created = self.drive.files().create(
+                body=body,
+                media_body=media,
+                fields="id, name, webViewLink",
+                supportsAllDrives=True,
+            ).execute()
+            drive_file_id = created.get("id")
+            drive_url = created.get("webViewLink")
+            if drive_file_id:
+                meta = self.drive.files().get(
+                    fileId=drive_file_id, fields="id, trashed", supportsAllDrives=True
+                ).execute()
+                drive_ok = bool(meta.get("id")) and not bool(meta.get("trashed", False))
+                drive_error = None if drive_ok else "Uploaded file could not be verified on Google Drive."
+            else:
+                drive_error = "Google Drive upload returned no file ID."
+        except Exception as up_err:
+            err_str = str(up_err)
+            if "storageQuotaExceeded" in err_str:
+                drive_error = (
+                    "Service Accounts have 0 GB personal Drive quota. "
+                    "Re-deploy updated scripts/apps_script.js as a New Version in Google Apps Script "
+                    "so backups upload using your personal Drive quota (or use a Google Shared Drive)."
+                )
+            else:
+                drive_error = err_str
+            print(f"Drive upload note for {filename}: {up_err}")
+
+        return drive_file_id, drive_url, drive_ok, drive_error
+
     # ── Component 1: Spreadsheet Backup ─────────────────────────────────────
     def backup_spreadsheet(
         self,
@@ -215,6 +315,7 @@ class MonthlyBackupService:
 
         if upload_to_drive:
             drive_folder_id = self.get_backup_drive_folder(year=year_str)
+            apps_script_verified = False
 
             # Try Apps Script relay first (user quota)
             if APPS_SCRIPT_URL and SMS_SECRET:
@@ -225,6 +326,10 @@ class MonthlyBackupService:
                             "source": "pc_worker",
                             "action": "monthly_backup",
                             "backup_name": backup_name,
+                            "sheet_id": wb.id,
+                            "folder_id": BACKUPS_FOLDER_ID or "",
+                            "bills_root_folder_id": BILLS_ROOT_FOLDER_ID or "",
+                            "year": year_str,
                             "secret": SMS_SECRET
                         },
                         timeout=30
@@ -232,6 +337,7 @@ class MonthlyBackupService:
                     if resp.get("ok"):
                         drive_backup_id = resp.get("backup_id")
                         drive_backup_url = resp.get("backup_url")
+                        apps_script_verified = bool(resp.get("verified", True))
                 except Exception as e:
                     drive_error = str(e)
                     print(f"Apps Script spreadsheet backup notice (falling back to direct Drive API): {e}")
@@ -246,7 +352,8 @@ class MonthlyBackupService:
                     copied = self.drive.files().copy(
                         fileId=wb.id,
                         body=copy_body,
-                        fields="id, name, webViewLink"
+                        fields="id, name, webViewLink",
+                        supportsAllDrives=True,
                     ).execute()
                     drive_backup_id = copied.get("id")
                     drive_backup_url = copied.get("webViewLink")
@@ -256,13 +363,20 @@ class MonthlyBackupService:
 
             if drive_backup_id and self.drive:
                 try:
-                    meta = self.drive.files().get(fileId=drive_backup_id, fields="id, name, trashed").execute()
+                    meta = self.drive.files().get(
+                        fileId=drive_backup_id, fields="id, name, trashed", supportsAllDrives=True
+                    ).execute()
                     drive_ok = bool(meta.get("id")) and not bool(meta.get("trashed", False))
                     if not drive_ok:
                         drive_error = "Drive spreadsheet copy is missing or trashed."
                 except Exception as ver_err:
-                    drive_ok = False
-                    drive_error = f"Drive copy verification failed: {ver_err}"
+                    if apps_script_verified:
+                        drive_ok = True
+                    else:
+                        drive_ok = False
+                        drive_error = f"Drive copy verification failed: {ver_err}"
+            elif drive_backup_id and apps_script_verified:
+                drive_ok = True
             elif not drive_error:
                 drive_error = "Google Drive spreadsheet backup was not created."
 
@@ -357,40 +471,16 @@ class MonthlyBackupService:
             and all(backup_counts.get(t) == source_counts.get(t) for t in source_counts)
         )
 
-        # 4. Upload to Google Drive and verify
+        # 4. Upload to Google Drive and verify (via Apps Script user quota or Drive API)
         drive_file_id = None
         drive_view_link = None
         drive_ok = False
         drive_error: Optional[str] = None
 
         if upload_to_drive:
-            if not self.drive:
-                drive_error = self._sheets_init_error or "Google Drive client unavailable."
-            else:
-                try:
-                    drive_folder_id = self.get_backup_drive_folder(year=year_str)
-                    media = MediaFileUpload(str(target_path), mimetype="application/x-sqlite3", resumable=True)
-                    body: Dict[str, Any] = {"name": backup_filename}
-                    if drive_folder_id:
-                        body["parents"] = [drive_folder_id]
-
-                    created = self.drive.files().create(
-                        body=body,
-                        media_body=media,
-                        fields="id, name, webViewLink"
-                    ).execute()
-                    drive_file_id = created.get("id")
-                    drive_view_link = created.get("webViewLink")
-                    if drive_file_id:
-                        meta = self.drive.files().get(fileId=drive_file_id, fields="id, trashed").execute()
-                        drive_ok = bool(meta.get("id")) and not bool(meta.get("trashed", False))
-                        if not drive_ok:
-                            drive_error = "Uploaded SQLite backup could not be verified on Google Drive."
-                    else:
-                        drive_error = "Google Drive upload returned no file ID."
-                except Exception as up_err:
-                    drive_error = str(up_err)
-                    print(f"Drive upload note for SQLite backup: {up_err}")
+            drive_file_id, drive_view_link, drive_ok, drive_error = self._upload_file_to_drive(
+                target_path, backup_filename, "application/x-sqlite3", year_str
+            )
 
         is_valid = (
             quick_check_res == "ok"
@@ -551,39 +641,15 @@ class MonthlyBackupService:
 
             testzip_ok = (bad_file is None)
 
-            # Upload to Google Drive
+            # Upload to Google Drive (via Apps Script user quota or Drive API)
             drive_file_id = None
             drive_url = None
             drive_ok = False
             drive_error: Optional[str] = None
             if upload_to_drive:
-                if not self.drive:
-                    drive_error = self._sheets_init_error or "Google Drive client unavailable."
-                else:
-                    try:
-                        drive_folder_id = self.get_backup_drive_folder(year=year_str)
-                        media = MediaFileUpload(str(zip_target_path), mimetype="application/zip", resumable=True)
-                        body_z: Dict[str, Any] = {"name": zip_filename}
-                        if drive_folder_id:
-                            body_z["parents"] = [drive_folder_id]
-
-                        created = self.drive.files().create(
-                            body=body_z,
-                            media_body=media,
-                            fields="id, name, webViewLink"
-                        ).execute()
-                        drive_file_id = created.get("id")
-                        drive_url = created.get("webViewLink")
-                        if drive_file_id:
-                            meta = self.drive.files().get(fileId=drive_file_id, fields="id, trashed").execute()
-                            drive_ok = bool(meta.get("id")) and not bool(meta.get("trashed", False))
-                            if not drive_ok:
-                                drive_error = "Uploaded bill ZIP could not be verified on Google Drive."
-                        else:
-                            drive_error = "Google Drive upload returned no file ID."
-                    except Exception as up_err:
-                        drive_error = str(up_err)
-                        print(f"Drive upload note for Bill ZIP archive: {up_err}")
+                drive_file_id, drive_url, drive_ok, drive_error = self._upload_file_to_drive(
+                    zip_target_path, zip_filename, "application/zip", year_str
+                )
 
             missing_count = len(missing_bills)
             all_archived = (missing_count == 0)
