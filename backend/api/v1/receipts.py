@@ -27,6 +27,7 @@ class ReceiptItemInput(BaseModel):
     normalized_name: Optional[str] = None
     brand: Optional[str] = None
     variant: Optional[str] = None
+    pack_size: Optional[str] = None
     micro_category: str = Field(default="Misc")
     qty: float = Field(default=1.0, gt=0)
     unit: str = Field(default="pcs")

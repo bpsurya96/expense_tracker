@@ -17,6 +17,8 @@ class ExtractionItemData(BaseModel):
     category: str = "Misc"
     qty: float = 1.0
     unit: str = "pcs"
+    normalized_quantity: Optional[float] = None
+    normalized_unit: Optional[str] = None
     unit_price: Optional[float] = None
     original_price: Optional[float] = None
     discount: float = 0.0

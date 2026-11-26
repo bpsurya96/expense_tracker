@@ -16,40 +16,74 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+# Prevent PaddlePaddle 3.3.x CPU oneDNN PIR crash & slow remote model-hoster checks
+os.environ.setdefault("FLAGS_use_mkldnn", "0")
+os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+
 
 def _init_paddle_ocr(device: str, model_name: str) -> Tuple[Any, str, str]:
     """
-    Initialize PaddleOCR 3.x with CPU default and configurable PP-OCRv6 small / mobile tier.
-    Falls back cleanly across PaddleOCR 3.x parameter variants if a specific tier is unsupported.
+    Initialize PaddleOCR 3.x with CPU default (`enable_mkldnn=False` to avoid PIR oneDNN bug)
+    and configurable PP-OCRv6 small / PP-OCRv5 mobile tier.
     """
     from paddleocr import PaddleOCR
 
     dev = "gpu" if device == "gpu" else "cpu"
     want_v6 = "v6" in (model_name or "").lower()
     want_v5 = "v5" in (model_name or "").lower()
+    want_mobile = "small" in (model_name or "").lower() or "mobile" in (model_name or "").lower()
+    cpu_safe_flags: Dict[str, Any] = {"enable_mkldnn": False} if dev == "cpu" else {}
 
-    # Candidate configurations ordered from requested tier -> safe default
+    # Candidate configurations ordered from requested tier -> lightweight mobile -> safe default
     attempts: List[Tuple[str, Dict[str, Any]]] = []
     if want_v6:
         attempts.append((
             "PP-OCRv6_small",
-            {"ocr_version": "PP-OCRv6", "use_doc_orientation_classify": False, "use_doc_unwarping": False, "use_textline_orientation": False, "device": dev},
+            {
+                "ocr_version": "PP-OCRv6",
+                "use_doc_orientation_classify": False,
+                "use_doc_unwarping": False,
+                "use_textline_orientation": False,
+                "device": dev,
+                **cpu_safe_flags,
+            },
         ))
-        attempts.append((
-            "PP-OCRv6",
-            {"ocr_version": "PP-OCRv6", "device": dev},
-        ))
-    if want_v5 or want_v6:
+    if want_mobile or want_v5 or want_v6:
         attempts.append((
             "PP-OCRv5_mobile",
-            {"ocr_version": "PP-OCRv5", "use_doc_orientation_classify": False, "use_doc_unwarping": False, "use_textline_orientation": False, "device": dev},
+            {
+                "text_detection_model_name": "PP-OCRv5_mobile_det",
+                "text_recognition_model_name": "PP-OCRv5_mobile_rec",
+                "use_doc_orientation_classify": False,
+                "use_doc_unwarping": False,
+                "use_textline_orientation": False,
+                "device": dev,
+                **cpu_safe_flags,
+            },
+        ))
+        attempts.append((
+            "PP-OCRv5",
+            {
+                "ocr_version": "PP-OCRv5",
+                "use_doc_orientation_classify": False,
+                "use_doc_unwarping": False,
+                "use_textline_orientation": False,
+                "device": dev,
+                **cpu_safe_flags,
+            },
         ))
 
     attempts.append((
         model_name or "default",
-        {"use_doc_orientation_classify": False, "use_doc_unwarping": False, "use_textline_orientation": False, "device": dev},
+        {
+            "use_doc_orientation_classify": False,
+            "use_doc_unwarping": False,
+            "use_textline_orientation": False,
+            "device": dev,
+            **cpu_safe_flags,
+        },
     ))
-    attempts.append(("default", {"lang": "en"}))
+    attempts.append(("default", {"lang": "en", "device": dev, **cpu_safe_flags}))
 
     last_err: Optional[Exception] = None
     for resolved_label, kwargs in attempts:
@@ -133,6 +167,76 @@ def _extract_lines_from_paddle_output(raw_res: Any) -> List[Dict[str, Any]]:
     return lines
 
 
+def _format_lines_preserving_layout(lines: List[Dict[str, Any]]) -> str:
+    """
+    Reconstruct horizontal receipt rows from OCR bounding boxes, compensating for
+    mild camera tilt so item descriptions, quantities, rates, and amounts stay on the same line.
+    """
+    if not lines:
+        return ""
+
+    indexed: List[Tuple[int, Dict[str, Any]]] = list(enumerate(lines))
+    with_coords = [
+        (idx, l)
+        for idx, l in indexed
+        if l.get("x_min") is not None and l.get("y_min") is not None and l.get("x_max") is not None and l.get("y_max") is not None
+    ]
+    if len(with_coords) < 2:
+        return "\n".join(str(l.get("text") or "").strip() for l in lines if str(l.get("text") or "").strip())
+
+    # Estimate mild global tilt slope (dy/dx) from wide single-line bounding boxes
+    slopes: List[float] = []
+    heights: List[float] = []
+    for _, l in with_coords:
+        heights.append(max(4.0, float(l["y_max"]) - float(l["y_min"])))
+        bbox = l.get("bbox")
+        if isinstance(bbox, list) and len(bbox) >= 2:
+            dx = float(bbox[1][0]) - float(bbox[0][0])
+            dy = float(bbox[1][1]) - float(bbox[0][1])
+            if dx >= 40.0:
+                slopes.append(max(-0.35, min(0.35, dy / dx)))
+
+    slopes.sort()
+    heights.sort()
+    median_slope = slopes[len(slopes) // 2] if slopes else 0.0
+    median_height = heights[len(heights) // 2] if heights else 20.0
+    row_tol = max(8.0, 0.55 * median_height)
+
+    aligned: List[Tuple[float, float, int, Dict[str, Any]]] = []
+    for idx, l in indexed:
+        if l.get("x_min") is not None and l.get("y_min") is not None:
+            xc = 0.5 * (float(l["x_min"]) + float(l["x_max"]))
+            yc = 0.5 * (float(l["y_min"]) + float(l["y_max"]))
+            y_aligned = yc - median_slope * xc
+            aligned.append((y_aligned, float(l["x_min"]), idx, l))
+        else:
+            # Fallback if a box lacks geometry
+            last_y = aligned[-1][0] + row_tol * 2 if aligned else 0.0
+            aligned.append((last_y, 0.0, idx, l))
+
+    aligned.sort(key=lambda t: (t[0], t[1], t[2]))
+
+    rows: List[Tuple[float, List[Tuple[float, str]]]] = []
+    for y_al, x_min, _, l in aligned:
+        txt = str(l.get("text") or "").strip()
+        if not txt:
+            continue
+        if rows and abs(y_al - rows[-1][0]) <= row_tol:
+            row_list = rows[-1][1]
+            # Update running average y for stability
+            new_y = (rows[-1][0] * len(row_list) + y_al) / (len(row_list) + 1)
+            row_list.append((x_min, txt))
+            rows[-1] = (new_y, row_list)
+        else:
+            rows.append((y_al, [(x_min, txt)]))
+
+    formatted_rows = []
+    for _, row_items in rows:
+        row_items.sort(key=lambda it: it[0])
+        formatted_rows.append("  ".join(txt for _, txt in row_items))
+    return "\n".join(formatted_rows).strip()
+
+
 def run_health_check(device: str, model_name: str) -> Dict[str, Any]:
     try:
         import paddle
@@ -195,7 +299,7 @@ def run_ocr(image_paths: List[str], device: str, model_name: str) -> Dict[str, A
             else:
                 raw = ocr.ocr(img_path)
             lines = _extract_lines_from_paddle_output(raw)
-            page_text = "\n".join(l["text"] for l in lines).strip()
+            page_text = _format_lines_preserving_layout(lines)
             page_confs = [l["confidence"] for l in lines if l["confidence"] > 0]
             avg_conf = round(sum(page_confs) / len(page_confs), 4) if page_confs else 0.0
             confidences.extend(page_confs)
@@ -221,7 +325,16 @@ def run_ocr(image_paths: List[str], device: str, model_name: str) -> Dict[str, A
 
     full_text = "\n\n".join(all_texts).strip()
     overall_conf = round(sum(confidences) / len(confidences), 4) if confidences else 0.0
-    status = "Ready" if full_text else "Empty"
+    page_errors = [p["error"] for p in pages if p.get("error")]
+    if full_text:
+        status = "Ready"
+        err_msg = None
+    elif page_errors:
+        status = "Error"
+        err_msg = "; ".join(page_errors[:2])
+    else:
+        status = "Empty"
+        err_msg = "PaddleOCR extracted no text from the provided image(s)."
     return {
         "ok": bool(full_text),
         "status": status,
@@ -232,7 +345,7 @@ def run_ocr(image_paths: List[str], device: str, model_name: str) -> Dict[str, A
         "full_text": full_text,
         "avg_confidence": overall_conf,
         "elapsed_ms": int((time.time() - t0) * 1000),
-        "error": None if full_text else "PaddleOCR extracted no text from the provided image(s).",
+        "error": err_msg,
     }
 
 

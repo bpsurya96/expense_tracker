@@ -180,6 +180,8 @@ class ProductService:
             explicit_item_type=raw_item.get("item_type"),
             ai_normalized_name=raw_item.get("normalized_name"),
         )
+        if raw_item.get("pack_size") is not None:
+            norm["pack_size"] = str(raw_item.get("pack_size") or "").strip()
 
         if norm["item_type"] != "PRODUCT":
             return {
@@ -439,6 +441,8 @@ class ProductService:
             explicit_item_type=raw_item.get("item_type"),
             ai_normalized_name=raw_item.get("normalized_name"),
         )
+        if raw_item.get("pack_size") is not None:
+            norm["pack_size"] = str(raw_item.get("pack_size") or "").strip()
 
         now_iso = datetime.now(timezone.utc).isoformat()
         alias_key = clean_alias_key(raw_desc)

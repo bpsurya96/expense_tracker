@@ -151,6 +151,148 @@ def assess_ocr_for_vision_escalation(
     return True, reasons
 
 
+_DATE_PATTERNS = (
+    re.compile(r"(?:bill\s*dt|inv(?:oice)?\s*dt|date|dt)\s*[:\-]?\s*(\d{1,2})[/\-](\d{1,2})[/\-](20\d{2})", re.IGNORECASE),
+    re.compile(r"\b(\d{1,2})[/\-](\d{1,2})[/\-](20\d{2})\b"),
+)
+_GSTIN_RE = re.compile(r"\b(\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z])\b")
+_BILL_NO_RE = re.compile(
+    r"(?:bill\s*no|inv(?:oice)?\s*no|receipt\s*no|order\s*no)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-/]{3,28})",
+    re.IGNORECASE,
+)
+_OCR_ROW_NUMS_RE = re.compile(
+    r"^(?P<desc>.+?)\s+(?P<qty>\d+(?:\.\d+)?)(?:\s+0)?\s+(?P<rate>\d+(?:\.\d{1,2})?)\s+(?P<amt>\d+(?:\.\d{1,2})?)$"
+)
+_GST_SUMMARY_ROW_RE = re.compile(
+    r"^(?:T\s*:|Total\s*:?)\s+\d+(?:\.\d+)?\s+(\d+\.\d{2})\s+(\d+\.\d{2})\s+\d+(?:\.\d+)?",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _desc_token_similarity(a: str, b: str) -> float:
+    ta = {t for t in re.findall(r"[a-z0-9]+", a.lower()) if len(t) >= 2 and not (t.isdigit() and len(t) >= 5)}
+    tb = {t for t in re.findall(r"[a-z0-9]+", b.lower()) if len(t) >= 2 and not (t.isdigit() and len(t) >= 5)}
+    if not ta or not tb:
+        return 0.0
+    inter = len(ta & tb)
+    return inter / max(1, min(len(ta), len(tb)))
+
+
+def _merge_ocr_and_vision(structured: ReceiptSchema, ocr_text: str) -> None:
+    """
+    Step 7 deterministic merge: backfill missing/skewed header fields and
+    cross-check qty/unit_price/line_total using aligned OCR rows without inventing data.
+    """
+    if not ocr_text or not ocr_text.strip():
+        return
+
+    # 1. Invoice date: normalize or recover exact DD/MM/YYYY from printed OCR date
+    parsed_ocr_date: Optional[str] = None
+    for pat in _DATE_PATTERNS:
+        m = pat.search(ocr_text)
+        if m:
+            d_i, m_i, y_i = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if 1 <= m_i <= 12 and 1 <= d_i <= 31:
+                parsed_ocr_date = f"{y_i:04d}-{m_i:02d}-{d_i:02d}"
+                break
+
+    if parsed_ocr_date:
+        cur_date = (structured.invoice_date or "").strip()
+        if not cur_date:
+            structured.invoice_date = parsed_ocr_date
+        else:
+            # Normalize DD/MM/YYYY -> YYYY-MM-DD, and fix single-digit year misreads like 2028 vs 2026
+            m_dmy = re.match(r"^(\d{1,2})[/\-](\d{1,2})[/\-](20\d{2})$", cur_date)
+            if m_dmy:
+                cur_iso = f"{int(m_dmy.group(3)):04d}-{int(m_dmy.group(2)):02d}-{int(m_dmy.group(1)):02d}"
+            else:
+                cur_iso = cur_date
+            ocr_y = int(parsed_ocr_date[:4])
+            m_yr = re.match(r"^(20\d{2})-(\d{2})-(\d{2})$", cur_iso)
+            if m_yr and int(m_yr.group(1)) != ocr_y and cur_iso[5:] == parsed_ocr_date[5:]:
+                structured.invoice_date = parsed_ocr_date
+            else:
+                structured.invoice_date = cur_iso
+
+    # 2. Missing GSTIN, receipt number, payment method
+    if not structured.gstin:
+        mg = _GSTIN_RE.search(ocr_text)
+        if mg:
+            structured.gstin = mg.group(1).upper()
+
+    if not structured.receipt_number:
+        mb = _BILL_NO_RE.search(ocr_text)
+        if mb:
+            structured.receipt_number = mb.group(1).strip()
+
+    if not structured.payment_method:
+        low_ocr = ocr_text.lower()
+        if "upi" in low_ocr or "gpay" in low_ocr or "phonepe" in low_ocr or "paytm" in low_ocr:
+            structured.payment_method = "UPI"
+        elif "credit card" in low_ocr or "debit card" in low_ocr or "visa" in low_ocr or "mastercard" in low_ocr:
+            structured.payment_method = "Card"
+        elif re.search(r"\bcash\b", low_ocr):
+            structured.payment_method = "Cash"
+
+    # 3. GST breakup summary fallback (e.g. Indian retail `T: taxable cgst sgst total`)
+    if structured.cgst is None and structured.sgst is None and not (structured.tax_total and structured.tax_total > 0):
+        mgst = _GST_SUMMARY_ROW_RE.search(ocr_text)
+        if mgst:
+            structured.cgst = float(mgst.group(1))
+            structured.sgst = float(mgst.group(2))
+
+    # 4. Line-item qty / unit_price / self-consistent qty*rate verification
+    ocr_rows: List[Tuple[str, float, float, float]] = []
+    for raw_line in ocr_text.splitlines():
+        clean_ln = re.sub(r"\s+", " ", raw_line).strip()
+        mrow = _OCR_ROW_NUMS_RE.match(clean_ln)
+        if mrow:
+            desc_part = mrow.group("desc").strip()
+            # Skip GST breakup summary rows (usually just numeric tax index + taxable)
+            if re.match(r"^(?:\d+|T)\s*[:.]?$", desc_part, re.IGNORECASE):
+                continue
+            q_val = float(mrow.group("qty"))
+            r_val = float(mrow.group("rate"))
+            a_val = float(mrow.group("amt"))
+            if q_val > 0 and r_val > 0 and a_val > 0:
+                ocr_rows.append((desc_part, q_val, r_val, a_val))
+
+    for itm in structured.items or []:
+        best_row = None
+        best_score = 0.0
+        for row in ocr_rows:
+            sc = _desc_token_similarity(itm.name, row[0])
+            if sc > best_score:
+                best_score = sc
+                best_row = row
+        if not best_row or best_score < 0.4:
+            continue
+        _, q_ocr, r_ocr, a_ocr = best_row
+        ocr_math_ok = abs((q_ocr * r_ocr) - a_ocr) <= 0.1
+        vision_matches_qr = abs((q_ocr * r_ocr) - float(itm.price)) <= 0.1
+
+        if vision_matches_qr:
+            # Vision price is confirmed by OCR's qty * rate (even if OCR misread `a_ocr` like 82 vs 62)
+            if abs(itm.qty - 1.0) <= 1e-4 and abs(q_ocr - 1.0) > 1e-4:
+                itm.qty = q_ocr
+            if itm.unit_price is None:
+                itm.unit_price = r_ocr
+        elif ocr_math_ok and (
+            abs(float(itm.price) - a_ocr) <= 5.0
+            or (abs(itm.qty - 1.0) <= 1e-4 and abs(q_ocr - 1.0) > 1e-4 and abs(float(itm.price) - a_ocr) <= 0.15)
+        ):
+            # OCR row passes qty * rate == amt while Vision drifted by a digit (e.g. 58 vs 56) or defaulted qty=1.0
+            itm.price = a_ocr
+            if abs(itm.qty - 1.0) <= 1e-4 or abs(q_ocr - 1.0) > 1e-4:
+                itm.qty = q_ocr
+            if itm.unit_price is None or abs(float(itm.unit_price) - a_ocr) <= 0.15:
+                itm.unit_price = r_ocr
+
+        # Fractional scale weights (e.g. 0.645, 1.980, 0.445) are weight in kg when unit defaulted to 'pcs'
+        if (itm.unit or "pcs").strip().lower() == "pcs" and abs(float(itm.qty) - round(float(itm.qty))) > 1e-4:
+            itm.unit = "kg"
+
+
 @AgentRegistry.register("agent_receipt_vision")
 class ReceiptProcessingAgent(BaseAgent):
     metadata = AgentMetadata(
@@ -220,29 +362,16 @@ class ReceiptProcessingAgent(BaseAgent):
                     confidence=0.0,
                 )
 
-            raw_text_section = (
-                f"\nExtracted OCR / PDF text (verify numbers carefully against the receipt, never invent missing values):\n{ocr_text[:5000]}\n"
-                if ocr_text
-                else ""
-            )
+            note_line = f"\nUser note: {req.user_note}" if req.user_note else ""
             prompt = (
-                "Read this receipt/invoice carefully across all provided pages.\n"
-                "Extract ONLY values visible on the receipt — store unavailable fields as null (never invent values).\n"
-                "Extract: merchant_name, merchant_address, receipt_number, invoice_date (YYYY-MM-DD), invoice_time, gstin, payment_method, "
-                "subtotal, total_discount, taxable_amount, cgst, sgst, igst, other_taxes, tax_inclusive, "
-                "delivery_charge, handling_charge, packaging_charge, platform_fee, other_charges, round_off, bill_total, amount_paid, balance_due, "
-                "transaction category, and ALL line items.\n"
-                f"Allowed transaction categories: {', '.join(TRANSACTION_CATEGORIES)}. Use Misc if unsure.\n"
-                f"Allowed item micro-categories: {', '.join(MICRO_CATEGORIES)}. Use Meat & Seafood for chicken, mutton, fish, prawns; use Misc if unsure.\n"
-                "For each line item: preserve exact printed text in `name`, set `original_price` (before item discount) and `discount` (item-level discount), and `price` (final item amount after item discount). Set `uncertain=true` if blurry.\n"
-                "Distinguish item-level discounts from receipt-level discounts (coupon, promo, bogo, loyalty, cashback, bank_offer, platform, delivery, invoice) in `discounts` so nothing is double-counted.\n"
-                f"Context note: {req.user_note or 'None'}"
-                f"{raw_text_section}\n"
-                "If unreadable, return bill_total as null and empty items.\n"
-                "Output strictly valid JSON matching schema."
+                "Extract merchant, invoice_date, bill_total, all line items, GST, and payment_method from this receipt."
+                f"\nCategory must be one of: {', '.join(TRANSACTION_CATEGORIES)}. Item category must be one of: {', '.join(MICRO_CATEGORIES)}."
+                f"{note_line}"
             )
 
             if use_vision:
+                # Visual inspection uses the image cleanly so noisy OCR numbers do not bias vision digits;
+                # OCR findings are merged deterministically below via _merge_ocr_and_vision.
                 res = self.model_adapter.chat_structured(
                     messages=[{"role": "user", "content": prompt}],
                     schema=ReceiptSchema,
@@ -251,6 +380,8 @@ class ReceiptProcessingAgent(BaseAgent):
                     temperature=0.0,
                 )
             else:
+                if ocr_text:
+                    prompt = f"{prompt}\n\nOCR text:\n{ocr_text[:4500]}"
                 res = self.model_adapter.chat_structured(
                     messages=[{"role": "user", "content": prompt}],
                     schema=ReceiptSchema,
@@ -269,6 +400,8 @@ class ReceiptProcessingAgent(BaseAgent):
                 )
 
             structured: ReceiptSchema = res["structured"]
+            if ocr_text:
+                _merge_ocr_and_vision(structured, ocr_text)
             merchant_raw = (structured.merchant or "").strip()
             merchant_clean = clean_merchant_name(merchant_raw) or merchant_raw
 
@@ -321,6 +454,8 @@ class ReceiptProcessingAgent(BaseAgent):
                         category=micro_cat,
                         qty=norm["quantity"],
                         unit=norm["unit"],
+                        normalized_quantity=norm["normalized_quantity"],
+                        normalized_unit=norm["normalized_unit"],
                         unit_price=norm["unit_price"],
                         original_price=orig_price,
                         discount=item_disc,
@@ -343,6 +478,7 @@ class ReceiptProcessingAgent(BaseAgent):
                 ).model_dump()
                 for d in (getattr(structured, "discounts", None) or [])
                 if float(d.amount or 0.0) > 0
+                and not re.search(r"(?:saved\s+(?:rs\.?\s*)?.*on\s+mrp|mrp\s*savings|you\s*saved|total\s*savings)", str(d.label or ""), re.IGNORECASE)
             ]
 
             # Track provenance for top-level receipt fields (printed/ocr vs ai_interpreted)

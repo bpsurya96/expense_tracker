@@ -136,6 +136,30 @@ class TestModelAdapterAndHealth(unittest.TestCase):
         self.assertIn("ram_total_gb", res_hw)
         self.assertIn("gpu_available", res_hw)
 
+    def test_05_chat_structured_disables_thinking_and_stops_on_timeout(self):
+        mock_client = MagicMock()
+        msg = MagicMock()
+        msg.content = '{"answer": "ok"}'
+        resp = MagicMock()
+        resp.message = msg
+        mock_client.chat.return_value = resp
+
+        adapter = ModelAdapter(max_retries=2)
+        adapter._cached_client = mock_client
+        adapter._cached_client_key = (adapter.host, adapter.timeout_seconds)
+
+        res = adapter.chat_structured([{"role": "user", "content": "hi"}], _DummySchema, role="vision")
+        self.assertTrue(res["ok"])
+        self.assertEqual(mock_client.chat.call_args.kwargs.get("think"), False)
+
+        # Timeout must not retry repeatedly
+        mock_client.chat.reset_mock()
+        mock_client.chat.side_effect = TimeoutError("Read timed out")
+        res_to = adapter.chat_structured([{"role": "user", "content": "hi"}], _DummySchema, role="vision")
+        self.assertFalse(res_to["ok"])
+        self.assertEqual(res_to["error_type"], "timeout")
+        self.assertEqual(mock_client.chat.call_count, 1)
+
 
 class TestMigration007Safety(unittest.TestCase):
     def test_01_migration_007_preserves_counts_and_is_reversible(self):

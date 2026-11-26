@@ -254,7 +254,7 @@ class ModelAdapter:
                     return {"ok": True, "elapsed_ms": elapsed_ms, **payload}
                 except Exception as exc:
                     last_err_info = _classify_ollama_error(exc, target_model, self.host)
-                    if last_err_info["error_type"] in ("model_not_installed",):
+                    if last_err_info["error_type"] in ("model_not_installed", "timeout", "feature_disabled"):
                         break
                     if attempt < attempts - 1:
                         time.sleep(min(0.5 * (attempt + 1), 1.5))
@@ -281,10 +281,13 @@ class ModelAdapter:
         role: Optional[str] = None,
         images: Optional[List[str]] = None,
         temperature: float = 0.0,
+        think: Optional[bool] = False,
     ) -> Dict[str, Any]:
         """
         Invokes local Ollama with structured output enforcement.
         Explicitly routes by role ('vision' when images are present or role='vision', else 'chat').
+        Disables thinking mode (`think=False`) by default so thinking models like qwen3.5:4b
+        produce structured JSON rapidly without timing out.
         """
         effective_role = role or ("vision" if images else "chat")
         target_model = self.resolve_model(role=effective_role, model=model)
@@ -306,16 +309,23 @@ class ModelAdapter:
         client = self.get_client()
 
         def _call():
-            response = client.chat(
-                model=target_model,
-                messages=formatted_msgs,
-                format=schema.model_json_schema(),
-                options={
+            kwargs: Dict[str, Any] = {
+                "model": target_model,
+                "messages": formatted_msgs,
+                "format": schema.model_json_schema(),
+                "options": {
                     "temperature": temperature,
                     "num_ctx": self.context_window,
                 },
-                keep_alive=self.keep_alive,
-            )
+                "keep_alive": self.keep_alive,
+            }
+            if think is not None:
+                kwargs["think"] = think
+            try:
+                response = client.chat(**kwargs)
+            except TypeError:
+                kwargs.pop("think", None)
+                response = client.chat(**kwargs)
             raw_text = response.message.content
             parsed = schema.model_validate_json(raw_text)
             return {

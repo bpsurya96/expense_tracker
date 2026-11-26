@@ -210,7 +210,13 @@ def reconcile_receipt_financials(receipt: Dict[str, Any]) -> Dict[str, Any]:
             sum_item_discounts += disc
             if unit_price is not None and qty > 0:
                 calc_orig = round(qty * float(unit_price), 2)
-                if abs(calc_orig - orig_p_val) > 1.5 and abs(calc_orig - final_p) > 1.5:
+                # Also accept per-kg / per-L rate when qty is recorded in g or ml (e.g. 500 g * ₹90/kg = ₹45)
+                item_unit = str(itm.get("unit") or "").strip().lower()
+                per_base_matches = False
+                if item_unit in ("g", "gm", "gms", "gram", "grams", "ml"):
+                    calc_base = round((qty / 1000.0) * float(unit_price), 2)
+                    per_base_matches = abs(calc_base - orig_p_val) <= 1.5 or abs(calc_base - final_p) <= 1.5
+                if not per_base_matches and abs(calc_orig - orig_p_val) > 1.5 and abs(calc_orig - final_p) > 1.5:
                     item_math_warnings.append(
                         f"{itm.get('normalized_name') or itm.get('name') or 'Item'}: "
                         f"{qty:g} × ₹{float(unit_price):.2f} = ₹{calc_orig:.2f} vs line ₹{orig_p_val:.2f}"

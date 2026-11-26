@@ -515,18 +515,33 @@ def normalize_product_item(
     final_qty = float(quantity) if quantity is not None and float(quantity) > 0 else None
 
     if emb_qty is not None and emb_unit is not None:
-        # If caller left defaults (1.0 / pcs) while description explicitly states e.g. '500ML' or '12 PCS'
-        if final_qty is None or (final_qty == 1.0 and (raw_unit is None or raw_unit == "pcs")):
+        unit_price_matches_qty = (
+            final_qty is not None
+            and unit_price is not None
+            and float(unit_price) > 0
+            and float(line_price) > 0
+            and abs(final_qty * float(unit_price) - float(line_price)) <= 1.0
+            and abs(emb_qty * float(unit_price) - float(line_price)) > 1.0
+        )
+        # If caller left defaults (1.0 / pcs) while description explicitly states pack size (unless unit_price*qty already matches line_price)
+        if not unit_price_matches_qty and (final_qty is None or (final_qty == 1.0 and (raw_unit is None or raw_unit == "pcs"))):
             final_qty = emb_qty
             final_unit = emb_unit
-        else:
+        elif final_qty is None:
+            final_qty = 1.0
             final_unit = raw_unit or emb_unit
+        else:
+            final_unit = raw_unit or (emb_unit if unit_price_matches_qty is False else "pcs")
     else:
         final_qty = final_qty if final_qty is not None else 1.0
-        final_unit = raw_unit or "pcs"
+        # Non-integer decimal quantities (e.g. 0.645, 1.980) with default 'pcs' indicate scale weight in kg
+        if (raw_unit is None or raw_unit == "pcs") and abs(final_qty - round(final_qty)) > 1e-4:
+            final_unit = "kg"
+        else:
+            final_unit = raw_unit or "pcs"
 
     norm_qty, norm_unit = to_base_quantity_and_unit(final_qty, final_unit)
-    pack_size = format_pack_size(emb_qty, emb_unit) if (emb_qty is not None and emb_unit) else format_pack_size(final_qty, final_unit)
+    pack_size = format_pack_size(emb_qty, emb_unit) if (emb_qty is not None and emb_unit) else ""
 
     # 2. Fees / Taxes / Discounts keep clean descriptive names
     if item_type != "PRODUCT":
@@ -551,7 +566,8 @@ def normalize_product_item(
 
     # 3. Clean product name while preserving variants and extracting brand
     candidate = re.sub(r"[^\w\s'&/-]", " ", without_qty.lower())
-    candidate = re.sub(r"\s+", " ", candidate).strip()
+    candidate = re.sub(r"(?:^|\s)[-/]+|[-/]+(?=\s|$)", " ", candidate)
+    candidate = re.sub(r"\s+", " ", candidate).strip(" -/")
 
     brand, after_brand = _extract_brand(candidate, explicit_brand=explicit_brand)
 
@@ -599,6 +615,14 @@ def normalize_product_item(
         canonical_name = original.title()
 
     micro_category = infer_micro_category(canonical_name, item_type=item_type, ai_micro_category=ai_micro_category)
+
+    # Preserve fixed pack sizes (e.g. '72.5 g', '1 L'); leave variable scale weights empty
+    # so 0.645 kg Carrot and 1.200 kg Carrot merge under one loose-weight product.
+    if not pack_size and not (
+        final_unit in ("kg", "g", "L", "ml")
+        and (abs(final_qty - round(final_qty)) > 1e-4 or micro_category in ("Fruits & Veg", "Meat & Seafood"))
+    ):
+        pack_size = format_pack_size(final_qty, final_unit) if emb_qty is None and final_unit in ("L", "ml", "kg", "g") else ""
 
     calc_unit_price = (
         round(float(unit_price), 2)

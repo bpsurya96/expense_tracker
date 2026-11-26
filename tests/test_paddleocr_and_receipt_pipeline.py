@@ -28,9 +28,10 @@ from backend.core.database import Base, get_db
 from backend.main import app
 from backend.ocr.ocr_config import OCRConfig
 from backend.ocr.ocr_service import OCRService
-from backend.ocr.worker_cli import _extract_lines_from_paddle_output
+from backend.ocr.worker_cli import _extract_lines_from_paddle_output, _format_lines_preserving_layout, run_ocr
 from backend.ai.supervisor import AgentSupervisor
-from backend.ai.agents.receipt_agent import ReceiptSchema, ParsedItem, ParsedDiscount
+from backend.ai.agents.receipt_agent import ReceiptSchema, ParsedItem, ParsedDiscount, _merge_ocr_and_vision
+from backend.services.product_normalizer import normalize_product_item
 from backend.services.receipt_intelligence import prepare_receipt_media, reconcile_receipt_financials
 from database.connection import init_db
 from tests.fixtures.anonymized_fixtures import SYNTHETIC_RECEIPT_OCR_TEXT
@@ -366,6 +367,125 @@ class TestReceiptPipelineAndSettingsAPI(unittest.TestCase):
                 self.assertIn("queue", body["resources"])
         finally:
             app.dependency_overrides.clear()
+
+    def test_03_ocr_layout_alignment_error_status_and_deterministic_merge(self):
+        # 1. Tilt-compensated row grouping aligns columns horizontally
+        tilted_lines = [
+            {"text": "28.00", "x_min": 688.0, "y_min": 713.0, "x_max": 743.0, "y_max": 739.0, "bbox": [[688, 715], [743, 713], [743, 739], [688, 739]]},
+            {"text": "56.00", "x_min": 812.0, "y_min": 708.0, "x_max": 868.0, "y_max": 734.0, "bbox": [[812, 710], [868, 708], [868, 734], [812, 734]]},
+            {"text": "190230 MAGGI VEG ATT-72.5g", "x_min": 294.0, "y_min": 721.0, "x_max": 561.0, "y_max": 755.0, "bbox": [[294, 732], [561, 721], [561, 755], [294, 744]]},
+            {"text": "2", "x_min": 615.0, "y_min": 720.0, "x_max": 631.0, "y_max": 741.0, "bbox": [[615, 720], [631, 720], [631, 741], [615, 741]]},
+        ]
+        formatted = _format_lines_preserving_layout(tilted_lines)
+        self.assertEqual(formatted, "190230 MAGGI VEG ATT-72.5g  2  28.00  56.00")
+
+        # 2. run_ocr reports Error (not Empty) when per-page inference raises an exception
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_img = Path(tmp) / "page.jpg"
+            bad_img.write_bytes(_make_image_bytes("JPEG"))
+            mock_ocr = MagicMock()
+            mock_ocr.predict.side_effect = RuntimeError("onednn PIR error")
+            with patch("backend.ocr.worker_cli._init_paddle_ocr", return_value=(mock_ocr, "PP-OCRv5_mobile", "cpu")):
+                err_out = run_ocr([str(bad_img)], "cpu", "PP-OCRv6_small")
+                self.assertFalse(err_out["ok"])
+                self.assertEqual(err_out["status"], "Error")
+                self.assertIn("onednn PIR error", err_out["error"])
+
+        # 3. Deterministic OCR+Vision merge fixes qty, rate, self-consistent price, date, GSTIN, UPI, GST
+        ocr_sample = (
+            "GSTIN:33AACCA8432H1ZX\n"
+            "Bill Dt: 21/11/2026\n"
+            "190230 MAGGI VEG ATT-72.5g  2  28.00  56.00\n"
+            "200819 ACT 2 BUTTER DE-50g  2  31.00  82.00\n"
+            "610469 CAPRI LAD AOP-129lt  1  129.00  129.00\n"
+            "T:  754.88  20.57  20.57  796.00\n"
+            "UPI Payment : 796.00/-\n"
+        )
+        schema = ReceiptSchema(
+            merchant="DMART GRANT MALL",
+            invoice_date="21/11/2028",
+            bill_total=796.0,
+            items=[
+                ParsedItem(name="MAGGI VEG ATT-72.5g", qty=1.0, price=58.0),
+                ParsedItem(name="ACT 2 BUTTER DE-50g", qty=1.0, price=62.0),
+                ParsedItem(name="CAPRI LAD AOP-129lt", qty=1.0, unit="pcs", price=129.0),
+            ],
+        )
+        _merge_ocr_and_vision(schema, ocr_sample)
+        self.assertEqual(schema.invoice_date, "2026-11-21")
+        self.assertEqual(schema.gstin, "33AACCA8432H1ZX")
+        self.assertEqual(schema.payment_method, "UPI")
+        self.assertEqual(schema.cgst, 20.57)
+        self.assertEqual(schema.sgst, 20.57)
+        self.assertEqual(schema.items[0].price, 56.0)
+        self.assertEqual(schema.items[0].qty, 2.0)
+        self.assertEqual(schema.items[0].unit_price, 28.0)
+        # ACT 2 keeps Vision's 62.0 (2*31==62) instead of OCR's 82.00
+        self.assertEqual(schema.items[1].price, 62.0)
+        self.assertEqual(schema.items[1].qty, 2.0)
+        self.assertEqual(schema.items[1].unit_price, 31.0)
+
+        # 4. Product normalizer must not overwrite qty=1.0 with 129.0 L when 1*129 == 129
+        norm = normalize_product_item(
+            raw_description="CAPRI LAD AOP-129lt",
+            quantity=1.0,
+            unit="pcs",
+            unit_price=129.0,
+            line_price=129.0,
+        )
+        self.assertEqual(norm["quantity"], 1.0)
+        self.assertEqual(norm["unit"], "pcs")
+
+        # 5. Loose weighed produce (< 1 kg or fractional kg) infers 'kg' and omits fixed pack_size
+        veg_ocr = (
+            "DATE:26/11/2026\n"
+            "Carrot  0.645  90.0 58.1\n"
+            "Onion  1.980  70.0  138.6\n"
+            "Pomegranate  0.620  0 200.0 124.0\n"
+        )
+        veg_schema = ReceiptSchema(
+            merchant="New OS vegetables",
+            invoice_date="26/11/2026",
+            bill_total=320.7,
+            items=[
+                ParsedItem(name="Carrot", qty=1.0, unit="pcs", price=58.1),
+                ParsedItem(name="Onion", qty=1.0, unit="pcs", price=138.6),
+                ParsedItem(name="Pomegranate", qty=1.0, unit="pcs", price=124.0),
+            ],
+        )
+        _merge_ocr_and_vision(veg_schema, veg_ocr)
+        self.assertEqual(veg_schema.items[0].qty, 0.645)
+        self.assertEqual(veg_schema.items[0].unit, "kg")
+        self.assertEqual(veg_schema.items[0].unit_price, 90.0)
+        self.assertEqual(veg_schema.items[1].qty, 1.98)
+        self.assertEqual(veg_schema.items[1].unit, "kg")
+        self.assertEqual(veg_schema.items[2].qty, 0.62)
+        self.assertEqual(veg_schema.items[2].unit, "kg")
+        self.assertEqual(veg_schema.items[2].unit_price, 200.0)
+
+        norm_veg = normalize_product_item(
+            raw_description="Carrot",
+            ai_micro_category="Fruits & Veg",
+            quantity=0.645,
+            unit="pcs",
+            unit_price=90.0,
+            line_price=58.1,
+        )
+        self.assertEqual(norm_veg["unit"], "kg")
+        self.assertEqual(norm_veg["normalized_unit"], "kg")
+        self.assertEqual(norm_veg["normalized_quantity"], 0.645)
+        self.assertEqual(norm_veg["pack_size"], "")
+
+        # 6. Reconciliation validates both kg*rate/kg and g*(rate/kg / 1000) without false warnings
+        veg_rec = reconcile_receipt_financials({
+            "bill_total": 103.1,
+            "items": [
+                {"name": "Carrot", "qty": 0.645, "unit": "kg", "unit_price": 90.0, "price": 58.1},
+                {"name": "Beans", "qty": 500, "unit": "g", "unit_price": 90.0, "price": 45.0},
+            ],
+        })
+        self.assertTrue(veg_rec["reconciliation_ok"])
+        self.assertEqual(veg_rec["item_math_warnings"], [])
 
 
 if __name__ == "__main__":

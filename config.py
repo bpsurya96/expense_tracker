@@ -114,7 +114,7 @@ OLLAMA_EMBED_MODEL = (os.getenv("OLLAMA_EMBED_MODEL") or "").strip() or "qwen3-e
 
 OLLAMA_NUM_PARALLEL = int(os.getenv("OLLAMA_NUM_PARALLEL", "1"))
 OLLAMA_MAX_LOADED_MODELS = int(os.getenv("OLLAMA_MAX_LOADED_MODELS", "1"))
-OLLAMA_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "60"))
+OLLAMA_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "90"))
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "5m").strip() or "5m"
 OLLAMA_CONTEXT_WINDOW = int(os.getenv("OLLAMA_CONTEXT_WINDOW", "8192"))
 OLLAMA_MAX_RETRIES = int(os.getenv("OLLAMA_MAX_RETRIES", "2"))
@@ -137,7 +137,7 @@ if OCR_DEVICE not in ("cpu", "gpu"):
     OCR_DEVICE = "cpu"
 OCR_MODEL_NAME = (os.getenv("OCR_MODEL_NAME", "PP-OCRv6_small").strip() or "PP-OCRv6_small")
 OCR_PYTHON_PATH = (os.getenv("OCR_PYTHON_PATH") or str(REPO_ROOT / ".venv-ocr" / "bin" / "python")).strip()
-OCR_TIMEOUT_SECONDS = float(os.getenv("OCR_TIMEOUT_SECONDS", "45"))
+OCR_TIMEOUT_SECONDS = float(os.getenv("OCR_TIMEOUT_SECONDS", "60"))
 
 # === Receipt Processing Limits ===
 RECEIPT_MAX_PAGES = int(os.getenv("RECEIPT_MAX_PAGES", "6"))

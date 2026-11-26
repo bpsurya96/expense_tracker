@@ -364,12 +364,36 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
   const reconciliationDiff = grandTotalNum != null ? grandTotalNum - expectedTotal : 0;
   const isReconciled = grandTotalNum == null || Math.abs(reconciliationDiff) <= 1.0;
 
+  const effectiveRateMultiplier = (qty: number, unit: string): number => {
+    const u = (unit || '').toLowerCase();
+    return u === 'g' || u === 'ml' ? qty / 1000 : qty;
+  };
+
+  const rateUnitLabel = (unit: string): string => {
+    const u = (unit || 'pcs').toLowerCase();
+    if (u === 'g' || u === 'kg') return 'kg';
+    if (u === 'ml' || u === 'l') return 'L';
+    return u;
+  };
+
   const updateItemField = (tempId: string, patch: Partial<ReviewItem>) => {
     setItems((prev) =>
       prev.map((itm) => {
         if (itm.temp_id !== tempId) return itm;
         const next = { ...itm, ...patch, user_corrected: true, uncertain: patch.uncertain ?? false };
-        if ('original_price' in patch || 'discount' in patch) {
+        if (
+          ('qty' in patch || 'unit_price' in patch || 'unit' in patch) &&
+          next.unit_price != null &&
+          !('original_price' in patch) &&
+          !('price' in patch)
+        ) {
+          const calcOrig = Math.max(
+            0,
+            Number((effectiveRateMultiplier(next.qty || 0, next.unit) * next.unit_price).toFixed(2))
+          );
+          next.original_price = calcOrig;
+          next.price = Math.max(0, Number((calcOrig - (next.discount || 0)).toFixed(2)));
+        } else if ('original_price' in patch || 'discount' in patch) {
           if (!('price' in patch)) {
             next.price = Math.max(0, Number(((next.original_price || 0) - (next.discount || 0)).toFixed(2)));
           }
@@ -469,6 +493,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
             normalized_name: i.normalized_name || i.name,
             brand: i.brand || null,
             variant: i.variant || null,
+            pack_size: i.pack_size || null,
             micro_category: i.micro_category,
             qty: i.qty || 1,
             unit: i.unit || 'pcs',
@@ -845,7 +870,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                       }
                     />
                   </div>
-                  <div className="col-span-11 sm:col-span-3 space-y-1">
+                  <div className="col-span-11 sm:col-span-5 space-y-1">
                     <div className="flex items-center gap-1 flex-wrap">
                       {itm.user_corrected ? (
                         <Badge tone="teal">User Corrected</Badge>
@@ -868,7 +893,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                       }
                       className="w-full px-2 py-1.5 rounded-lg border border-border bg-surface font-semibold text-ink"
                     />
-                    <div className="grid grid-cols-2 gap-1">
+                    <div className="grid grid-cols-4 gap-1">
                       <input
                         type="text"
                         value={itm.brand}
@@ -883,6 +908,25 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                         onChange={(e) => updateItemField(itm.temp_id, { variant: e.target.value })}
                         className="w-full px-2 py-1 rounded border border-border bg-surface text-[11px] text-ink"
                       />
+                      <input
+                        type="text"
+                        value={itm.pack_size}
+                        placeholder="Pack (e.g. 500 g)"
+                        title="Fixed package size (leave blank for loose weight items like kg)"
+                        onChange={(e) => updateItemField(itm.temp_id, { pack_size: e.target.value })}
+                        className="w-full px-2 py-1 rounded border border-border bg-surface text-[11px] text-ink"
+                      />
+                      <select
+                        value={itm.micro_category}
+                        onChange={(e) => updateItemField(itm.temp_id, { micro_category: e.target.value, uncertain: false })}
+                        className="w-full px-1.5 py-1 rounded border border-border bg-surface text-[11px] text-ink"
+                      >
+                        {microCategories.map((mc) => (
+                          <option key={mc} value={mc}>
+                            {mc}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                     {itm.original_description &&
                       itm.original_description.toLowerCase() !== itm.normalized_name.toLowerCase() && (
@@ -913,61 +957,93 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                       </select>
                     )}
                   </div>
-                  <select
-                    value={itm.micro_category}
-                    onChange={(e) => updateItemField(itm.temp_id, { micro_category: e.target.value, uncertain: false })}
-                    className="col-span-6 sm:col-span-2 px-2 py-1.5 rounded-lg border border-border bg-surface text-ink"
-                  >
-                    {microCategories.map((mc) => (
-                      <option key={mc} value={mc}>
-                        {mc}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={itm.qty}
-                    onChange={(e) => updateItemField(itm.temp_id, { qty: parseFloat(e.target.value) || 0 })}
-                    placeholder="Qty"
-                    className="col-span-3 sm:col-span-1 px-2 py-1.5 rounded-lg border border-border bg-surface text-ink tabular-nums"
-                  />
-                  <input
-                    type="text"
-                    value={itm.unit}
-                    onChange={(e) => updateItemField(itm.temp_id, { unit: e.target.value })}
-                    placeholder="Unit"
-                    className="col-span-3 sm:col-span-1 px-2 py-1.5 rounded-lg border border-border bg-surface text-ink"
-                  />
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={itm.original_price}
-                    onChange={(e) =>
-                      updateItemField(itm.temp_id, { original_price: parseFloat(e.target.value) || 0 })
-                    }
-                    title="Original Price"
-                    placeholder="Orig"
-                    className="col-span-4 sm:col-span-1 px-2 py-1.5 rounded-lg border border-border bg-surface text-ink tabular-nums"
-                  />
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={itm.discount}
-                    onChange={(e) => updateItemField(itm.temp_id, { discount: parseFloat(e.target.value) || 0 })}
-                    title="Item Discount"
-                    placeholder="Disc"
-                    className="col-span-4 sm:col-span-1 px-2 py-1.5 rounded-lg border border-border bg-surface text-success tabular-nums"
-                  />
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={itm.price}
-                    onChange={(e) => updateItemField(itm.temp_id, { price: parseFloat(e.target.value) || 0 })}
-                    title="Final Item Price"
-                    placeholder="Final"
-                    className="col-span-4 sm:col-span-1 px-2 py-1.5 rounded-lg border border-border bg-surface font-bold text-ink tabular-nums"
-                  />
+                  <div className="col-span-12 sm:col-span-5 grid grid-cols-6 gap-1.5 items-end">
+                    <label className="space-y-0.5">
+                      <span className="block text-[10px] text-slate">Qty</span>
+                      <input
+                        type="number"
+                        step="0.001"
+                        value={itm.qty}
+                        onChange={(e) => updateItemField(itm.temp_id, { qty: parseFloat(e.target.value) || 0 })}
+                        placeholder="Qty"
+                        className="w-full px-1.5 py-1.5 rounded-lg border border-border bg-surface text-ink tabular-nums"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="block text-[10px] text-slate">Unit</span>
+                      <select
+                        value={itm.unit}
+                        onChange={(e) => updateItemField(itm.temp_id, { unit: e.target.value })}
+                        title="Purchase unit (pcs/pack for count, kg/g/L/ml for weight/volume)"
+                        className="w-full px-1 py-1.5 rounded-lg border border-border bg-surface text-ink"
+                      >
+                        {['pcs', 'kg', 'g', 'L', 'ml', 'pack', 'dozen'].includes(itm.unit) ? null : (
+                          <option value={itm.unit}>{itm.unit}</option>
+                        )}
+                        <option value="pcs">pcs</option>
+                        <option value="kg">kg</option>
+                        <option value="g">g</option>
+                        <option value="L">L</option>
+                        <option value="ml">ml</option>
+                        <option value="pack">pack</option>
+                        <option value="dozen">dozen</option>
+                      </select>
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="block text-[10px] text-slate">Rate/{rateUnitLabel(itm.unit)}</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={itm.unit_price ?? ''}
+                        onChange={(e) =>
+                          updateItemField(itm.temp_id, {
+                            unit_price: e.target.value === '' ? null : parseFloat(e.target.value) || 0,
+                          })
+                        }
+                        title={`Rate per ${rateUnitLabel(itm.unit)} (Qty × Rate = Amount)`}
+                        placeholder={`/${rateUnitLabel(itm.unit)}`}
+                        className="w-full px-1.5 py-1.5 rounded-lg border border-border bg-surface text-ink tabular-nums"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="block text-[10px] text-slate">Orig</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={itm.original_price}
+                        onChange={(e) =>
+                          updateItemField(itm.temp_id, { original_price: parseFloat(e.target.value) || 0 })
+                        }
+                        title="Original Price"
+                        placeholder="Orig"
+                        className="w-full px-1.5 py-1.5 rounded-lg border border-border bg-surface text-ink tabular-nums"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="block text-[10px] text-slate">Disc</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={itm.discount}
+                        onChange={(e) => updateItemField(itm.temp_id, { discount: parseFloat(e.target.value) || 0 })}
+                        title="Item Discount"
+                        placeholder="Disc"
+                        className="w-full px-1.5 py-1.5 rounded-lg border border-border bg-surface text-success tabular-nums"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="block text-[10px] text-slate">Final</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={itm.price}
+                        onChange={(e) => updateItemField(itm.temp_id, { price: parseFloat(e.target.value) || 0 })}
+                        title="Final Item Price"
+                        placeholder="Final"
+                        className="w-full px-1.5 py-1.5 rounded-lg border border-border bg-surface font-bold text-ink tabular-nums"
+                      />
+                    </label>
+                  </div>
                   <div className="col-span-12 sm:col-span-1 flex justify-end gap-1">
                     <button
                       type="button"

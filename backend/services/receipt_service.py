@@ -503,6 +503,7 @@ class ReceiptService:
                 "normalized_name": str(itm.get("normalized_name") or itm.get("name") or "Item").strip(),
                 "brand": (itm.get("brand") or "").strip() or None,
                 "variant": (itm.get("variant") or "").strip() or None,
+                "pack_size": itm.get("pack_size").strip() if isinstance(itm.get("pack_size"), str) else None,
                 "category": micro,
                 "qty": float(itm.get("qty") or 1.0),
                 "unit": str(itm.get("unit") or "pcs").strip(),
