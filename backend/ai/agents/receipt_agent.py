@@ -1,14 +1,17 @@
 """
 Agent 2: Receipt Processing Agent
-Vision-capable agent that extracts merchant, grand total, and individual line items from bill photos.
+Combines optional PaddleOCR text extraction + Qwen Vision inspection cleanly
+without inventing missing values, and tracks provenance (printed / ocr / ai).
 """
 
 import os
+import re
 import tempfile
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 from pydantic import BaseModel, Field
 
+from backend.core.config import settings
 from backend.ai.base_agent import BaseAgent, AgentMetadata, AgentRegistry
 from backend.ai.contracts import (
     ExtractionItemData,
@@ -106,14 +109,56 @@ class ReceiptSchema(BaseModel):
     confidence: float = Field(default=0.9, ge=0.0, le=1.0)
 
 
+def assess_ocr_for_vision_escalation(
+    ocr_result: Optional[Dict[str, Any]],
+    raw_text_hint: Optional[str],
+) -> Tuple[bool, List[str]]:
+    """
+    Determine whether the original receipt image should be sent to Qwen Vision
+    alongside OCR text (incomplete OCR, complex layout, unclear descriptions, or discounts/totals).
+    """
+    reasons: List[str] = []
+    text = (raw_text_hint or "").strip()
+
+    if not ocr_result or not ocr_result.get("ok"):
+        if not text:
+            reasons.append("OCR unavailable or produced no text")
+        else:
+            reasons.append("OCR engine inactive — verifying embedded text with vision")
+        return True, reasons
+
+    if len(text) < 60:
+        reasons.append("OCR text is short or incomplete")
+
+    avg_conf = float(ocr_result.get("avg_confidence") or 0.0)
+    if 0.0 < avg_conf < 0.85:
+        reasons.append(f"OCR confidence below threshold ({avg_conf:.2f})")
+
+    low = text.lower()
+    if not re.search(r"(?:total|grand\s*total|net\s*payable|amount\s*paid|payable)\D{0,15}\d", low):
+        reasons.append("Totals require visual verification")
+
+    if any(k in low for k in ("discount", "coupon", "savings", "off", "gst", "cgst", "sgst", "round off")):
+        reasons.append("Discounts or taxes require visual layout verification")
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) >= 12:
+        reasons.append("Multi-line or complex receipt layout")
+
+    if not reasons:
+        # Even when OCR looks clean, vision helps verify column alignment if enabled
+        return False, []
+    return True, reasons
+
+
 @AgentRegistry.register("agent_receipt_vision")
 class ReceiptProcessingAgent(BaseAgent):
     metadata = AgentMetadata(
         agent_id="agent_receipt_vision",
         name="Receipt Processing Agent",
-        description="Reads receipt photos and PDFs, extracts printed grand total, and parses individual line items.",
+        description="Reads receipt photos and PDFs via PaddleOCR + Qwen Vision, extracts grand total and line items.",
         model_role="vision",
-        timeout_seconds=30
+        timeout_seconds=60
     )
 
     def execute(self, payload: Dict[str, Any], context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -122,6 +167,7 @@ class ReceiptProcessingAgent(BaseAgent):
             image_paths=payload.get("image_paths"),
             image_bytes=payload.get("image_bytes"),
             raw_text_hint=payload.get("raw_text_hint"),
+            ocr_result=payload.get("ocr_result"),
             user_note=str(payload.get("user_note") or ""),
             sms_amount=float(payload.get("sms_amount") if payload.get("sms_amount") is not None else (payload.get("amount") or 0.0)),
             filename=str(payload.get("filename") or "receipt.jpg"),
@@ -152,18 +198,31 @@ class ReceiptProcessingAgent(BaseAgent):
                 temp_created_path = tmp.name
                 target_images = [temp_created_path]
 
-            if not target_images:
+            ocr_text = (req.raw_text_hint or "").strip()
+            if not target_images and not ocr_text:
                 return build_agent_response(
                     ok=False,
                     data=None,
-                    error="No readable receipt image path or image bytes provided.",
+                    error="No readable receipt image path, image bytes, or OCR text provided.",
+                    model_used="none",
+                    confidence=0.0,
+                )
+
+            needs_vision, vision_reasons = assess_ocr_for_vision_escalation(req.ocr_result, ocr_text)
+            use_vision = bool(target_images) and bool(settings.ENABLE_VISION) and (needs_vision or not ocr_text)
+
+            if not use_vision and not ocr_text:
+                return build_agent_response(
+                    ok=False,
+                    data=None,
+                    error="Vision processing is disabled and no OCR text was extracted.",
                     model_used="none",
                     confidence=0.0,
                 )
 
             raw_text_section = (
-                f"\nExtracted digital PDF text (use alongside image, verify numbers carefully):\n{req.raw_text_hint[:4000]}\n"
-                if req.raw_text_hint
+                f"\nExtracted OCR / PDF text (verify numbers carefully against the receipt, never invent missing values):\n{ocr_text[:5000]}\n"
+                if ocr_text
                 else ""
             )
             prompt = (
@@ -183,18 +242,29 @@ class ReceiptProcessingAgent(BaseAgent):
                 "Output strictly valid JSON matching schema."
             )
 
-            res = self.model_adapter.chat_structured(
-                messages=[{"role": "user", "content": prompt}],
-                schema=ReceiptSchema,
-                images=target_images,
-                temperature=0.0
-            )
+            if use_vision:
+                res = self.model_adapter.chat_structured(
+                    messages=[{"role": "user", "content": prompt}],
+                    schema=ReceiptSchema,
+                    role="vision",
+                    images=target_images,
+                    temperature=0.0,
+                )
+            else:
+                res = self.model_adapter.chat_structured(
+                    messages=[{"role": "user", "content": prompt}],
+                    schema=ReceiptSchema,
+                    role="chat",
+                    images=None,
+                    temperature=0.0,
+                )
+
             if not res.get("ok") or res.get("structured") is None:
                 return build_agent_response(
                     ok=False,
                     data=None,
-                    error=res.get("error") or "Receipt vision extraction failed.",
-                    model_used=res.get("model") or "vision",
+                    error=res.get("error") or "Receipt extraction failed.",
+                    model_used=res.get("model") or ("vision" if use_vision else "chat"),
                     confidence=0.0,
                 )
 
@@ -202,18 +272,19 @@ class ReceiptProcessingAgent(BaseAgent):
             merchant_raw = (structured.merchant or "").strip()
             merchant_clean = clean_merchant_name(merchant_raw) or merchant_raw
 
-            # Detect unreadable receipt responses rather than pretending extraction succeeded
             unreadable_markers = {"unknown", "unreadable", "n/a", "none", ""}
             if merchant_clean.lower() in unreadable_markers and structured.bill_total is None and not structured.items:
                 return build_agent_response(
                     ok=False,
                     data=None,
-                    error="Receipt image could not be read reliably.",
+                    error="Receipt could not be read reliably.",
                     model_used=res.get("model") or "vision",
                     confidence=0.0,
                 )
 
             resolved_txn_category, _ = resolve_ai_transaction_category(structured.category)
+            has_ocr = bool(ocr_text and req.ocr_result and req.ocr_result.get("ok"))
+            item_source = "ocr+ai" if (has_ocr and use_vision) else ("ai_vision" if use_vision else "ocr+ai")
 
             items_payload = []
             for itm in structured.items:
@@ -237,6 +308,9 @@ class ReceiptProcessingAgent(BaseAgent):
                 else:
                     orig_price = round(float(orig_price), 2)
 
+                # Mark if description appeared verbatim in OCR text ('printed'/'ocr' verified)
+                in_ocr = bool(ocr_text and norm["original_description"].lower() in ocr_text.lower())
+
                 items_payload.append(
                     ExtractionItemData(
                         name=norm["original_description"],
@@ -253,8 +327,10 @@ class ReceiptProcessingAgent(BaseAgent):
                         tax=float(itm.tax) if getattr(itm, "tax", None) is not None else None,
                         price=norm["line_price"],
                         item_type=norm["item_type"],
+                        pack_size=norm.get("pack_size") or None,
                         confidence=itm.confidence if itm.confidence is not None else float(structured.confidence),
                         uncertain=bool(getattr(itm, "uncertain", False)),
+                        extraction_source="ocr" if (in_ocr and not use_vision) else item_source,
                     ).model_dump()
                 )
 
@@ -268,6 +344,24 @@ class ReceiptProcessingAgent(BaseAgent):
                 for d in (getattr(structured, "discounts", None) or [])
                 if float(d.amount or 0.0) > 0
             ]
+
+            # Track provenance for top-level receipt fields (printed/ocr vs ai_interpreted)
+            field_sources: Dict[str, str] = {}
+            header_checks = {
+                "merchant_name": merchant_clean,
+                "receipt_number": getattr(structured, "receipt_number", None),
+                "invoice_date": getattr(structured, "invoice_date", None),
+                "gstin": getattr(structured, "gstin", None),
+                "payment_method": getattr(structured, "payment_method", None),
+                "grand_total": structured.bill_total,
+            }
+            for fname, fval in header_checks.items():
+                if fval is None or fval == "":
+                    continue
+                if ocr_text and str(fval).lower() in ocr_text.lower():
+                    field_sources[fname] = "ocr"
+                else:
+                    field_sources[fname] = "ai_interpreted"
 
             data = ExtractionPayloadData(
                 merchant=merchant_clean or "Unknown Merchant",
@@ -300,8 +394,11 @@ class ReceiptProcessingAgent(BaseAgent):
                 is_spend=bool(structured.is_spend),
                 items=items_payload,
                 discounts=discounts_payload,
-                raw_text=getattr(structured, "raw_text", None) or req.raw_text_hint,
+                raw_text=ocr_text or getattr(structured, "raw_text", None),
                 uncertain_fields=list(getattr(structured, "uncertain_fields", None) or []),
+                field_sources=field_sources,
+                vision_used=use_vision,
+                vision_reasons=vision_reasons,
                 fees_total=float(structured.fees_total) if structured.fees_total is not None else None,
                 tax_total=float(structured.tax_total) if structured.tax_total is not None else None,
                 discount_total=float(structured.discount_total) if structured.discount_total is not None else None,
@@ -311,7 +408,7 @@ class ReceiptProcessingAgent(BaseAgent):
                 ok=True,
                 data=data,
                 error=None,
-                model_used=res.get("model") or "vision",
+                model_used=res.get("model") or ("vision" if use_vision else "chat"),
                 confidence=float(structured.confidence),
             )
         finally:

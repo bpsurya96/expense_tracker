@@ -34,15 +34,22 @@ interface ReviewItem {
   normalized_name: string;
   brand: string;
   variant: string;
+  pack_size: string;
   micro_category: string;
   qty: number;
   unit: string;
+  unit_price: number | null;
   original_price: number;
   discount: number;
   tax: number | null;
   price: number;
   item_type: string;
   uncertain: boolean;
+  user_corrected?: boolean;
+  extraction_source?: string;
+  match_confidence?: number | null;
+  match_reason?: string | null;
+  matching_candidates?: any[];
 }
 
 interface ReviewDiscount {
@@ -83,9 +90,13 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
   // Extracted Receipt Preview State
   const [receiptId, setReceiptId] = useState<string | null>(null);
   const [fileUrl, setFileUrl] = useState<string | null>(null);
+  const [fileUrls, setFileUrls] = useState<string[]>([]);
   const [mimeType, setMimeType] = useState<string>('');
   const [showOriginalPreview, setShowOriginalPreview] = useState<boolean>(false);
   const [aiConfidence, setAiConfidence] = useState<number | null>(null);
+  const [ocrStatus, setOcrStatus] = useState<string | null>(null);
+  const [fieldSources, setFieldSources] = useState<Record<string, string>>({});
+  const [contributingFields, setContributingFields] = useState<any[]>([]);
   const [duplicates, setDuplicates] = useState<any[]>([]);
   const [smsCandidates, setSmsCandidates] = useState<ReceiptMatchCandidate[]>([]);
   const [selectedSmsTxnId, setSelectedSmsTxnId] = useState<string>('');
@@ -137,9 +148,13 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
     setUploadNote('');
     setReceiptId(null);
     setFileUrl(null);
+    setFileUrls([]);
     setMimeType('');
     setShowOriginalPreview(false);
     setAiConfidence(null);
+    setOcrStatus(null);
+    setFieldSources({});
+    setContributingFields([]);
     setDuplicates([]);
     setSmsCandidates([]);
     setSelectedSmsTxnId('');
@@ -205,8 +220,12 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
 
       setReceiptId(res.receipt_id);
       setFileUrl(r.file_url || null);
+      setFileUrls(r.file_urls || (r.file_url ? [r.file_url] : []));
       setMimeType(r.mime_type || '');
       setAiConfidence(r.ai_confidence ?? null);
+      setOcrStatus(r.ocr_status || null);
+      setFieldSources(r.field_sources || {});
+      setContributingFields(r.reconciliation?.contributing_fields || []);
       setDuplicates(res.duplicates || []);
       setSmsCandidates(res.sms_candidates || []);
       setSelectedSmsTxnId('');
@@ -229,15 +248,22 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
           normalized_name: itm.normalized_name || itm.name || 'Item',
           brand: itm.brand || '',
           variant: itm.variant || '',
+          pack_size: itm.pack_size || '',
           micro_category: microCategories.includes(itm.micro_category) ? itm.micro_category : 'Misc',
           qty: Number(itm.qty || 1),
           unit: itm.unit || 'pcs',
+          unit_price: itm.unit_price ?? null,
           original_price: Number(itm.original_price ?? itm.price ?? 0),
           discount: Number(itm.discount || 0),
           tax: itm.tax ?? null,
           price: Number(itm.price ?? 0),
           item_type: itm.item_type || 'PRODUCT',
           uncertain: Boolean(itm.uncertain),
+          user_corrected: false,
+          extraction_source: itm.extraction_source || 'ai_vision',
+          match_confidence: itm.match_confidence ?? null,
+          match_reason: itm.match_reason ?? null,
+          matching_candidates: itm.matching_candidates || [],
         }))
       );
       setDiscounts(
@@ -289,15 +315,19 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
         normalized_name: '',
         brand: '',
         variant: '',
+        pack_size: '',
         micro_category: 'Dairy',
         qty: 1,
         unit: 'L',
+        unit_price: null,
         original_price: 0,
         discount: 0,
         tax: null,
         price: 0,
         item_type: 'PRODUCT',
         uncertain: false,
+        user_corrected: true,
+        extraction_source: 'user_manual',
       },
     ]);
     setStep('review');
@@ -338,7 +368,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
     setItems((prev) =>
       prev.map((itm) => {
         if (itm.temp_id !== tempId) return itm;
-        const next = { ...itm, ...patch };
+        const next = { ...itm, ...patch, user_corrected: true, uncertain: patch.uncertain ?? false };
         if ('original_price' in patch || 'discount' in patch) {
           if (!('price' in patch)) {
             next.price = Math.max(0, Number(((next.original_price || 0) - (next.discount || 0)).toFixed(2)));
@@ -442,11 +472,14 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
             micro_category: i.micro_category,
             qty: i.qty || 1,
             unit: i.unit || 'pcs',
+            unit_price: i.unit_price,
             original_price: i.original_price,
             discount: i.discount,
             tax: i.tax,
             price: i.price,
             item_type: i.item_type,
+            match_confidence: i.match_confidence ?? null,
+            match_reason: i.match_reason ?? null,
           })),
           discounts,
           target_txn_id: selectedSmsTxnId || null,
@@ -536,11 +569,11 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                 : 'Choose bill photo(s) or PDF invoice'}
             </p>
             <p className="text-xs text-slate mt-1">
-              JPG, JPEG, PNG, or PDF • Select multiple photos for multi-page physical bills
+              JPG, JPEG, PNG, WebP, or PDF • Select multiple photos for multi-page physical bills
             </p>
             <input
               type="file"
-              accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf"
+              accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf"
               multiple
               className="hidden"
               onChange={(e) => setSelectedFiles(Array.from(e.target.files || []))}
@@ -588,11 +621,18 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                   AI Confidence: {(aiConfidence * 100).toFixed(0)}%
                 </Badge>
               )}
+              {ocrStatus && (
+                <Badge tone={ocrStatus === 'Ready' || ocrStatus === 'PDFTextFallback' ? 'teal' : 'neutral'}>
+                  OCR: {ocrStatus}
+                </Badge>
+              )}
               <Badge tone={isReconciled ? 'success' : 'warning'}>
                 {isReconciled
                   ? 'Reconciled'
                   : `Mismatch: ${formatCurrency(Math.abs(reconciliationDiff), currency)}`}
               </Badge>
+              {items.some((i) => i.user_corrected) && <Badge tone="teal">User Corrected</Badge>}
+              {items.some((i) => i.uncertain) && <Badge tone="warning">Uncertain Items</Badge>}
               {duplicates.length > 0 && <Badge tone="danger">Possible Duplicate Receipt</Badge>}
             </div>
 
@@ -621,30 +661,54 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
             </div>
           )}
 
-          {flags.length > 0 && (
-            <div className="p-3.5 rounded-xl bg-warning-bg border border-warning-border text-xs text-warning space-y-1">
+          {(flags.length > 0 || contributingFields.length > 0) && (
+            <div className="p-3.5 rounded-xl bg-warning-bg border border-warning-border text-xs text-warning space-y-2">
               <p className="font-bold flex items-center gap-1.5">
                 <AlertTriangle className="w-4 h-4" />
-                Review Required
+                Financial Validation & Review Notes
               </p>
-              <ul className="list-disc pl-4 space-y-0.5">
-                {flags.map((f, idx) => (
-                  <li key={idx}>{f}</li>
-                ))}
-              </ul>
+              {flags.length > 0 && (
+                <ul className="list-disc pl-4 space-y-0.5">
+                  {flags.map((f, idx) => (
+                    <li key={idx}>{f}</li>
+                  ))}
+                </ul>
+              )}
+              {contributingFields.length > 0 && (
+                <div className="pt-1.5 border-t border-warning-border/40 grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                  {contributingFields.map((cf, i) => (
+                    <div key={i} className="flex justify-between gap-2 bg-surface/60 px-2 py-1 rounded">
+                      <span>{cf.label}</span>
+                      <span className="font-bold tabular-nums">
+                        {cf.difference != null
+                          ? `Diff ${formatCurrency(cf.difference, currency)}`
+                          : formatCurrency(Number(cf.amount || 0), currency)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
-          {showOriginalPreview && fileUrl && (
-            <div className="p-3 rounded-2xl border border-border bg-surface-muted">
-              {mimeType.includes('pdf') ? (
-                <iframe src={fileUrl} title="Original PDF Receipt" className="w-full h-72 rounded-xl bg-white" />
-              ) : (
-                <img
-                  src={fileUrl}
-                  alt="Original Receipt"
-                  className="max-h-80 mx-auto object-contain rounded-xl bg-white"
-                />
+          {showOriginalPreview && (fileUrls.length > 0 || fileUrl) && (
+            <div className="p-3 rounded-2xl border border-border bg-surface-muted space-y-2">
+              {(fileUrls.length > 0 ? fileUrls : [fileUrl!]).map((url, pageIdx) =>
+                mimeType.includes('pdf') ? (
+                  <iframe
+                    key={pageIdx}
+                    src={url}
+                    title={`Original PDF Receipt Page ${pageIdx + 1}`}
+                    className="w-full h-72 rounded-xl bg-white"
+                  />
+                ) : (
+                  <img
+                    key={pageIdx}
+                    src={url}
+                    alt={`Original Receipt Page ${pageIdx + 1}`}
+                    className="max-h-80 mx-auto object-contain rounded-xl bg-white"
+                  />
+                )
               )}
             </div>
           )}
@@ -654,9 +718,12 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
             <h4 className="text-xs font-bold uppercase tracking-wider text-slate">A. Receipt Details</h4>
             <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
               <Input
-                label="Merchant"
+                label={`Merchant${fieldSources.merchant_name ? ` (${fieldSources.merchant_name})` : ''}`}
                 value={merchantName}
-                onChange={(e) => setMerchantName(e.target.value)}
+                onChange={(e) => {
+                  setMerchantName(e.target.value);
+                  setFieldSources((prev) => ({ ...prev, merchant_name: 'user_corrected' }));
+                }}
                 required
               />
               <Input
@@ -737,15 +804,19 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                         normalized_name: '',
                         brand: '',
                         variant: '',
+                        pack_size: '',
                         micro_category: 'Misc',
                         qty: 1,
                         unit: 'pcs',
+                        unit_price: null,
                         original_price: 0,
                         discount: 0,
                         tax: null,
                         price: 0,
                         item_type: 'PRODUCT',
                         uncertain: false,
+                        user_corrected: true,
+                        extraction_source: 'user_manual',
                       },
                     ])
                   }
@@ -775,6 +846,16 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                     />
                   </div>
                   <div className="col-span-11 sm:col-span-3 space-y-1">
+                    <div className="flex items-center gap-1 flex-wrap">
+                      {itm.user_corrected ? (
+                        <Badge tone="teal">User Corrected</Badge>
+                      ) : itm.uncertain ? (
+                        <Badge tone="warning">Uncertain</Badge>
+                      ) : (
+                        <Badge tone="neutral">{itm.extraction_source === 'ocr' ? 'OCR' : 'AI Extracted'}</Badge>
+                      )}
+                      {itm.pack_size && <span className="text-[10px] text-slate">{itm.pack_size}</span>}
+                    </div>
                     <input
                       type="text"
                       value={itm.normalized_name}
@@ -783,15 +864,54 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                         updateItemField(itm.temp_id, {
                           normalized_name: e.target.value,
                           name: itm.original_description || e.target.value,
-                          uncertain: false,
                         })
                       }
                       className="w-full px-2 py-1.5 rounded-lg border border-border bg-surface font-semibold text-ink"
                     />
+                    <div className="grid grid-cols-2 gap-1">
+                      <input
+                        type="text"
+                        value={itm.brand}
+                        placeholder="Brand"
+                        onChange={(e) => updateItemField(itm.temp_id, { brand: e.target.value })}
+                        className="w-full px-2 py-1 rounded border border-border bg-surface text-[11px] text-ink"
+                      />
+                      <input
+                        type="text"
+                        value={itm.variant}
+                        placeholder="Variant"
+                        onChange={(e) => updateItemField(itm.temp_id, { variant: e.target.value })}
+                        className="w-full px-2 py-1 rounded border border-border bg-surface text-[11px] text-ink"
+                      />
+                    </div>
                     {itm.original_description &&
                       itm.original_description.toLowerCase() !== itm.normalized_name.toLowerCase() && (
-                        <p className="text-[10px] text-slate truncate">Raw: {itm.original_description}</p>
+                        <p className="text-[10px] text-slate truncate">Printed: {itm.original_description}</p>
                       )}
+                    {itm.matching_candidates && itm.matching_candidates.length > 0 && (
+                      <select
+                        value=""
+                        onChange={(e) => {
+                          const picked = itm.matching_candidates?.find((c) => c.product_id === e.target.value);
+                          if (picked) {
+                            updateItemField(itm.temp_id, {
+                              normalized_name: picked.canonical_name,
+                              brand: picked.brand || itm.brand,
+                              variant: picked.variant || itm.variant,
+                              match_reason: `User selected candidate: ${picked.canonical_name}`,
+                            });
+                          }
+                        }}
+                        className="w-full px-1.5 py-1 rounded border border-warning bg-surface text-[10px] text-ink"
+                      >
+                        <option value="">Choose matching product ({itm.matching_candidates.length})...</option>
+                        {itm.matching_candidates.map((c: any) => (
+                          <option key={c.product_id} value={c.product_id}>
+                            {c.brand ? `${c.brand} ` : ''}{c.canonical_name}{c.variant ? ` (${c.variant})` : ''}{c.pack_size ? ` ${c.pack_size}` : ''} — {Math.round((c.score || 0) * 100)}%
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                   <select
                     value={itm.micro_category}

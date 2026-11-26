@@ -12,3 +12,4 @@ sqlalchemy
 pymupdf
 pypdf
 python-multipart
+psutil

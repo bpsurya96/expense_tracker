@@ -17,6 +17,7 @@ from typing import Tuple, Dict, Any, List, Optional, Union
 
 import ollama
 from config import OLLAMA_MODEL, DB_PATH
+from backend.ai.model_adapter import shared_model_adapter
 from database.connection import get_db_connection
 from database.repositories.query_repository import QueryRepository
 from services.date_helper import (
@@ -141,10 +142,11 @@ CRITICAL RULES FOR SQL GENERATION:
 """
 
 class AIQueryService:
-    def __init__(self, db_path: str = DB_PATH):
+    def __init__(self, db_path: str = DB_PATH, model_adapter=None):
         self.db_path = db_path
         self.conn = get_db_connection(self.db_path)
         self.query_repo = QueryRepository(self.conn, db_path=self.db_path)
+        self.model_adapter = model_adapter or shared_model_adapter
 
     def validate_sql(self, sql_str: str) -> Tuple[bool, str, str]:
         """
@@ -287,13 +289,15 @@ LIMIT 100
         )
 
         try:
-            resp = ollama.chat(
-                model=OLLAMA_MODEL,
+            res = self.model_adapter.chat_completion(
                 messages=[{"role": "user", "content": prompt}],
+                role="chat",
+                temperature=0.0,
                 think=False,
-                options={"temperature": 0}
             )
-            raw_sql = resp.message.content.strip()
+            if not res.get("ok"):
+                raise RuntimeError(res.get("error") or "Ollama query failed")
+            raw_sql = str(res.get("content") or "").strip()
             raw_sql = re.sub(r"^```(?:sql)?\s*", "", raw_sql, flags=re.IGNORECASE)
             raw_sql = re.sub(r"\s*```$", "", raw_sql).strip()
             return raw_sql, {}, None

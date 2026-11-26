@@ -23,8 +23,13 @@ class ExtractionItemData(BaseModel):
     tax: Optional[float] = None
     price: float = 0.0
     item_type: str = "PRODUCT"
+    pack_size: Optional[str] = None
     confidence: Optional[float] = None
     uncertain: bool = False
+    extraction_source: Optional[str] = None
+    match_confidence: Optional[float] = None
+    match_reason: Optional[str] = None
+    matching_candidates: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class ExtractionDiscountData(BaseModel):
@@ -67,6 +72,9 @@ class ExtractionPayloadData(BaseModel):
     discounts: List[ExtractionDiscountData] = Field(default_factory=list)
     raw_text: Optional[str] = None
     uncertain_fields: List[str] = Field(default_factory=list)
+    field_sources: Dict[str, str] = Field(default_factory=dict)
+    vision_used: bool = True
+    vision_reasons: List[str] = Field(default_factory=list)
     fees_total: Optional[float] = None
     tax_total: Optional[float] = None
     discount_total: Optional[float] = None
@@ -83,6 +91,7 @@ class ReceiptProcessingInput(BaseModel):
     image_paths: Optional[List[str]] = None
     image_bytes: Optional[bytes] = None
     raw_text_hint: Optional[str] = None
+    ocr_result: Optional[Dict[str, Any]] = None
     user_note: str = ""
     sms_amount: float = 0.0
     filename: str = "receipt.jpg"

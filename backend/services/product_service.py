@@ -2,6 +2,7 @@
 Product Master, Alias Resolution, Receipt Reconciliation, and Item Management Service
 """
 
+import json
 import uuid
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
@@ -17,8 +18,11 @@ from backend.services.product_normalizer import (
     clean_alias_key,
     normalize_product_item,
     normalize_unit,
+    sizes_compatible,
     to_base_quantity_and_unit,
+    variants_compatible,
 )
+from backend.services.embedding_service import EmbeddingService, build_product_embedding_text
 
 
 def compute_receipt_reconciliation(
@@ -89,6 +93,7 @@ def _find_or_create_product_sqlalchemy(
     micro_category: str,
     default_unit: str,
     now_iso: str,
+    pack_size: str = "",
 ) -> Product:
     clean_name = canonical_name.strip() or "Item"
     clean_variant = (variant or "").strip()
@@ -107,6 +112,8 @@ def _find_or_create_product_sqlalchemy(
             existing.updated_at = now_iso
         if not existing.brand and brand:
             existing.brand = brand
+        if not getattr(existing, "pack_size", "") and pack_size:
+            existing.pack_size = pack_size
         return existing
 
     needs_review = 1 if micro_category == "Misc" else 0
@@ -117,6 +124,7 @@ def _find_or_create_product_sqlalchemy(
         brand=(brand or "").strip(),
         micro_category=micro_category,
         default_unit=default_unit or "pcs",
+        pack_size=(pack_size or "").strip(),
         needs_review=needs_review,
         created_at=now_iso,
         updated_at=now_iso,
@@ -127,8 +135,278 @@ def _find_or_create_product_sqlalchemy(
 
 
 class ProductService:
-    def __init__(self, db: Session):
+    def __init__(self, db: Session, embedding_service: Optional[EmbeddingService] = None):
         self.db = db
+        self.embedding_svc = embedding_service or EmbeddingService()
+
+    def match_product_candidate(
+        self,
+        raw_item: Dict[str, Any],
+        use_embeddings: bool = True,
+        ai_fallback_fn=None,
+    ) -> Dict[str, Any]:
+        """
+        Multi-tier product identification:
+        1. Exact original description matching (confirmed BillItems / aliases)
+        2. Existing ProductAlias matching
+        3. Brand + Variant + Exact Size matching
+        4. Normalized product name + Variant matching
+        5. Embedding similarity via qwen3-embedding:0.6b (supporting only, NEVER unconditional merge)
+        6. AI fallback ONLY when deterministic & embedding matching are insufficient
+        """
+        raw_desc = str(
+            raw_item.get("original_description")
+            or raw_item.get("name")
+            or raw_item.get("item_name")
+            or "Item"
+        ).strip()
+        qty = raw_item.get("qty") if raw_item.get("qty") is not None else raw_item.get("quantity")
+        unit = raw_item.get("unit")
+        line_price = float(
+            raw_item.get("price") if raw_item.get("price") is not None else (raw_item.get("line_price") or 0.0)
+        )
+        unit_price = raw_item.get("unit_price")
+        ai_micro = raw_item.get("category") or raw_item.get("micro_category")
+
+        norm = normalize_product_item(
+            raw_description=raw_desc,
+            ai_micro_category=ai_micro,
+            quantity=float(qty) if qty is not None else None,
+            unit=unit,
+            line_price=line_price,
+            unit_price=float(unit_price) if unit_price is not None else None,
+            explicit_brand=raw_item.get("brand"),
+            explicit_variant=raw_item.get("variant"),
+            explicit_item_type=raw_item.get("item_type"),
+            ai_normalized_name=raw_item.get("normalized_name"),
+        )
+
+        if norm["item_type"] != "PRODUCT":
+            return {
+                "norm": norm,
+                "matched_product": None,
+                "match_tier": "non_product",
+                "match_confidence": 1.0,
+                "match_reason": f"Line item classified deterministically as {norm['item_type']}.",
+                "needs_user_review": False,
+                "matching_candidates": [],
+            }
+
+        alias_key = clean_alias_key(raw_desc)
+        # Tier 1 & 2: Exact description / learned alias lookup (avoids repeated AI calls)
+        if alias_key:
+            alias_row = (
+                self.db.query(ProductAlias)
+                .filter(ProductAlias.normalized_alias == alias_key)
+                .first()
+            )
+            if alias_row and alias_row.product:
+                prod = alias_row.product
+                tier = "exact_description" if alias_row.source == "user_correction" else "alias"
+                conf = 1.0 if alias_row.source == "user_correction" else float(alias_row.confidence or 0.96)
+                reason = (
+                    f"Matched user-confirmed alias '{alias_row.alias_text}'"
+                    if alias_row.source == "user_correction"
+                    else f"Matched existing product alias '{alias_row.alias_text}'"
+                )
+                return {
+                    "norm": {
+                        **norm,
+                        "normalized_name": prod.canonical_name,
+                        "variant": prod.variant or norm["variant"],
+                        "brand": alias_row.brand or prod.brand or norm["brand"],
+                        "micro_category": prod.micro_category or norm["micro_category"],
+                    },
+                    "matched_product": prod,
+                    "match_tier": tier,
+                    "match_confidence": round(conf, 3),
+                    "match_reason": reason,
+                    "needs_user_review": False,
+                    "matching_candidates": [],
+                }
+
+        # Tier 3 & 4: Deterministic Brand + Variant + Size / Normalized Name matching
+        all_products = self.db.query(Product).all()
+        exact_bvs_matches: List[Product] = []
+        norm_name_matches: List[Product] = []
+        plausible_conflicts: List[Dict[str, Any]] = []
+
+        for p in all_products:
+            same_name = p.canonical_name.strip().lower() == norm["normalized_name"].strip().lower()
+            same_var = variants_compatible(p.variant, norm["variant"])
+            same_brand = (
+                not norm["brand"]
+                or not p.brand
+                or p.brand.strip().lower() == norm["brand"].strip().lower()
+            )
+            same_size = sizes_compatible(
+                getattr(p, "pack_size", ""),
+                norm.get("pack_size", ""),
+            )
+
+            if same_name and same_var and same_brand and same_size:
+                if norm["brand"] and p.brand and p.brand.strip().lower() == norm["brand"].strip().lower():
+                    exact_bvs_matches.append(p)
+                else:
+                    norm_name_matches.append(p)
+            elif same_name and (not same_var or not same_size):
+                # Same base product name, but variant or size differs -> NEVER merge automatically
+                mismatch_parts = []
+                if not same_var:
+                    mismatch_parts.append(f"variant '{p.variant or 'standard'}' vs '{norm['variant'] or 'standard'}'")
+                if not same_size:
+                    mismatch_parts.append(f"size '{getattr(p, 'pack_size', '')}' vs '{norm.get('pack_size', '')}'")
+                plausible_conflicts.append({
+                    "product_id": p.product_id,
+                    "canonical_name": p.canonical_name,
+                    "brand": p.brand or "",
+                    "variant": p.variant or "",
+                    "pack_size": getattr(p, "pack_size", "") or "",
+                    "score": 0.7,
+                    "reason": "Blocked auto-merge due to " + " & ".join(mismatch_parts),
+                })
+
+        if len(exact_bvs_matches) == 1:
+            p = exact_bvs_matches[0]
+            return {
+                "norm": norm,
+                "matched_product": p,
+                "match_tier": "brand_variant_size",
+                "match_confidence": 0.95,
+                "match_reason": f"Exact brand ({p.brand}), variant ({p.variant or 'standard'}), and size match.",
+                "needs_user_review": False,
+                "matching_candidates": [],
+            }
+
+        if len(norm_name_matches) == 1 and not plausible_conflicts:
+            p = norm_name_matches[0]
+            return {
+                "norm": norm,
+                "matched_product": p,
+                "match_tier": "normalized_name",
+                "match_confidence": 0.9,
+                "match_reason": f"Exact normalized product '{p.canonical_name}' and variant match.",
+                "needs_user_review": False,
+                "matching_candidates": [],
+            }
+
+        # Multiple exact-name candidates or conflicting sizes/variants
+        if len(exact_bvs_matches) > 1 or len(norm_name_matches) > 1:
+            cands = [
+                {
+                    "product_id": p.product_id,
+                    "canonical_name": p.canonical_name,
+                    "brand": p.brand or "",
+                    "variant": p.variant or "",
+                    "pack_size": getattr(p, "pack_size", "") or "",
+                    "score": 0.88,
+                    "reason": "Multiple matching products found — please confirm.",
+                }
+                for p in (exact_bvs_matches or norm_name_matches)[:5]
+            ]
+            return {
+                "norm": norm,
+                "matched_product": None,
+                "match_tier": "ambiguous_deterministic",
+                "match_confidence": 0.65,
+                "match_reason": "Multiple plausible products found; user selection required.",
+                "needs_user_review": True,
+                "matching_candidates": cands,
+            }
+
+        # Tier 5: Embedding similarity (supporting mechanism only; exact size & variant checked!)
+        if use_embeddings and all_products and self.embedding_svc.is_enabled():
+            query_txt = build_product_embedding_text(
+                canonical_name=norm["normalized_name"],
+                brand=norm["brand"],
+                variant=norm["variant"],
+                pack_size=norm.get("pack_size", ""),
+                micro_category=norm["micro_category"],
+            )
+            sim_hits = self.embedding_svc.find_similar_products(
+                self.db, query_txt, products=all_products, min_similarity=0.72, top_k=4
+            )
+            if sim_hits:
+                compatible_cands: List[Dict[str, Any]] = []
+                blocked_cands: List[Dict[str, Any]] = []
+                for cand_prod, sim_score in sim_hits:
+                    var_ok = variants_compatible(cand_prod.variant, norm["variant"])
+                    size_ok = sizes_compatible(
+                        getattr(cand_prod, "pack_size", ""),
+                        norm.get("pack_size", ""),
+                    )
+                    entry = {
+                        "product_id": cand_prod.product_id,
+                        "canonical_name": cand_prod.canonical_name,
+                        "brand": cand_prod.brand or "",
+                        "variant": cand_prod.variant or "",
+                        "pack_size": getattr(cand_prod, "pack_size", "") or "",
+                        "score": sim_score,
+                        "compatible": var_ok and size_ok,
+                        "reason": (
+                            f"Embedding similarity {sim_score:.2f} with exact variant/size match"
+                            if (var_ok and size_ok)
+                            else f"Similar name ({sim_score:.2f}) but different {'variant' if not var_ok else 'size'}"
+                        ),
+                    }
+                    if var_ok and size_ok:
+                        compatible_cands.append(entry)
+                    else:
+                        blocked_cands.append(entry)
+
+                all_cands = compatible_cands + blocked_cands
+                if len(compatible_cands) == 1 and compatible_cands[0]["score"] >= 0.88 and not blocked_cands:
+                    top_p = next(p for p in all_products if p.product_id == compatible_cands[0]["product_id"])
+                    return {
+                        "norm": norm,
+                        "matched_product": top_p,
+                        "match_tier": "embedding_candidate",
+                        "match_confidence": compatible_cands[0]["score"],
+                        "match_reason": compatible_cands[0]["reason"],
+                        "needs_user_review": compatible_cands[0]["score"] < 0.94,
+                        "matching_candidates": all_cands,
+                    }
+
+                return {
+                    "norm": norm,
+                    "matched_product": None,
+                    "match_tier": "embedding_review",
+                    "match_confidence": all_cands[0]["score"] if all_cands else 0.5,
+                    "match_reason": "Embedding similarity found candidate products; user confirmation required before merging.",
+                    "needs_user_review": True,
+                    "matching_candidates": all_cands[:4],
+                }
+
+        # Tier 6: AI fallback ONLY if deterministic + embedding matching were insufficient
+        if ai_fallback_fn is not None and norm["micro_category"] == "Misc":
+            ai_out = ai_fallback_fn(raw_desc, norm)
+            if isinstance(ai_out, dict) and ai_out.get("normalized_name"):
+                norm["normalized_name"] = ai_out.get("normalized_name") or norm["normalized_name"]
+                if ai_out.get("micro_category"):
+                    norm["micro_category"], _ = resolve_ai_micro_category(ai_out["micro_category"])
+                if ai_out.get("brand") and not norm["brand"]:
+                    norm["brand"] = ai_out["brand"]
+                if ai_out.get("variant") and not norm["variant"]:
+                    norm["variant"] = ai_out["variant"]
+                return {
+                    "norm": norm,
+                    "matched_product": None,
+                    "match_tier": "ai_fallback",
+                    "match_confidence": float(ai_out.get("confidence") or 0.7),
+                    "match_reason": "Classified via AI fallback after deterministic matching was insufficient.",
+                    "needs_user_review": True,
+                    "matching_candidates": plausible_conflicts,
+                }
+
+        return {
+            "norm": norm,
+            "matched_product": None,
+            "match_tier": "new_product",
+            "match_confidence": 0.85 if norm["micro_category"] != "Misc" else 0.55,
+            "match_reason": "New product normalized deterministically.",
+            "needs_user_review": bool(plausible_conflicts) or norm["micro_category"] == "Misc",
+            "matching_candidates": plausible_conflicts,
+        }
 
     def resolve_item_with_aliases(self, raw_item: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -191,6 +469,7 @@ class ProductService:
                     micro_category=norm["micro_category"],
                     default_unit=norm["normalized_unit"],
                     now_iso=now_iso,
+                    pack_size=norm.get("pack_size", ""),
                 )
                 product_id = prod.product_id
                 if alias_key:
@@ -213,6 +492,13 @@ class ProductService:
 
         norm["product_id"] = product_id
         norm["ai_confidence"] = raw_item.get("confidence")
+        norm["match_confidence"] = raw_item.get("match_confidence") or (
+            1.0 if (norm["item_type"] == "PRODUCT" and product_id) else 0.85
+        )
+        norm["match_reason"] = raw_item.get("match_reason") or (
+            "Resolved via product alias/master" if product_id else "Normalized line item"
+        )
+        norm["matching_candidates"] = raw_item.get("matching_candidates") or []
         item_disc = round(max(0.0, float(raw_item.get("discount") if raw_item.get("discount") is not None else (raw_item.get("item_discount") or 0.0))), 2)
         orig_amt = raw_item.get("original_price") if raw_item.get("original_price") is not None else raw_item.get("original_amount")
         norm["item_discount"] = item_disc
@@ -279,6 +565,10 @@ class ProductService:
                 verified_by_user=1 if (raw_itm.get("verified_by_user") and not norm.get("uncertain_flag")) else 0,
                 receipt_id=receipt_id or txn.receipt_id,
                 bill_link=bill_link or txn.bill_link or "",
+                pack_size=norm.get("pack_size") or None,
+                match_confidence=norm.get("match_confidence"),
+                match_reason=norm.get("match_reason"),
+                matching_candidates_json=json.dumps(norm.get("matching_candidates") or []) if norm.get("matching_candidates") else None,
                 created_at=now_iso,
                 updated_at=now_iso,
             )

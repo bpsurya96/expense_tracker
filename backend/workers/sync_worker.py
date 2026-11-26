@@ -321,6 +321,7 @@ class SyncWorker:
                         fees_total = data.get("fees_total")
                         tax_total = data.get("tax_total")
                         discount_total = data.get("discount_total")
+                        sms_meta = data.get("sms_metadata") or {}
                         raw_response = str(ai_res)
                     else:
                         merchant = "Unreadable Receipt" if bill_file_id else "Unknown Payee"
@@ -332,6 +333,7 @@ class SyncWorker:
                         fees_total = None
                         tax_total = None
                         discount_total = None
+                        sms_meta = {}
                         raw_response = ai_res.get("error") or "AI Extraction failed"
 
                     ext_repo.log_extraction(
@@ -369,6 +371,7 @@ class SyncWorker:
                     self.archive_bill_in_drive(drive, bill_file_id, sms_ts, sms_amount, merchant)
 
                 # Upsert SQLite transactions table BEFORE saving normalized line items (FK integrity)
+                sms_meta_map = locals().get("sms_meta") or {}
                 txn_repo.upsert({
                     "txn_id": txn_id,
                     "merchant": merchant,
@@ -377,6 +380,10 @@ class SyncWorker:
                     "description": summary,
                     "is_spend": 1 if is_spend else 0,
                     "parse_check": parse_check,
+                    "bank_name": sms_meta_map.get("bank_name"),
+                    "masked_account": sms_meta_map.get("masked_account"),
+                    "sms_txn_type": sms_meta_map.get("sms_txn_type"),
+                    "sms_txn_time": sms_meta_map.get("sms_txn_time"),
                     "status": "PENDING_APPROVAL"
                 })
 

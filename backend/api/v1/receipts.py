@@ -36,6 +36,8 @@ class ReceiptItemInput(BaseModel):
     tax: Optional[float] = None
     price: float
     item_type: str = Field(default="PRODUCT")
+    match_confidence: Optional[float] = None
+    match_reason: Optional[str] = None
 
     @field_validator("micro_category")
     @classmethod

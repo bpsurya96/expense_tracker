@@ -383,6 +383,53 @@ def to_base_quantity_and_unit(quantity: float, unit: str) -> Tuple[float, str]:
     return round(q, 4), u
 
 
+def format_pack_size(quantity: float, unit: str) -> str:
+    """Format a normalized pack size string such as '1 L', '500 ml', '1 kg', or '12 pcs'."""
+    u = normalize_unit(unit)
+    q = float(quantity or 1.0)
+    q_str = str(int(q)) if q.is_integer() else f"{q:g}"
+    return f"{q_str} {u}".strip()
+
+
+def sizes_compatible(
+    size_a: Optional[str],
+    size_b: Optional[str],
+    norm_qty_a: Optional[float] = None,
+    norm_unit_a: Optional[str] = None,
+    norm_qty_b: Optional[float] = None,
+    norm_unit_b: Optional[str] = None,
+) -> bool:
+    """
+    Exact size compatibility check before merging or auto-matching products.
+    Converts ml<->L and g<->kg cleanly so '1000 ml' matches '1 L', while '500 ml' != '1 L'.
+    """
+    if norm_qty_a is not None and norm_unit_a and norm_qty_b is not None and norm_unit_b:
+        ba_q, ba_u = to_base_quantity_and_unit(norm_qty_a, norm_unit_a)
+        bb_q, bb_u = to_base_quantity_and_unit(norm_qty_b, norm_unit_b)
+        if ba_u != bb_u:
+            return False
+        return abs(ba_q - bb_q) <= 1e-3
+
+    sa = (size_a or "").strip().lower()
+    sb = (size_b or "").strip().lower()
+    if not sa or not sb:
+        return True
+    qa, ua, _ = _extract_embedded_qty_unit(sa)
+    qb, ub, _ = _extract_embedded_qty_unit(sb)
+    if qa is not None and ua and qb is not None and ub:
+        ba_q, ba_u = to_base_quantity_and_unit(qa, ua)
+        bb_q, bb_u = to_base_quantity_and_unit(qb, ub)
+        return ba_u == bb_u and abs(ba_q - bb_q) <= 1e-3
+    return sa == sb
+
+
+def variants_compatible(variant_a: Optional[str], variant_b: Optional[str]) -> bool:
+    """Ensure products with different variants (e.g. Toned vs Full Cream) are never merged."""
+    va = (variant_a or "").strip().lower()
+    vb = (variant_b or "").strip().lower()
+    return va == vb
+
+
 def detect_item_type(description: str, line_price: float = 0.0) -> str:
     """Classify a receipt line as PRODUCT, FEE, TAX, DISCOUNT, or ADJUSTMENT."""
     low = f" {description.lower()} "
@@ -479,6 +526,7 @@ def normalize_product_item(
         final_unit = raw_unit or "pcs"
 
     norm_qty, norm_unit = to_base_quantity_and_unit(final_qty, final_unit)
+    pack_size = format_pack_size(emb_qty, emb_unit) if (emb_qty is not None and emb_unit) else format_pack_size(final_qty, final_unit)
 
     # 2. Fees / Taxes / Discounts keep clean descriptive names
     if item_type != "PRODUCT":
@@ -495,6 +543,7 @@ def normalize_product_item(
             "unit": final_unit,
             "normalized_quantity": norm_qty,
             "normalized_unit": norm_unit,
+            "pack_size": "",
             "unit_price": calc_unit_price,
             "line_price": round(float(line_price), 2),
             "item_type": item_type,
@@ -567,6 +616,7 @@ def normalize_product_item(
         "unit": final_unit,
         "normalized_quantity": norm_qty,
         "normalized_unit": norm_unit,
+        "pack_size": pack_size,
         "unit_price": calc_unit_price,
         "line_price": round(float(line_price), 2),
         "item_type": item_type,

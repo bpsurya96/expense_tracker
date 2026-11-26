@@ -105,9 +105,44 @@ SMS_SECRET = os.getenv("SMS_SECRET", "")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
-# === Ollama ===
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
-OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
+# === Ollama & Local AI ===
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b").strip() or "qwen3.5:4b"
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434").strip() or "http://localhost:11434"
+OLLAMA_CHAT_MODEL = (os.getenv("OLLAMA_CHAT_MODEL") or "").strip() or OLLAMA_MODEL
+OLLAMA_VISION_MODEL = (os.getenv("OLLAMA_VISION_MODEL") or "").strip() or OLLAMA_MODEL
+OLLAMA_EMBED_MODEL = (os.getenv("OLLAMA_EMBED_MODEL") or "").strip() or "qwen3-embedding:0.6b"
+
+OLLAMA_NUM_PARALLEL = int(os.getenv("OLLAMA_NUM_PARALLEL", "1"))
+OLLAMA_MAX_LOADED_MODELS = int(os.getenv("OLLAMA_MAX_LOADED_MODELS", "1"))
+OLLAMA_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "60"))
+OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "5m").strip() or "5m"
+OLLAMA_CONTEXT_WINDOW = int(os.getenv("OLLAMA_CONTEXT_WINDOW", "8192"))
+OLLAMA_MAX_RETRIES = int(os.getenv("OLLAMA_MAX_RETRIES", "2"))
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+ENABLE_VISION = _env_bool("ENABLE_VISION", True)
+ENABLE_EMBEDDINGS = _env_bool("ENABLE_EMBEDDINGS", True)
+ENABLE_PADDLEOCR = _env_bool("ENABLE_PADDLEOCR", True)
+
+# === PaddleOCR (Separate WSL2 Virtualenv) ===
+OCR_DEVICE = (os.getenv("OCR_DEVICE", "cpu").strip().lower() or "cpu")
+if OCR_DEVICE not in ("cpu", "gpu"):
+    OCR_DEVICE = "cpu"
+OCR_MODEL_NAME = (os.getenv("OCR_MODEL_NAME", "PP-OCRv6_small").strip() or "PP-OCRv6_small")
+OCR_PYTHON_PATH = (os.getenv("OCR_PYTHON_PATH") or str(REPO_ROOT / ".venv-ocr" / "bin" / "python")).strip()
+OCR_TIMEOUT_SECONDS = float(os.getenv("OCR_TIMEOUT_SECONDS", "45"))
+
+# === Receipt Processing Limits ===
+RECEIPT_MAX_PAGES = int(os.getenv("RECEIPT_MAX_PAGES", "6"))
+RECEIPT_MAX_IMAGE_DIMENSION = int(os.getenv("RECEIPT_MAX_IMAGE_DIMENSION", "1280"))
+RECEIPT_MAX_FILE_SIZE_MB = int(os.getenv("RECEIPT_MAX_FILE_SIZE_MB", "15"))
 
 # === Worker Tuning ===
 POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "180"))

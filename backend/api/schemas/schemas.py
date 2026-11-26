@@ -108,3 +108,23 @@ class CategoryRuleRequest(BaseModel):
 class SettingUpdateRequest(BaseModel):
     currency: Optional[str] = None
     ollama_model: Optional[str] = None
+    ollama_host: Optional[str] = None
+    ollama_chat_model: Optional[str] = None
+    ollama_vision_model: Optional[str] = None
+    ollama_embed_model: Optional[str] = None
+    ollama_timeout_seconds: Optional[float] = Field(default=None, ge=5.0, le=600.0)
+    ollama_keep_alive: Optional[str] = None
+    ollama_context_window: Optional[int] = Field(default=None, ge=1024, le=131072)
+    ollama_max_retries: Optional[int] = Field(default=None, ge=0, le=5)
+    enable_vision: Optional[bool] = None
+    enable_embeddings: Optional[bool] = None
+    enable_paddleocr: Optional[bool] = None
+    ocr_device: Optional[str] = None
+    ocr_model_name: Optional[str] = None
+    receipt_max_pages: Optional[int] = Field(default=None, ge=1, le=30)
+    receipt_max_image_dimension: Optional[int] = Field(default=None, ge=512, le=4096)
+    receipt_max_file_size_mb: Optional[int] = Field(default=None, ge=1, le=50)
+
+
+class OllamaTestRequest(BaseModel):
+    host: Optional[str] = None

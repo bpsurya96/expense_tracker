@@ -7,7 +7,7 @@ Enforces deterministic fast-paths, tool guardrails, and audit logging.
 from typing import Dict, Any, Optional
 
 from backend.ai.registry import AgentRegistry
-from backend.ai.model_adapter import ModelAdapter
+from backend.ai.model_adapter import ModelAdapter, shared_model_adapter
 from backend.ai.contracts import build_agent_response
 
 # Ensure all agents are registered
@@ -21,7 +21,7 @@ import backend.ai.agents.data_health_agent
 
 class AgentSupervisor:
     def __init__(self, model_adapter: Optional[ModelAdapter] = None):
-        self.model_adapter = model_adapter or ModelAdapter()
+        self.model_adapter = model_adapter or shared_model_adapter
 
     def _execute_agent(
         self,
@@ -122,6 +122,7 @@ class AgentSupervisor:
         image_paths: Optional[list] = None,
         image_bytes: Optional[bytes] = None,
         raw_text_hint: Optional[str] = None,
+        ocr_result: Optional[Dict[str, Any]] = None,
         user_note: str = "",
         sms_amount: float = 0.0,
         filename: str = "receipt.jpg",
@@ -134,6 +135,7 @@ class AgentSupervisor:
                 "image_paths": image_paths,
                 "image_bytes": image_bytes,
                 "raw_text_hint": raw_text_hint,
+                "ocr_result": ocr_result,
                 "user_note": user_note or "",
                 "sms_amount": float(sms_amount or 0.0),
                 "filename": filename or "receipt.jpg",

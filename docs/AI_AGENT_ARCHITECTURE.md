@@ -301,50 +301,19 @@ class AgentRegistry:
 
 ---
 
-## 5. Model Abstraction Layer & Heterogeneous Model Tiering
+## 5. Model Abstraction Layer & Role-Based Local AI
 
-The architecture does not lock the application to a single model. Each agent accesses models via a unified `ModelAdapter`.
+The architecture routes every AI call through a unified `ModelAdapter` (`backend/ai/model_adapter.py`) with a single reused `ollama.Client` per host/timeout and a sequential execution queue (`OLLAMA_NUM_PARALLEL=1`, `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_CONTEXT_WINDOW=8192`) sized for 16 GB RAM / RTX 4050:
 
-### 5.1 Model Configuration (`config/models.yaml`)
-```yaml
-default_provider: "ollama"
-ollama_base_url: "http://localhost:11434"
-
-agents:
-  agent_categorisation:
-    model: "qwen2.5:3b"
-    temperature: 0.0
-    timeout: 10
-    fallback_model: "llama3.2:3b"
-
-  agent_receipt_vision:
-    model: "qwen2.5-vl:latest"
-    temperature: 0.1
-    timeout: 30
-    fallback_model: "llava:7b"
-
-  agent_financial_insights:
-    model: "qwen2.5:7b"
-    temperature: 0.0
-    timeout: 20
-    fallback_model: "mistral:7b"
-
-  agent_conversational_assistant:
-    model: "qwen2.5:7b"
-    temperature: 0.3
-    timeout: 25
-    streaming: true
-
-  agent_data_health:
-    model: "qwen2.5:3b"
-    temperature: 0.0
-    timeout: 10
-```
+- **Chat & Reasoning Role (`OLLAMA_CHAT_MODEL`)**: Defaults to `qwen3.5:4b` (falls back to legacy `OLLAMA_MODEL`). Used for ambiguous SMS categorisation fallback and NL-to-SQL generation.
+- **Vision Role (`OLLAMA_VISION_MODEL`)**: Defaults to `qwen3.5:4b` (falls back to legacy `OLLAMA_MODEL`). Invoked by `ReceiptProcessingAgent` when PaddleOCR output is unavailable, incomplete, complex, or needs visual verification.
+- **Embedding Role (`OLLAMA_EMBED_MODEL`)**: Defaults to `qwen3-embedding:0.6b`. Strictly invokes Ollama's `/api/embed` API (`client.embed`), loaded lazily only when deterministic product matching needs candidate similarity scoring.
+- **PaddleOCR (`backend/ocr/`)**: Runs in an isolated WSL2 virtual environment (`.venv-ocr`) using CPU inference by default (`PP-OCRv6_small` / PaddleOCR 3.x), feeding `raw_text_hint` and page/bounding-box results into `ReceiptProcessingAgent`. Falls back seamlessly to Vision when unavailable.
 
 ### 5.2 Local Inference & Strict Privacy Guarantee
-- All inference runs locally on the user's workstation/GPU via Ollama.
+- All inference runs locally via Windows Ollama and WSL2 PaddleOCR.
 - No transaction details, SMS messages, receipt images, or financial numbers are ever transmitted to third-party cloud LLM APIs.
-- If Ollama is offline or a model fails to load, the system displays a clear human-readable error message and offers a retry. It never silently fails over to external commercial providers.
+- If Ollama is offline or a model is not installed, `OllamaHealthService` reports actionable status (`Disconnected`, `Model not installed`, `Error`) with exact `ollama pull` commands while non-AI functionality continues working normally.
 
 ---
 

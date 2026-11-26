@@ -243,6 +243,87 @@ def migration_006_complete_receipt_intelligence(conn: sqlite3.Connection):
     conn.commit()
 
 
+def _snapshot_table_counts(conn: sqlite3.Connection, tables: list[str]) -> dict[str, int]:
+    cur = conn.cursor()
+    counts = {}
+    for tbl in tables:
+        cur.execute(f"SELECT COUNT(*) FROM '{tbl}';")
+        counts[tbl] = int(cur.fetchone()[0])
+    return counts
+
+
+def migration_007_local_ai_ocr_and_product_embeddings(conn: sqlite3.Connection):
+    """
+    Non-destructively adds:
+    - products: pack_size, embedding_json, embedding_model, embedding_updated_at
+    - bill_items: pack_size, match_confidence, match_reason, matching_candidates_json
+    - receipts: ocr_status, ocr_json, field_sources_json, reconciliation_details_json
+    - transactions: bank_name, masked_account, sms_txn_type, sms_txn_time
+    Validates table row counts before and after migration.
+    """
+    tracked_tables = ["transactions", "bill_items", "receipts", "products", "product_aliases"]
+    before_counts = _snapshot_table_counts(conn, tracked_tables)
+    cur = conn.cursor()
+
+    additions = {
+        "products": [
+            ("pack_size", "TEXT DEFAULT ''"),
+            ("embedding_json", "TEXT"),
+            ("embedding_model", "TEXT"),
+            ("embedding_updated_at", "TEXT"),
+        ],
+        "bill_items": [
+            ("pack_size", "TEXT"),
+            ("match_confidence", "REAL"),
+            ("match_reason", "TEXT"),
+            ("matching_candidates_json", "TEXT"),
+        ],
+        "receipts": [
+            ("ocr_status", "TEXT"),
+            ("ocr_json", "TEXT"),
+            ("field_sources_json", "TEXT"),
+            ("reconciliation_details_json", "TEXT"),
+        ],
+        "transactions": [
+            ("bank_name", "TEXT"),
+            ("masked_account", "TEXT"),
+            ("sms_txn_type", "TEXT"),
+            ("sms_txn_time", "TEXT"),
+        ],
+    }
+
+    for table_name, cols in additions.items():
+        cur.execute(f"PRAGMA table_info({table_name});")
+        existing = {row[1] for row in cur.fetchall()}
+        for col_name, col_type in cols:
+            if col_name not in existing:
+                cur.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type};")
+
+    conn.commit()
+    after_counts = _snapshot_table_counts(conn, tracked_tables)
+    if before_counts != after_counts:
+        raise RuntimeError(f"Migration 007 row count mismatch: before={before_counts}, after={after_counts}")
+
+
+def downgrade_007_local_ai_ocr_and_product_embeddings(conn: sqlite3.Connection):
+    """Reversible rollback helper for migration 007 (SQLite >= 3.35 DROP COLUMN)."""
+    cur = conn.cursor()
+    removals = {
+        "products": ["pack_size", "embedding_json", "embedding_model", "embedding_updated_at"],
+        "bill_items": ["pack_size", "match_confidence", "match_reason", "matching_candidates_json"],
+        "receipts": ["ocr_status", "ocr_json", "field_sources_json", "reconciliation_details_json"],
+        "transactions": ["bank_name", "masked_account", "sms_txn_type", "sms_txn_time"],
+    }
+    for table_name, cols in removals.items():
+        cur.execute(f"PRAGMA table_info({table_name});")
+        existing = {row[1] for row in cur.fetchall()}
+        for col_name in cols:
+            if col_name in existing:
+                cur.execute(f"ALTER TABLE {table_name} DROP COLUMN {col_name};")
+    cur.execute("DELETE FROM schema_migrations WHERE version = 7;")
+    conn.commit()
+
+
 MIGRATIONS = [
     (1, "001_initial_schema", SCHEMA_SQL),
     (2, "002_monthly_history_details", migration_002_monthly_history_details),
@@ -250,6 +331,7 @@ MIGRATIONS = [
     (4, "004_budgets_and_app_settings", migration_004_budgets_and_app_settings),
     (5, "005_product_tracking_and_items", migration_005_product_tracking_and_items),
     (6, "006_complete_receipt_intelligence", migration_006_complete_receipt_intelligence),
+    (7, "007_local_ai_ocr_and_product_embeddings", migration_007_local_ai_ocr_and_product_embeddings),
 ]
 
 def run_migrations(db_path: str):

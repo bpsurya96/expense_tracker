@@ -12,6 +12,9 @@ import {
   BudgetOverview,
   BackupStatus,
   SettingsData,
+  SystemStatusResponse,
+  OllamaHealthStatus,
+  OcrHealthStatus,
   TableMeta,
   TableRecordsResponse,
   SqlQueryResult,
@@ -167,14 +170,47 @@ export const api = {
     });
   },
 
-  // Settings
+  // Settings & AI System Health
   getSettings: () =>
     fetchJson<SettingsData>(`${API_BASE}/settings`),
 
-  updateSettings: (payload: { currency?: string; ollama_model?: string }) =>
+  updateSettings: (payload: {
+    currency?: string;
+    ollama_model?: string;
+    ollama_host?: string;
+    ollama_chat_model?: string;
+    ollama_vision_model?: string;
+    ollama_embed_model?: string;
+    ollama_timeout_seconds?: number;
+    ollama_keep_alive?: string;
+    ollama_context_window?: number;
+    ollama_max_retries?: number;
+    enable_vision?: boolean;
+    enable_embeddings?: boolean;
+    enable_paddleocr?: boolean;
+    ocr_device?: string;
+    ocr_model_name?: string;
+    receipt_max_pages?: number;
+    receipt_max_image_dimension?: number;
+    receipt_max_file_size_mb?: number;
+  }) =>
     fetchJson<{ ok: boolean; settings: SettingsData }>(`${API_BASE}/settings`, {
       method: 'PUT',
       body: JSON.stringify(payload),
+    }),
+
+  getSystemStatus: () =>
+    fetchJson<SystemStatusResponse>(`${API_BASE}/settings/system-status`),
+
+  testOllamaConnection: (host?: string) =>
+    fetchJson<OllamaHealthStatus>(`${API_BASE}/settings/ollama/test`, {
+      method: 'POST',
+      body: JSON.stringify(host ? { host } : {}),
+    }),
+
+  testPaddleOcr: () =>
+    fetchJson<OcrHealthStatus>(`${API_BASE}/settings/ocr/test`, {
+      method: 'POST',
     }),
 
   // AI Query

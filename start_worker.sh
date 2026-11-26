@@ -9,13 +9,21 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-echo "[$(date '+%H:%M:%S')] Waiting for Ollama to be ready..."
-for i in $(seq 1 30); do
-    if curl -s http://localhost:11434/api/tags > /dev/null 2>&1; then
-        echo "[$(date '+%H:%M:%S')] Ollama is up."
+OLLAMA_CHECK_HOST="${OLLAMA_HOST:-http://localhost:11434}"
+if [ -f "$SCRIPT_DIR/.env" ]; then
+    ENV_HOST=$(grep -E '^OLLAMA_HOST=' "$SCRIPT_DIR/.env" | tail -n1 | cut -d= -f2- | tr -d '"' | tr -d "'")
+    if [ -n "${ENV_HOST:-}" ]; then
+        OLLAMA_CHECK_HOST="$ENV_HOST"
+    fi
+fi
+
+echo "[$(date '+%H:%M:%S')] Checking Ollama at $OLLAMA_CHECK_HOST (non-blocking)..."
+for i in $(seq 1 5); do
+    if curl -s "${OLLAMA_CHECK_HOST%/}/api/tags" > /dev/null 2>&1; then
+        echo "[$(date '+%H:%M:%S')] Ollama is reachable."
         break
     fi
-    sleep 2
+    sleep 1
 done
 
 # Activate virtual environment

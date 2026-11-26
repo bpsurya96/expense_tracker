@@ -206,13 +206,109 @@ export interface SettingsData {
   timezone: string;
   categories: string[];
   micro_categories?: string[];
+  ai_config?: {
+    ollama_host: string;
+    ollama_model: string;
+    ollama_chat_model: string;
+    ollama_vision_model: string;
+    ollama_embed_model: string;
+    ollama_num_parallel: number;
+    ollama_max_loaded_models: number;
+    ollama_timeout_seconds: number;
+    ollama_keep_alive: string;
+    ollama_context_window: number;
+    ollama_max_retries: number;
+    enable_vision: boolean;
+    enable_embeddings: boolean;
+  };
+  ocr_config?: {
+    enable_paddleocr: boolean;
+    ocr_device: 'cpu' | 'gpu' | string;
+    ocr_model_name: string;
+    ocr_timeout_seconds: number;
+  };
+  receipt_limits?: {
+    max_pages: number;
+    max_image_dimension: number;
+    max_file_size_mb: number;
+  };
   integrations: {
     telegram: boolean;
     google_sheets: boolean;
     google_drive: boolean;
     macro_droid: boolean;
     ollama?: boolean;
+    paddleocr?: boolean;
   };
+}
+
+export interface OllamaRoleStatus {
+  role: string;
+  model: string;
+  enabled: boolean;
+  installed: boolean;
+  loaded?: boolean;
+  status: string;
+  install_command?: string | null;
+}
+
+export interface OllamaHealthStatus {
+  status: string;
+  connected: boolean;
+  host: string;
+  latency_ms: number;
+  error?: string | null;
+  installed_models: string[];
+  running_models: string[];
+  roles: {
+    chat: OllamaRoleStatus;
+    vision: OllamaRoleStatus;
+    embed: OllamaRoleStatus;
+  };
+  missing_install_commands: string[];
+  wsl_windows_gateway_ip?: string | null;
+}
+
+export interface OcrHealthStatus {
+  enabled: boolean;
+  available: boolean;
+  status: string;
+  device: string;
+  model_name: string;
+  python_path: string;
+  paddle_version?: string | null;
+  paddleocr_version?: string | null;
+  message?: string;
+  setup_command?: string | null;
+}
+
+export interface SystemResourcesStatus {
+  ram_total_gb: number | null;
+  ram_available_gb: number | null;
+  ram_used_pct: number | null;
+  gpu_available: boolean | null;
+  gpu_name: string | null;
+  gpu_vram_total_mb: number | null;
+  gpu_vram_free_mb: number | null;
+  gpu_detection_source?: string | null;
+  is_wsl?: boolean;
+  wsl_windows_gateway_ip?: string | null;
+  queue: {
+    queued_count: number;
+    busy: boolean;
+    active_task: string | null;
+    active_model: string | null;
+    last_success_at: string | null;
+    last_error: string | null;
+    last_error_at: string | null;
+    total_requests: number;
+  };
+}
+
+export interface SystemStatusResponse {
+  ollama: OllamaHealthStatus;
+  ocr: OcrHealthStatus;
+  resources: SystemResourcesStatus;
 }
 
 export interface ProductMasterItem {

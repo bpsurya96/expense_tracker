@@ -603,12 +603,16 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
                             {item.brand && (
                               <Badge tone="teal">{item.brand}</Badge>
                             )}
-                            {item.verified_by_user && (
-                              <CheckCircle2 className="w-3.5 h-3.5 text-success shrink-0" />
+                            {item.verified_by_user ? (
+                              <Badge tone="success">User Verified</Badge>
+                            ) : item.uncertain_flag ? (
+                              <Badge tone="warning">Uncertain</Badge>
+                            ) : (
+                              <Badge tone="neutral">{item.extraction_source === 'ocr' ? 'OCR' : 'AI Extracted'}</Badge>
                             )}
                           </div>
                           {showOrig && (
-                            <p className="text-[11px] text-muted truncate">Receipt text: {origDesc}</p>
+                            <p className="text-[11px] text-muted truncate">Printed on receipt: {origDesc}</p>
                           )}
                           <p className="text-[11px] text-slate">
                             {item.quantity} {item.unit} • {item.micro_category || item.category || 'Misc'}

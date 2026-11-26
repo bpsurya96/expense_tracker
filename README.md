@@ -107,13 +107,20 @@ Expense_tracker/
 ## 🚀 Getting Started
 
 ### 1. Prerequisites
-- **Python 3.10+** (WSL or Linux/macOS/Windows)
+- **Python 3.10+** (WSL2 Ubuntu recommended for backend & worker)
 - **Node.js 20+** & **npm** (for frontend development)
-- **Ollama** running locally with `qwen3.5:4b`:
-  ```bash
+- **Ollama on Windows** (for native NVIDIA GPU acceleration) with required models pulled manually:
+  ```powershell
   ollama pull qwen3.5:4b
+  ollama pull qwen3-embedding:0.6b
+  ```
+- *(Optional)* **PaddleOCR 3.x** in a separate WSL2 virtual environment (`.venv-ocr`):
+  ```bash
+  ./scripts/setup_ocr_env.sh
   ```
 - Google Service Account (`service_account.json`) with Google Sheets and Google Drive permissions.
+
+See [docs/LOCAL_AI_AND_OCR_SETUP.md](docs/LOCAL_AI_AND_OCR_SETUP.md) for Windows Ollama configuration, WSL2 networking, firewall rules, model roles, and troubleshooting.
 
 ### 2. Environment Setup
 Create your `.env` configuration file:
@@ -165,5 +172,6 @@ All 88 tests pass:
 
 For an in-depth walkthrough of every feature, see:
 - [docs/FEATURES_GUIDE.md](docs/FEATURES_GUIDE.md): Complete feature guide for non-technical users.
+- [docs/LOCAL_AI_AND_OCR_SETUP.md](docs/LOCAL_AI_AND_OCR_SETUP.md): Windows Ollama, WSL2 connectivity, PaddleOCR setup, and troubleshooting guide.
 - [docs/TARGET_ARCHITECTURE.md](docs/TARGET_ARCHITECTURE.md): Technical architecture specification.
 - [docs/AI_AGENT_ARCHITECTURE.md](docs/AI_AGENT_ARCHITECTURE.md): Multi-agent AI design and tool contracts.

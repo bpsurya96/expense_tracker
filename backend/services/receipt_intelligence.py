@@ -1,19 +1,26 @@
 """
 Receipt Media Processor, Discount Distinction, and Financial Reconciliation Engine
 Handles:
-- JPG/JPEG/PNG/PDF multi-page preprocessing & local archival
+- JPG/JPEG/PNG/WebP/PDF multi-page preprocessing & local archival
+- Optional PaddleOCR text extraction (sequential before Vision)
 - SHA-256 content fingerprinting
 - Item-level vs receipt-level discount separation (no double-counting)
-- Inclusive vs exclusive GST/tax reconciliation & confidence/uncertainty flagging
+- Deterministic Python financial validation & discrepancy attribution
 """
 
 import hashlib
-import io
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
-from PIL import Image, ImageOps
 
-ALLOWED_RECEIPT_EXTENSIONS = {".jpg", ".jpeg", ".png", ".pdf"}
+from backend.core.config import settings
+from backend.ocr.ocr_service import shared_ocr_service
+from backend.ocr.pdf_processor import (
+    detect_media_format,
+    normalize_image_for_processing,
+    render_pdf_bytes_to_pages,
+)
+
+ALLOWED_RECEIPT_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".pdf"}
 DISCOUNT_TYPES = (
     "item",
     "coupon",
@@ -39,15 +46,22 @@ def prepare_receipt_media(
     files: List[Tuple[str, bytes, Optional[str]]],
     storage_dir: Path,
     receipt_id: str,
-    max_pdf_pages: int = 6,
+    max_pdf_pages: Optional[int] = None,
+    max_image_dimension: Optional[int] = None,
+    max_file_size_mb: Optional[int] = None,
+    run_ocr: bool = True,
 ) -> Dict[str, Any]:
     """
-    Validate and persist original uploaded receipt files (JPG, JPEG, PNG, PDF),
-    render PDF pages / EXIF-transpose & resize working copies for vision extraction,
-    and extract embedded PDF text where available.
+    Validate and persist original uploaded receipt files (JPEG, PNG, WebP, PDF),
+    render PDF pages / EXIF-transpose & resize working copies, extract embedded PDF text,
+    and optionally run PaddleOCR sequentially before Vision.
     """
     if not files:
         raise ValueError("No receipt files provided.")
+
+    eff_max_pages = int(max_pdf_pages if max_pdf_pages is not None else settings.RECEIPT_MAX_PAGES)
+    eff_max_dim = int(max_image_dimension if max_image_dimension is not None else settings.RECEIPT_MAX_IMAGE_DIMENSION)
+    eff_max_bytes = int(max_file_size_mb if max_file_size_mb is not None else settings.RECEIPT_MAX_FILE_SIZE_MB) * 1024 * 1024
 
     receipt_dir = storage_dir / receipt_id
     receipt_dir.mkdir(parents=True, exist_ok=True)
@@ -60,22 +74,21 @@ def prepare_receipt_media(
     raw_chunks: List[bytes] = []
     primary_filename = files[0][0] or "receipt.jpg"
     primary_mime = files[0][2] or ""
+    page_truncation_warnings: List[str] = []
 
     for idx, (orig_name, content, mime_type) in enumerate(files, 1):
         if not content:
             raise ValueError(f"Uploaded file '{orig_name}' is empty.")
-        ext = Path(orig_name or "").suffix.lower()
-        if not ext and mime_type:
-            if "pdf" in mime_type.lower():
-                ext = ".pdf"
-            elif "png" in mime_type.lower():
-                ext = ".png"
-            else:
-                ext = ".jpg"
-        if ext not in ALLOWED_RECEIPT_EXTENSIONS:
+        if len(content) > eff_max_bytes:
             raise ValueError(
-                f"Unsupported file format '{ext or orig_name}'. Supported formats: JPG, JPEG, PNG, PDF."
+                f"Uploaded file '{orig_name}' exceeds maximum size limit ({eff_max_bytes // (1024 * 1024)} MB)."
             )
+
+        fmt = detect_media_format(orig_name or "", content, mime_type)
+        ext_map = {"jpeg": ".jpg", "png": ".png", "webp": ".webp", "pdf": ".pdf"}
+        ext = Path(orig_name or "").suffix.lower()
+        if ext not in ALLOWED_RECEIPT_EXTENSIONS:
+            ext = ext_map[fmt]
 
         raw_chunks.append(content)
         safe_orig_stem = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in Path(orig_name).stem)[:40] or f"page_{idx}"
@@ -84,82 +97,74 @@ def prepare_receipt_media(
         stored_path.write_bytes(content)
         stored_rel_paths.append(str(stored_path))
 
-        if ext == ".pdf":
-            pdf_pages, pdf_text = _process_pdf_bytes(content, work_dir, idx, max_pdf_pages=max_pdf_pages)
-            vision_image_paths.extend(pdf_pages)
-            if pdf_text:
-                extracted_texts.append(pdf_text)
+        if fmt == "pdf":
+            pdf_res = render_pdf_bytes_to_pages(
+                content,
+                work_dir,
+                file_index=idx,
+                max_pdf_pages=eff_max_pages,
+                max_dimension=eff_max_dim,
+            )
+            vision_image_paths.extend(pdf_res["page_image_paths"])
+            if pdf_res["combined_text"]:
+                extracted_texts.append(pdf_res["combined_text"])
+            if pdf_res.get("truncated"):
+                page_truncation_warnings.append(
+                    f"PDF '{orig_name}' has {pdf_res['total_pages']} pages; processed first {eff_max_pages} pages."
+                )
         else:
             vision_path = work_dir / f"page_{idx:02d}.jpg"
-            with Image.open(io.BytesIO(content)) as raw_img:
-                transposed = ImageOps.exif_transpose(raw_img)
-                rgb_img = transposed.convert("RGB")
-                rgb_img.thumbnail((1280, 1280))
-                rgb_img.save(str(vision_path), format="JPEG", quality=88)
+            normalize_image_for_processing(content, vision_path, max_dimension=eff_max_dim)
             vision_image_paths.append(str(vision_path))
+
+    ocr_result_dict: Optional[Dict[str, Any]] = None
+    ocr_status = "Disabled"
+    if run_ocr and settings.ENABLE_PADDLEOCR and vision_image_paths:
+        ocr_res = shared_ocr_service.extract_text_from_images(vision_image_paths)
+        ocr_result_dict = ocr_res.model_dump()
+        ocr_status = ocr_res.status
+        if ocr_res.ok and ocr_res.full_text:
+            # Keep embedded digital PDF text first if present; otherwise use OCR text
+            if not extracted_texts:
+                extracted_texts.append(ocr_res.full_text)
+            elif len("\n".join(extracted_texts).strip()) < 30:
+                extracted_texts.append(ocr_res.full_text)
+
+    if not primary_mime:
+        low_name = primary_filename.lower()
+        if low_name.endswith(".pdf"):
+            primary_mime = "application/pdf"
+        elif low_name.endswith(".png"):
+            primary_mime = "image/png"
+        elif low_name.endswith(".webp"):
+            primary_mime = "image/webp"
+        else:
+            primary_mime = "image/jpeg"
 
     return {
         "stored_paths": stored_rel_paths,
         "vision_image_paths": vision_image_paths,
         "raw_extracted_text": "\n\n".join(extracted_texts).strip() or None,
+        "ocr_status": ocr_status,
+        "ocr_result": ocr_result_dict,
+        "page_warnings": page_truncation_warnings,
         "content_hash": compute_bytes_sha256(raw_chunks),
         "primary_filename": primary_filename,
-        "primary_mime": primary_mime or ("application/pdf" if primary_filename.lower().endswith(".pdf") else "image/jpeg"),
+        "primary_mime": primary_mime,
     }
-
-
-def _process_pdf_bytes(
-    pdf_bytes: bytes,
-    work_dir: Path,
-    file_index: int,
-    max_pdf_pages: int = 6,
-) -> Tuple[List[str], str]:
-    """Extract embedded text and render PDF pages as JPEG images using PyMuPDF (fallback pypdf)."""
-    rendered_paths: List[str] = []
-    text_parts: List[str] = []
-
-    try:
-        import fitz  # PyMuPDF
-
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        try:
-            page_count = min(len(doc), max_pdf_pages)
-            for p_idx in range(page_count):
-                page = doc[p_idx]
-                txt = (page.get_text("text") or "").strip()
-                if txt:
-                    text_parts.append(txt)
-                pix = page.get_pixmap(dpi=160)
-                img_bytes = pix.tobytes("png")
-                out_path = work_dir / f"pdf_{file_index}_p{p_idx + 1}.jpg"
-                with Image.open(io.BytesIO(img_bytes)) as img:
-                    rgb = img.convert("RGB")
-                    rgb.thumbnail((1280, 1280))
-                    rgb.save(str(out_path), format="JPEG", quality=88)
-                rendered_paths.append(str(out_path))
-        finally:
-            doc.close()
-        return rendered_paths, "\n".join(text_parts).strip()
-    except ImportError:
-        pass
-
-    try:
-        from pypdf import PdfReader
-
-        reader = PdfReader(io.BytesIO(pdf_bytes))
-        for page in reader.pages[:max_pdf_pages]:
-            txt = (page.extract_text() or "").strip()
-            if txt:
-                text_parts.append(txt)
-        return rendered_paths, "\n".join(text_parts).strip()
-    except Exception as exc:
-        raise ValueError(f"Could not read PDF receipt: {exc}")
 
 
 def reconcile_receipt_financials(receipt: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Reconcile items, item-level discounts, receipt-level discounts, taxes (inclusive/exclusive),
-    additional charges, round-off, grand total, and amount paid without double-counting.
+    Deterministic Python financial validation & reconciliation engine.
+    The LLM is NEVER the source of truth for totals.
+    Validates:
+    - qty * unit_price vs item original/final totals
+    - item-level vs receipt-level discounts (no double-counting)
+    - GST inclusive vs exclusive pricing
+    - delivery, handling, packaging, platform & other charges
+    - printed subtotal vs items sum & printed grand total vs computed expected total
+    Never silently alters receipt values to force totals to match.
     """
     items = receipt.get("items") or []
     discounts = receipt.get("discounts") or []
@@ -171,12 +176,15 @@ def reconcile_receipt_financials(receipt: Dict[str, Any]) -> Dict[str, Any]:
     tax_lines_sum = 0.0
     discount_lines_sum = 0.0
     uncertain_item_names: List[str] = []
+    item_math_warnings: List[str] = []
 
     has_delivery_line = False
     has_tax_line = False
 
     for itm in items:
         itype = (itm.get("item_type") or "PRODUCT").upper()
+        qty = float(itm.get("qty") if itm.get("qty") is not None else (itm.get("quantity") or 1.0))
+        unit_price = itm.get("unit_price")
         final_p = float(itm.get("price") if itm.get("price") is not None else (itm.get("line_price") or 0.0))
         disc = max(0.0, float(itm.get("discount") if itm.get("discount") is not None else (itm.get("item_discount") or 0.0)))
         orig_p = itm.get("original_price") if itm.get("original_price") is not None else itm.get("original_amount")
@@ -184,8 +192,6 @@ def reconcile_receipt_financials(receipt: Dict[str, Any]) -> Dict[str, Any]:
             orig_p_val = round(final_p + disc, 2)
         else:
             orig_p_val = float(orig_p)
-            # If user/AI gave original_price and discount, ensure final_p consistency isn't lost;
-            # if discount is 0 and orig_p_val > final_p, derive item discount without altering final_p.
             if disc == 0.0 and orig_p_val > final_p:
                 disc = round(orig_p_val - final_p, 2)
 
@@ -202,10 +208,16 @@ def reconcile_receipt_financials(receipt: Dict[str, Any]) -> Dict[str, Any]:
             sum_original_items += orig_p_val
             sum_final_items += final_p
             sum_item_discounts += disc
+            if unit_price is not None and qty > 0:
+                calc_orig = round(qty * float(unit_price), 2)
+                if abs(calc_orig - orig_p_val) > 1.5 and abs(calc_orig - final_p) > 1.5:
+                    item_math_warnings.append(
+                        f"{itm.get('normalized_name') or itm.get('name') or 'Item'}: "
+                        f"{qty:g} × ₹{float(unit_price):.2f} = ₹{calc_orig:.2f} vs line ₹{orig_p_val:.2f}"
+                    )
             if itm.get("uncertain") or itm.get("uncertain_flag"):
                 uncertain_item_names.append(str(itm.get("normalized_name") or itm.get("name") or "Item"))
 
-    # Separate receipt-level discounts that are NOT already subtracted inside item prices
     receipt_discounts_unallocated = 0.0
     post_payment_cashback = 0.0
     unclear_discount_allocation = False
@@ -217,19 +229,15 @@ def reconcile_receipt_financials(receipt: Dict[str, Any]) -> Dict[str, Any]:
         dtype = str(d.get("type") or "invoice").lower()
         allocated = bool(d.get("allocated_to_items", False))
         if allocated:
-            # Already reflected in item final prices; do not double-subtract
             continue
         if dtype == "cashback":
-            # Cashback typically does not reduce invoice grand_total unless explicit; track in savings
             post_payment_cashback += amt
         else:
             receipt_discounts_unallocated += amt
 
-    # Also account for explicit DISCOUNT line items if not already listed in `discounts`
     if discount_lines_sum > 0 and receipt_discounts_unallocated == 0.0:
         receipt_discounts_unallocated = discount_lines_sum
 
-    # Fallback if receipt has a top-level total_discount when neither item_discounts nor receipt_discounts list captured it
     printed_total_discount = receipt.get("total_discount")
     if printed_total_discount is not None:
         printed_disc_val = abs(float(printed_total_discount))
@@ -238,7 +246,6 @@ def reconcile_receipt_financials(receipt: Dict[str, Any]) -> Dict[str, Any]:
             receipt_discounts_unallocated = printed_disc_val
             unclear_discount_allocation = True
 
-    # Taxes
     cgst = float(receipt.get("cgst") or 0.0)
     sgst = float(receipt.get("sgst") or 0.0)
     igst = float(receipt.get("igst") or 0.0)
@@ -248,7 +255,6 @@ def reconcile_receipt_financials(receipt: Dict[str, Any]) -> Dict[str, Any]:
         header_taxes = float(receipt.get("tax_total") or 0.0)
     effective_taxes = tax_lines_sum if has_tax_line and header_taxes == 0.0 else header_taxes
 
-    # Additional charges (avoid double-counting fee lines vs header fee fields)
     delivery = 0.0 if has_delivery_line else float(receipt.get("delivery_charge") or 0.0)
     handling = float(receipt.get("handling_charge") or 0.0)
     packaging = float(receipt.get("packaging_charge") or 0.0)
@@ -261,7 +267,6 @@ def reconcile_receipt_financials(receipt: Dict[str, Any]) -> Dict[str, Any]:
 
     round_off = float(receipt.get("round_off") or 0.0)
 
-    # Tax inclusive vs exclusive resolution
     grand_total = receipt.get("bill_total") if receipt.get("bill_total") is not None else receipt.get("grand_total")
     grand_total_val = float(grand_total) if grand_total is not None else None
 
@@ -280,7 +285,6 @@ def reconcile_receipt_financials(receipt: Dict[str, Any]) -> Dict[str, Any]:
 
     computed_expected_total = expected_inclusive if tax_inclusive else expected_exclusive
 
-    # Check if cashback WAS deducted from grand_total
     if (
         grand_total_val is not None
         and post_payment_cashback > 0
@@ -295,7 +299,29 @@ def reconcile_receipt_financials(receipt: Dict[str, Any]) -> Dict[str, Any]:
         reconciliation_diff = round(grand_total_val - computed_expected_total, 2)
         reconciliation_ok = abs(reconciliation_diff) <= 1.0
 
-    # Flags & confidence checks
+    # Identify fields contributing to any discrepancy
+    contributing_fields: List[Dict[str, Any]] = []
+    printed_subtotal = receipt.get("subtotal")
+    if printed_subtotal is not None:
+        sub_val = float(printed_subtotal)
+        if abs(sub_val - sum_final_items) > 1.0 and abs(sub_val - sum_original_items) > 1.0:
+            contributing_fields.append({
+                "field": "subtotal",
+                "label": "Printed Subtotal vs Line Items",
+                "printed": round(sub_val, 2),
+                "computed": round(sum_final_items, 2),
+                "difference": round(sub_val - sum_final_items, 2),
+            })
+
+    if not reconciliation_ok:
+        contributing_fields.extend([
+            {"field": "items_sum", "label": "Items Total (after item discounts)", "amount": round(sum_final_items, 2)},
+            {"field": "receipt_discounts", "label": "Receipt-Level Discounts", "amount": round(-receipt_discounts_unallocated, 2)},
+            {"field": "taxes", "label": f"GST / Taxes ({'Inclusive' if tax_inclusive else 'Exclusive'})", "amount": round(0.0 if tax_inclusive else effective_taxes, 2)},
+            {"field": "charges", "label": "Delivery, Handling, Packaging & Platform Fees", "amount": round(total_charges, 2)},
+            {"field": "round_off", "label": "Round Off", "amount": round(round_off, 2)},
+        ])
+
     flags: List[str] = []
     if grand_total_val is None:
         flags.append("Missing grand total on receipt — please verify final payable amount.")
@@ -304,6 +330,8 @@ def reconcile_receipt_financials(receipt: Dict[str, Any]) -> Dict[str, Any]:
             f"Receipt reconciliation difference of ₹{abs(reconciliation_diff):.2f} "
             f"(printed ₹{grand_total_val:.2f} vs computed ₹{computed_expected_total:.2f})."
         )
+    if item_math_warnings:
+        flags.append(f"Item qty × unit price check flagged: {'; '.join(item_math_warnings[:3])}.")
     if uncertain_item_names:
         flags.append(
             f"Uncertain extraction on {len(uncertain_item_names)} item(s): {', '.join(uncertain_item_names[:4])}."
@@ -321,6 +349,13 @@ def reconcile_receipt_financials(receipt: Dict[str, Any]) -> Dict[str, Any]:
             flags.append(
                 f"Amount paid (₹{float(amount_paid):.2f}) differs from grand total (₹{grand_total_val:.2f})."
             )
+            contributing_fields.append({
+                "field": "amount_paid",
+                "label": "Amount Paid vs Grand Total",
+                "printed": round(float(amount_paid), 2),
+                "computed": round(grand_total_val, 2),
+                "difference": paid_gap,
+            })
 
     confidence = receipt.get("confidence")
     if confidence is not None and float(confidence) < 0.7:
@@ -338,11 +373,18 @@ def reconcile_receipt_financials(receipt: Dict[str, Any]) -> Dict[str, Any]:
         "taxes_total": round(effective_taxes, 2),
         "tax_inclusive": bool(tax_inclusive),
         "charges_total": round(total_charges, 2),
+        "delivery_charge": round(delivery, 2),
+        "handling_charge": round(handling, 2),
+        "packaging_charge": round(packaging, 2),
+        "platform_fee": round(platform, 2),
+        "other_charges": round(other_charges, 2),
         "round_off": round(round_off, 2),
         "computed_expected_total": computed_expected_total,
         "grand_total": grand_total_val,
         "reconciliation_diff": reconciliation_diff,
         "reconciliation_ok": reconciliation_ok,
+        "contributing_fields": contributing_fields,
+        "item_math_warnings": item_math_warnings,
         "review_required": len(flags) > 0,
         "flags": flags,
     }

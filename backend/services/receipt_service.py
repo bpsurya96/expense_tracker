@@ -21,7 +21,7 @@ from backend.core.categories import (
     validate_transaction_category_strict,
     validate_micro_category_strict,
 )
-from backend.models.models import Transaction, ReceiptRecord, BillItem, ProductAlias
+from backend.models.models import Transaction, ReceiptRecord, BillItem, ProductAlias, ApprovalHistory
 from backend.ai.supervisor import agent_supervisor
 from backend.services.product_service import ProductService
 from backend.services.product_normalizer import clean_alias_key, normalize_product_item
@@ -210,40 +210,21 @@ class ReceiptService:
         return duplicates
 
     def _apply_learned_aliases_to_preview(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Enrich preview items with user-learned product aliases without mutating DB."""
+        """Enrich preview items with 6-tier product matching (aliases, brand/variant/size, embeddings) without mutating DB."""
         enriched: List[Dict[str, Any]] = []
         for idx, itm in enumerate(items, 1):
-            raw_desc = str(itm.get("original_description") or itm.get("name") or "Item").strip()
-            norm = normalize_product_item(
-                raw_description=raw_desc,
-                ai_micro_category=itm.get("category") or itm.get("micro_category"),
-                quantity=itm.get("qty"),
-                unit=itm.get("unit"),
-                line_price=float(itm.get("price") or 0.0),
-                unit_price=itm.get("unit_price"),
-                explicit_brand=itm.get("brand"),
-                explicit_variant=itm.get("variant"),
-                explicit_item_type=itm.get("item_type"),
-                ai_normalized_name=itm.get("normalized_name"),
-            )
-            alias_key = clean_alias_key(raw_desc)
-            alias_row = (
-                self.db.query(ProductAlias)
-                .filter(ProductAlias.normalized_alias == alias_key)
-                .first()
-            )
-            if alias_row and alias_row.product:
-                norm["normalized_name"] = alias_row.product.canonical_name
-                norm["variant"] = alias_row.product.variant or norm["variant"]
-                norm["micro_category"] = alias_row.product.micro_category or norm["micro_category"]
-                if alias_row.brand and not norm["brand"]:
-                    norm["brand"] = alias_row.brand
-
+            match_res = self.product_svc.match_product_candidate(itm, use_embeddings=True)
+            norm = match_res["norm"]
             item_disc = round(float(itm.get("discount") or 0.0), 2)
             orig_price = (
                 round(float(itm["original_price"]), 2)
                 if itm.get("original_price") is not None
                 else round(norm["line_price"] + item_disc, 2)
+            )
+            uncertain_flag = (
+                bool(itm.get("uncertain", False))
+                or bool(match_res.get("needs_user_review", False))
+                or (norm["micro_category"] == "Misc" and norm["item_type"] == "PRODUCT")
             )
             enriched.append({
                 "temp_id": f"tmp_{idx}",
@@ -252,6 +233,7 @@ class ReceiptService:
                 "normalized_name": norm["normalized_name"],
                 "brand": norm["brand"] or "",
                 "variant": norm["variant"] or "",
+                "pack_size": norm.get("pack_size") or "",
                 "micro_category": norm["micro_category"],
                 "qty": norm["quantity"],
                 "unit": norm["unit"],
@@ -262,7 +244,11 @@ class ReceiptService:
                 "price": norm["line_price"],
                 "item_type": norm["item_type"],
                 "confidence": itm.get("confidence"),
-                "uncertain": bool(itm.get("uncertain", False)) or (norm["micro_category"] == "Misc" and norm["item_type"] == "PRODUCT"),
+                "uncertain": uncertain_flag,
+                "extraction_source": itm.get("extraction_source") or "ai_vision",
+                "match_confidence": match_res.get("match_confidence"),
+                "match_reason": match_res.get("match_reason"),
+                "matching_candidates": match_res.get("matching_candidates") or [],
             })
         return enriched
 
@@ -287,11 +273,13 @@ class ReceiptService:
         ai_res = sup.process_receipt(
             image_paths=media["vision_image_paths"] or None,
             raw_text_hint=media.get("raw_extracted_text"),
+            ocr_result=media.get("ocr_result"),
             user_note=user_note,
             filename=media["primary_filename"],
         )
 
         now_iso = datetime.now(timezone.utc).isoformat()
+        ocr_json_str = json.dumps(media.get("ocr_result")) if media.get("ocr_result") else None
         if not ai_res.get("ok") or not isinstance(ai_res.get("data"), dict):
             # Still persist failed/review-required receipt record so user can inspect or manually fill!
             err_msg = ai_res.get("error") or "Automatic extraction failed or receipt was blurry."
@@ -317,7 +305,9 @@ class ReceiptService:
                 transaction_category="Misc",
                 ai_confidence=0.0,
                 review_required=1,
-                flags_json=json.dumps([err_msg]),
+                flags_json=json.dumps([err_msg] + (media.get("page_warnings") or [])),
+                ocr_status=media.get("ocr_status"),
+                ocr_json=ocr_json_str,
                 created_at=now_iso,
                 updated_at=now_iso,
             )
@@ -350,6 +340,9 @@ class ReceiptService:
         )
         if duplicates:
             reconcile["flags"].append(duplicates[0]["reason"])
+            reconcile["review_required"] = True
+        for pw in media.get("page_warnings") or []:
+            reconcile["flags"].append(pw)
             reconcile["review_required"] = True
 
         status = "REVIEW_REQUIRED" if reconcile["review_required"] else "EXTRACTED_PREVIEW"
@@ -398,6 +391,10 @@ class ReceiptService:
             ai_confidence=confidence,
             review_required=1 if reconcile["review_required"] else 0,
             flags_json=json.dumps(reconcile["flags"]),
+            ocr_status=media.get("ocr_status"),
+            ocr_json=ocr_json_str,
+            field_sources_json=json.dumps(data.get("field_sources") or {}),
+            reconciliation_details_json=json.dumps(reconcile.get("contributing_fields") or []),
             created_at=now_iso,
             updated_at=now_iso,
         )
@@ -434,6 +431,11 @@ class ReceiptService:
             "mime_type": rec.mime_type,
             "file_count": len(file_paths),
             "file_url": f"/api/v1/receipts/{rec.receipt_id}/file",
+            "file_urls": [f"/api/v1/receipts/{rec.receipt_id}/file?page={i}" for i in range(len(file_paths))],
+            "ocr_status": getattr(rec, "ocr_status", None),
+            "field_sources": data.get("field_sources") or {},
+            "vision_used": data.get("vision_used", True),
+            "vision_reasons": data.get("vision_reasons") or [],
             "merchant_name": data.get("merchant") or rec.merchant_name or "Unknown Merchant",
             "merchant_address": data.get("merchant_address"),
             "receipt_number": data.get("receipt_number"),
@@ -504,6 +506,7 @@ class ReceiptService:
                 "category": micro,
                 "qty": float(itm.get("qty") or 1.0),
                 "unit": str(itm.get("unit") or "pcs").strip(),
+                "unit_price": float(itm["unit_price"]) if itm.get("unit_price") is not None else None,
                 "original_price": orig_val,
                 "discount": disc_val,
                 "tax": float(itm["tax"]) if itm.get("tax") is not None else None,
@@ -512,6 +515,8 @@ class ReceiptService:
                 "uncertain": False,
                 "verified_by_user": True,
                 "extraction_source": "user_confirmed",
+                "match_confidence": itm.get("match_confidence") or 1.0,
+                "match_reason": itm.get("match_reason") or "User confirmed during receipt review",
             })
 
         reconcile_input = {**payload, "items": validated_items, "bill_total": payload.get("grand_total")}
@@ -606,9 +611,36 @@ class ReceiptService:
                     al.updated_at = now_iso
 
         # Update ReceiptRecord (preserving original_ai_json!)
+        orig_ai = {}
+        if rec.original_ai_json:
+            try:
+                orig_ai = json.loads(rec.original_ai_json)
+            except Exception:
+                orig_ai = {}
+        field_sources = json.loads(rec.field_sources_json) if getattr(rec, "field_sources_json", None) else dict(orig_ai.get("field_sources") or {})
+        if orig_ai:
+            if (payload.get("merchant_name") or "") != (orig_ai.get("merchant") or ""):
+                field_sources["merchant_name"] = "user_corrected"
+            if payload.get("grand_total") != orig_ai.get("bill_total"):
+                field_sources["grand_total"] = "user_corrected"
+            if payload.get("invoice_date") != orig_ai.get("invoice_date"):
+                field_sources["invoice_date"] = "user_corrected"
+            if payload.get("payment_method") != orig_ai.get("payment_method"):
+                field_sources["payment_method"] = "user_corrected"
+
         rec.txn_id = txn_id
         rec.status = "CONFIRMED"
         rec.confirmed_json = json.dumps(payload)
+        rec.field_sources_json = json.dumps(field_sources)
+        rec.reconciliation_details_json = json.dumps(reconcile.get("contributing_fields") or [])
+        self.db.add(ApprovalHistory(
+            txn_id=txn_id,
+            previous_status="EXTRACTED_PREVIEW",
+            new_status=txn.status,
+            approval_action="RECEIPT_CONFIRMED",
+            comments=f"User confirmed receipt {receipt_id} (Grand total: ₹{final_payable:.2f})",
+            created_at=now_iso,
+        ))
         rec.merchant_name = merchant_clean
         rec.merchant_address = payload.get("merchant_address")
         rec.receipt_number = payload.get("receipt_number")
@@ -724,6 +756,10 @@ class ReceiptService:
             "ai_confidence": rec.ai_confidence,
             "review_required": bool(rec.review_required),
             "flags": flags,
+            "ocr_status": getattr(rec, "ocr_status", None),
+            "ocr_result": json.loads(rec.ocr_json) if getattr(rec, "ocr_json", None) else None,
+            "field_sources": json.loads(rec.field_sources_json) if getattr(rec, "field_sources_json", None) else {},
+            "reconciliation_details": json.loads(rec.reconciliation_details_json) if getattr(rec, "reconciliation_details_json", None) else [],
             "created_at": rec.created_at,
             "confirmed_at": rec.confirmed_at,
         }

@@ -26,7 +26,7 @@ class FinancialInsightsAgent(BaseAgent):
         db_path = payload.get("db_path") or settings.DB_PATH
 
         # Use verified AIQueryService with AST authorizer
-        svc = AIQueryService(db_path=db_path)
+        svc = AIQueryService(db_path=db_path, model_adapter=self.model_adapter)
         try:
             result = svc.execute_natural_language_query(question)
         finally:
@@ -37,7 +37,9 @@ class FinancialInsightsAgent(BaseAgent):
         answer = result.get("feedback", {}).get("message") or f"Executed query ({result.get('result_count', 0)} matches)"
         ok = bool(result.get("ok", False))
         error = None if ok else (result.get("error") or answer)
-        model_used = settings.OLLAMA_MODEL if not result.get("safe_sql") else "readonly_sql"
+        model_used = self.model_adapter.resolve_model("chat") if self.model_adapter else settings.OLLAMA_CHAT_MODEL
+        if result.get("safe_sql"):
+            model_used = "readonly_sql"
         data = {
             "question": question,
             "answer": answer,

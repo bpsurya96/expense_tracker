@@ -37,7 +37,8 @@ class TransactionRepository:
                 "sms_amount", "final_amount", "merchant", "bill_amount", "category",
                 "description", "user_note", "bill_file_id", "bill_link", "is_spend",
                 "parse_check", "status", "telegram_msg_id", "source", "spreadsheet_id",
-                "month_key", "created_at", "updated_at", "approved_at", "rejected_at"
+                "month_key", "bank_name", "masked_account", "sms_txn_type", "sms_txn_time",
+                "created_at", "updated_at", "approved_at", "rejected_at"
             ]
             row_data = {f: data.get(f) for f in fields}
             if not row_data["created_at"]:
