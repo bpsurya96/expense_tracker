@@ -17,7 +17,6 @@ from typing import Tuple, Dict, Any, List, Optional, Union
 
 import ollama
 from config import OLLAMA_MODEL, DB_PATH
-from backend.ai.model_adapter import shared_model_adapter
 from database.connection import get_db_connection
 from database.repositories.query_repository import QueryRepository
 from services.date_helper import (
@@ -146,7 +145,11 @@ class AIQueryService:
         self.db_path = db_path
         self.conn = get_db_connection(self.db_path)
         self.query_repo = QueryRepository(self.conn, db_path=self.db_path)
-        self.model_adapter = model_adapter or shared_model_adapter
+        if model_adapter is not None:
+            self.model_adapter = model_adapter
+        else:
+            from backend.ai.model_adapter import shared_model_adapter
+            self.model_adapter = shared_model_adapter
 
     def validate_sql(self, sql_str: str) -> Tuple[bool, str, str]:
         """

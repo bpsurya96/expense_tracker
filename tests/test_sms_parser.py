@@ -101,8 +101,8 @@ class TestBankSMSParser(unittest.TestCase):
         mock_adapter = MagicMock()
         agent = CategorisationAgent(model_adapter=mock_adapter)
 
-        # Known Axis UPI Blinkit SMS -> resolved deterministically WITHOUT calling Ollama!
-        res_det = agent.execute({"raw_sms": SYNTHETIC_SMS_FIXTURES["axis_upi"], "sms_amount": 185.0})
+        # Known Axis UPI Blinkit SMS with deterministic_first -> resolved deterministically WITHOUT calling Ollama!
+        res_det = agent.execute({"raw_sms": SYNTHETIC_SMS_FIXTURES["axis_upi"], "sms_amount": 185.0, "deterministic_first": True})
         self.assertTrue(res_det["ok"])
         self.assertEqual(res_det["model_used"], "deterministic_sms_parser")
         self.assertEqual(res_det["data"]["category"], "Groceries")

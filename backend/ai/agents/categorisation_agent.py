@@ -63,7 +63,7 @@ class CategorisationAgent(BaseAgent):
                 confidence=0.0,
             )
 
-        # Step 1: Deterministic Indian bank SMS parser
+        # Step 1: Deterministic Indian bank SMS parser (extracts bank, masked ref, date, time, merchant, amount)
         parsed_sms = parse_bank_sms(normalized_in.raw_sms, fallback_amount=normalized_in.sms_amount or None)
         sms_meta = {
             "bank_name": parsed_sms["bank_name"],
@@ -75,8 +75,8 @@ class CategorisationAgent(BaseAgent):
             "original_sms": parsed_sms["original_sms"],
         }
 
-        # Deterministic fast-path when parser resolved merchant + category (or non-spend)
-        if parsed_sms["parsed_ok"] and not parsed_sms["needs_ai_fallback"] and not normalized_in.user_note.strip():
+        # Use deterministic-only shortcut if explicitly requested OR model_adapter is unavailable
+        if payload.get("deterministic_first") and parsed_sms["parsed_ok"] and not parsed_sms["needs_ai_fallback"] and not normalized_in.user_note.strip():
             det_merchant = parsed_sms["merchant"] or ("Bank Credit / Transfer" if not parsed_sms["is_spend"] else "Unknown")
             data = ExtractionPayloadData(
                 merchant=det_merchant,
@@ -164,9 +164,9 @@ class CategorisationAgent(BaseAgent):
                 final_merchant = ai_merch if (grounded or normalized_in.user_note.strip()) else "Unknown"
 
             raw_cat = structured.category
-            resolved_category, _ = resolve_ai_transaction_category(raw_cat)
-            if resolved_category == "Misc" and parsed_sms["category_hint"] != "Misc":
-                resolved_category = parsed_sms["category_hint"]
+            resolved_category, fell_back = resolve_ai_transaction_category(raw_cat)
+            if fell_back:
+                resolved_category = "Misc"
             is_spend_val = (
                 bool(structured.is_spend)
                 and bool(parsed_sms["is_spend"])

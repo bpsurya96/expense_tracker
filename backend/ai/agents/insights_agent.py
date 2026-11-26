@@ -6,7 +6,6 @@ Generates safe read-only SQL queries to answer analytical and comparative financ
 from typing import Dict, Any, Optional
 from backend.ai.base_agent import BaseAgent, AgentMetadata, AgentRegistry
 from backend.ai.contracts import build_agent_response
-from services.ai_query_service import AIQueryService
 from backend.core.config import settings
 
 
@@ -22,6 +21,8 @@ class FinancialInsightsAgent(BaseAgent):
     )
 
     def execute(self, payload: Dict[str, Any], context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        from services.ai_query_service import AIQueryService
+
         question = payload.get("question", "")
         db_path = payload.get("db_path") or settings.DB_PATH
 

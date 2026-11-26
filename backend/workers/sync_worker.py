@@ -46,6 +46,7 @@ from services.google_sheets_service import GoogleSheetsService, APPROVED_HEADERS
 from services.sync_service import SyncService, parse_iso
 from backend.ai.supervisor import agent_supervisor
 from backend.core.categories import resolve_ai_transaction_category, resolve_ai_micro_category
+from backend.services.sms_parser import parse_bank_sms
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -299,11 +300,34 @@ class SyncWorker:
                             filename="receipt.jpg"
                         )
                     else:
-                        ai_res = self.supervisor.categorize_sms(
-                            sms_text=raw_sms,
-                            amount=sms_amount,
-                            user_note=user_note
-                        )
+                        parsed_sms = parse_bank_sms(raw_sms, fallback_amount=sms_amount or None)
+                        if parsed_sms["parsed_ok"] and not parsed_sms["needs_ai_fallback"] and not user_note:
+                            det_merch = parsed_sms["merchant"] or ("Bank Credit / Transfer" if not parsed_sms["is_spend"] else "Unknown")
+                            ai_res = {
+                                "ok": True,
+                                "model_used": "deterministic_sms_parser",
+                                "confidence": float(parsed_sms["confidence"]),
+                                "data": {
+                                    "merchant": det_merch,
+                                    "bill_total": None,
+                                    "category": parsed_sms["category_hint"],
+                                    "summary": f"{parsed_sms['bank_name'] or 'Bank'} {parsed_sms['transaction_type']} to {det_merch}".strip(),
+                                    "is_spend": parsed_sms["is_spend"],
+                                    "items": [],
+                                    "sms_metadata": {
+                                        "bank_name": parsed_sms["bank_name"],
+                                        "masked_account": parsed_sms["masked_account"],
+                                        "sms_txn_type": parsed_sms["transaction_type"],
+                                        "sms_txn_time": parsed_sms["transaction_time"],
+                                    },
+                                },
+                            }
+                        else:
+                            ai_res = self.supervisor.categorize_sms(
+                                sms_text=raw_sms,
+                                amount=sms_amount,
+                                user_note=user_note
+                            )
 
                     elapsed_ms = int((time.time() - t0) * 1000)
                     model_used = ai_res.get("model_used") or OLLAMA_MODEL
