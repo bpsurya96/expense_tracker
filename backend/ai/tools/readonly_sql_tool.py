@@ -12,17 +12,10 @@ from typing import Any, Dict, Optional, Set, Tuple, Union
 
 from backend.core.config import settings
 from database.connection import get_db_connection
-from database.repositories.query_repository import QueryRepository
+from database.repositories.query_repository import ALLOWED_READONLY_TABLES, QueryRepository
 from services.date_helper import get_ist_today
 
-ALLOWED_TABLES: Set[str] = {
-    "transactions",
-    "bill_items",
-    "category_rules",
-    "products",
-    "product_aliases",
-    "receipts",
-}
+ALLOWED_TABLES: Set[str] = ALLOWED_READONLY_TABLES
 
 FORBIDDEN_KEYWORDS = [
     r"\binsert\b",
@@ -53,6 +46,15 @@ FORBIDDEN_KEYWORDS = [
     r"\bedit\b",
     r"\bload_extension\b",
     r"\beval\b",
+    r"\bfts3_tokenizer\b",
+    r"\bsqlite_compileoption_get\b",
+    r"\bsqlite_compileoption_used\b",
+    r"\bsqlite_source_id\b",
+    r"\bsqlite_version\b",
+    r"\bsqlite_offset\b",
+    r"\brandomblob\b",
+    r"\bzeroblob\b",
+    r"\brecursive\b",
 ]
 
 _CTE_DEF_RE = re.compile(
@@ -102,6 +104,14 @@ def _extract_referenced_tables(sql_str: str) -> Set[str]:
             tok = part.strip().lstrip("`\"'[").split()[0].rstrip("`\"']")
             if tok:
                 tables.add(tok.lower())
+
+    # Catch comma-joined tables following a parenthesized subquery in FROM: e.g. FROM (SELECT ...) s, app_settings
+    for post_paren in re.finditer(
+        r"\bfrom\s*\([^)]*\)\s*(?:(?:as\s+)?[a-zA-Z_][a-zA-Z0-9_]*)?\s*,\s*['\"`\[]?([a-zA-Z_][a-zA-Z0-9_]*)['\"`\]]?",
+        sql_str,
+        re.IGNORECASE,
+    ):
+        tables.add(post_paren.group(1).lower())
     return tables
 
 

@@ -44,6 +44,7 @@ class ModelUsageTracker:
 
     def __init__(self, max_memory_events: int = 200) -> None:
         self._lock = threading.Lock()
+        self._db_lock = threading.Lock()
         self._recent_memory: Deque[Dict[str, Any]] = deque(maxlen=max_memory_events)
 
     def record(self, event: ModelUsageEvent, db_path: Optional[str] = None) -> None:
@@ -56,45 +57,46 @@ class ModelUsageTracker:
             return
 
         try:
-            conn = sqlite3.connect(target_db, timeout=5.0)
-            try:
-                cur = conn.cursor()
-                cur.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='ai_model_usage_logs';"
-                )
-                if not cur.fetchone():
-                    return
-                cur.execute(
-                    """
-                    INSERT INTO ai_model_usage_logs (
-                        request_id, agent_name, model_role, actual_model_name,
-                        configured_model_name, task_type, requested_at, completed_at,
-                        duration_ms, success, error_category, error_message,
-                        retry_count, input_tokens, output_tokens, fallback_used
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        event.request_id,
-                        event.agent_name,
-                        event.model_role,
-                        event.actual_model_name,
-                        event.configured_model_name,
-                        event.task_type,
-                        event.requested_at,
-                        event.completed_at,
-                        int(event.duration_ms),
-                        1 if event.success else 0,
-                        event.error_category,
-                        (event.error_message[:300] if event.error_message else None),
-                        int(event.retry_count),
-                        event.input_tokens,
-                        event.output_tokens,
-                        1 if event.fallback_used else 0,
-                    ),
-                )
-                conn.commit()
-            finally:
-                conn.close()
+            with self._db_lock:
+                conn = sqlite3.connect(target_db, timeout=5.0)
+                try:
+                    cur = conn.cursor()
+                    cur.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='ai_model_usage_logs';"
+                    )
+                    if not cur.fetchone():
+                        return
+                    cur.execute(
+                        """
+                        INSERT INTO ai_model_usage_logs (
+                            request_id, agent_name, model_role, actual_model_name,
+                            configured_model_name, task_type, requested_at, completed_at,
+                            duration_ms, success, error_category, error_message,
+                            retry_count, input_tokens, output_tokens, fallback_used
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            event.request_id,
+                            event.agent_name,
+                            event.model_role,
+                            event.actual_model_name,
+                            event.configured_model_name,
+                            event.task_type,
+                            event.requested_at,
+                            event.completed_at,
+                            int(event.duration_ms),
+                            1 if event.success else 0,
+                            event.error_category,
+                            (str(event.error_message)[:300] if event.error_message else None),
+                            int(event.retry_count),
+                            event.input_tokens,
+                            event.output_tokens,
+                            1 if event.fallback_used else 0,
+                        ),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
         except Exception as exc:
             logger.debug("Model usage log persistence skipped: %s", exc)
 

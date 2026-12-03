@@ -114,6 +114,7 @@ DEFAULT_OLLAMA_EMBED_MODEL = "qwen3-embedding:0.6b"
 
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434").strip() or "http://localhost:11434"
 # Legacy single-model env var preserved strictly as backwards-compatible fallback
+OLLAMA_MODEL_EXPLICIT = bool((os.getenv("OLLAMA_MODEL") or "").strip())
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", DEFAULT_OLLAMA_FAST_MODEL).strip() or DEFAULT_OLLAMA_FAST_MODEL
 
 OLLAMA_CHAT_MODEL = (os.getenv("OLLAMA_CHAT_MODEL") or "").strip() or DEFAULT_OLLAMA_CHAT_MODEL

@@ -28,11 +28,16 @@ This Expense Tracker runs a **5-role, hardware-aware hybrid Windows + WSL2** loc
 All model calls pass through the single central `ModelAdapter` (`backend/ai/model_adapter.py`) backed by `ModelRegistry` (`backend/ai/model_registry.py`).
 
 ### Configuration Precedence (Highest -> Lowest)
-1. **Explicit per-call or constructor override** (internal callers).
-2. **Database-persisted settings** (`app_settings` table in SQLite, editable in **Settings → Role-Based Ollama Local AI** — applied live in FastAPI without restart and synced on every `SyncWorker` poll cycle).
-3. **Role-specific environment variables** (`OLLAMA_CHAT_MODEL`, `OLLAMA_REASONING_MODEL`, `OLLAMA_FAST_MODEL`, `OLLAMA_VISION_MODEL`, `OLLAMA_EMBED_MODEL`).
-4. **Role built-in defaults** (`qwen2.5:7b`, `deepseek-r1:8b`, `qwen3.5:4b`, `qwen2.5vl:7b`, `qwen3-embedding:0.6b`).
-5. **Legacy `OLLAMA_MODEL` fallback**: Preserved only when a compatible non-embedding/non-reasoning role setting is explicitly left blank. Embedding never falls back to a chat model, and reasoning never silently routes to a classifier model.
+1. **Explicit per-call or constructor override** (where allowed; still subject to role and capability checks).
+2. **Non-empty database-persisted settings** (`app_settings` table in SQLite, editable in **Settings → Role-Based Ollama Local AI** — applied live in FastAPI after atomic commit without restart and synced on every `SyncWorker` poll cycle).
+3. **Non-empty role-specific environment variables** (`OLLAMA_CHAT_MODEL`, `OLLAMA_REASONING_MODEL`, `OLLAMA_FAST_MODEL`, `OLLAMA_VISION_MODEL`, `OLLAMA_EMBED_MODEL`).
+4. **Built-in role defaults** (`qwen2.5:7b`, `deepseek-r1:8b`, `qwen3.5:4b`, `qwen2.5vl:7b`, `qwen3-embedding:0.6b`).
+
+#### Legacy `OLLAMA_MODEL` Compatibility
+- `OLLAMA_MODEL` is preserved strictly for older installations where no database or role-specific environment variable is configured.
+- It **never** overrides explicitly configured role-specific DB or environment settings.
+- It applies **only** to compatible text-completion roles (`main_chat` and `fast_classifier`), and is **never** used as a fallback for `embedding`, `vision`, or `reasoning`.
+- Model capabilities are verified against Ollama metadata (`/api/tags` and `/api/show`), and incompatible models are rejected rather than silently used.
 
 ### How to Replace a Model
 1. Pull the replacement model manually in Ollama (`ollama pull <model_tag>`). The app **never** auto-downloads missing models.

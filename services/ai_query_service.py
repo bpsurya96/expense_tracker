@@ -145,43 +145,87 @@ class AIQueryService:
         self.last_model_used: str = "deterministic_sql_fastpath"
         self.last_role_used: str = "deterministic"
         self.last_fallback_used: bool = False
+        self.last_generation_status: str = "deterministic"
+        self.last_generation_error: Optional[str] = None
+        self.last_generation_error_type: Optional[str] = None
 
     def validate_sql(self, sql_str: str) -> Tuple[bool, str, str]:
         """Delegate to the single authoritative ReadOnlySQLTool validator."""
         return validate_readonly_sql(sql_str, normalize_date_hallucinations=True)
 
+    @staticmethod
+    def _is_simple_overall_spend_question(question: str, temporal_spec: Optional[Dict[str, Any]]) -> bool:
+        """
+        Return True ONLY when the question is a straightforward single-period total
+        spending request without category, item, or unknown-merchant qualifiers.
+        """
+        if not temporal_spec:
+            return False
+        q_low = (question or "").strip().lower()
+        if not q_low:
+            return False
+        if not any(k in q_low for k in ("how much", "spent", "spend", "total")):
+            return False
+
+        # Reject if it asks about categories, items, averages, comparisons, or extra qualifiers
+        disqualifiers = (
+            "category", "categories", "item", "items", "grocery", "groceries",
+            "food", "dining", "travel", "shopping", "utilities", "bills",
+            "health", "entertainment", "merchant", "average", "avg", "compare",
+            "versus", " vs ", "unusual", "anomaly", "spike", "list", "show me all",
+        )
+        if any(w in q_low for w in disqualifiers):
+            return False
+
+        # Reject unrecognized "in/on/at/for/from <target>" phrases not belonging to the temporal expression
+        temporal_words = {
+            "today", "yesterday", "this", "last", "previous", "current", "week", "month",
+            "january", "jan", "february", "feb", "march", "mar", "april", "apr", "may",
+            "june", "jun", "july", "jul", "august", "aug", "september", "sep", "sept",
+            "october", "oct", "november", "nov", "december", "dec", "total", "all",
+            "inr", "rupees", "money", "expenses", "expense",
+        }
+        for match in re.finditer(r"\b(?:on|at|in|for|from)\s+([a-z0-9_]+)", q_low):
+            tok = match.group(1)
+            if tok not in temporal_words:
+                return False
+        return True
+
     def generate_sql(self, question: str) -> Tuple[str, Dict[str, Any], Optional[Dict[str, Any]]]:
         """
         Translates a natural language question into SQL.
-        Runs deterministic fast-paths first, then routes simple SQL to `main_chat`
-        and complex analytical/comparative SQL to `reasoning`.
+        Runs deterministic fast-paths ONLY for clearly supported unambiguous intents,
+        then routes simple SQL to `main_chat` and complex analytical/comparative SQL to `reasoning`.
+        Never generates unrelated generic fallback SQL when AI SQL generation fails.
         Returns: (sql_query, params_dict, parsed_intent_meta)
         """
-        q_lower = question.lower()
-        temporal_spec = parse_temporal_intent(question)
+        q_lower = (question or "").lower()
+        temporal_spec = parse_temporal_intent(question or "")
+        target_role = classify_query_model_role(question or "")
         self.last_fallback_used = False
+        self.last_generation_error = None
+        self.last_generation_error_type = None
 
-        # 1. Check for specific merchant spending query
-        # e.g. "How much I spent in BLINKIT today?", "What did I spend on Swiggy yesterday?"
-        known_merchants = [
-            "blinkit", "zepto", "swiggy", "instamart", "zomato",
-            "amazon", "flipkart", "uber", "ola", "bigbasket", "starbucks"
-        ]
-        target_merchant = None
-        for m in known_merchants:
-            if re.search(rf"\b{m}\b", q_lower):
-                target_merchant = m
-                break
+        # 1. Deterministic fast-paths (only when unambiguous and not multi-step reasoning)
+        if target_role != "reasoning":
+            known_merchants = [
+                "blinkit", "zepto", "swiggy", "instamart", "zomato",
+                "amazon", "flipkart", "uber", "ola", "bigbasket", "starbucks"
+            ]
+            target_merchant = None
+            for m in known_merchants:
+                if re.search(rf"\b{m}\b", q_lower):
+                    target_merchant = m
+                    break
 
-        is_spend_query = any(k in q_lower for k in ["how much", "spent", "spend", "total", "what did i pay"])
+            is_spend_query = any(k in q_lower for k in ["how much", "spent", "spend", "total", "what did i pay"])
 
-        if target_merchant and is_spend_query:
-            merch_clause, merch_params = build_sql_merchant_filter(target_merchant, column_name="merchant")
-            date_clause, date_params = build_sql_date_filter(temporal_spec)
+            if target_merchant and is_spend_query and "item" not in q_lower:
+                merch_clause, merch_params = build_sql_merchant_filter(target_merchant, column_name="merchant")
+                date_clause, date_params = build_sql_date_filter(temporal_spec)
+                all_params = {**merch_params, **date_params}
 
-            all_params = {**merch_params, **date_params}
-
-            sql = f"""
+                sql = f"""
 SELECT
     COUNT(*) AS match_count,
     COALESCE(SUM(final_amount), 0) AS total_spent,
@@ -192,45 +236,67 @@ WHERE {merch_clause}
   AND status = 'APPROVED'
   AND is_spend = 1
 LIMIT 100
-            """.strip()
+                """.strip()
 
-            intent_meta = {
-                "type": "merchant_spend",
-                "merchant": target_merchant.title(),
-                "temporal": temporal_spec,
-                "label": temporal_spec["label"] if temporal_spec else "all-time"
-            }
-            self.last_model_used = "deterministic_sql_fastpath"
-            self.last_role_used = "deterministic"
-            return sql, all_params, intent_meta
+                intent_meta = {
+                    "type": "merchant_spend",
+                    "merchant": target_merchant.title(),
+                    "temporal": temporal_spec,
+                    "label": temporal_spec["label"] if temporal_spec else "all-time"
+                }
+                self.last_model_used = "deterministic_sql_fastpath"
+                self.last_role_used = "deterministic"
+                self.last_generation_status = "deterministic"
+                return sql, all_params, intent_meta
 
-        # Fast-paths for common analytical queries
-        if "top" in q_lower and "merchant" in q_lower:
-            sql = "SELECT merchant, SUM(final_amount) as total_spent, COUNT(*) as txn_count FROM transactions WHERE status = 'APPROVED' AND is_spend = 1 GROUP BY merchant ORDER BY total_spent DESC LIMIT 10"
-            self.last_model_used = "deterministic_sql_fastpath"
-            self.last_role_used = "deterministic"
-            return sql, {}, {"type": "top_merchants"}
+            if self._is_simple_overall_spend_question(question, temporal_spec):
+                date_clause, date_params = build_sql_date_filter(temporal_spec)
+                sql = f"""
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(final_amount), 0) AS total_spent,
+    COUNT(final_amount) AS non_null_count
+FROM transactions
+WHERE {date_clause}
+  AND status = 'APPROVED'
+  AND is_spend = 1
+LIMIT 100
+                """.strip()
+                intent_meta = {
+                    "type": "period_spend",
+                    "merchant": "all expenses",
+                    "temporal": temporal_spec,
+                    "label": temporal_spec["label"],
+                }
+                self.last_model_used = "deterministic_sql_fastpath"
+                self.last_role_used = "deterministic"
+                self.last_generation_status = "deterministic"
+                return sql, date_params, intent_meta
 
-        if "category" in q_lower and ("spend" in q_lower or "breakdown" in q_lower):
-            sql = "SELECT category, SUM(final_amount) as total_spent, COUNT(*) as txn_count FROM transactions WHERE status = 'APPROVED' AND is_spend = 1 GROUP BY category ORDER BY total_spent DESC LIMIT 15"
-            self.last_model_used = "deterministic_sql_fastpath"
-            self.last_role_used = "deterministic"
-            return sql, {}, {"type": "category_breakdown"}
+            if "top" in q_lower and "merchant" in q_lower:
+                date_clause, date_params = build_sql_date_filter(temporal_spec)
+                sql = f"SELECT merchant, SUM(final_amount) as total_spent, COUNT(*) as txn_count FROM transactions WHERE {date_clause} AND status = 'APPROVED' AND is_spend = 1 GROUP BY merchant ORDER BY total_spent DESC LIMIT 10"
+                self.last_model_used = "deterministic_sql_fastpath"
+                self.last_role_used = "deterministic"
+                self.last_generation_status = "deterministic"
+                return sql, date_params, {"type": "top_merchants"}
 
-        if "grocery" in q_lower and "item" in q_lower:
-            sql = "SELECT item_name, micro_category, COUNT(*) as times_bought, SUM(line_price) as total_spent FROM bill_items GROUP BY item_name ORDER BY times_bought DESC LIMIT 15"
-            self.last_model_used = "deterministic_sql_fastpath"
-            self.last_role_used = "deterministic"
-            return sql, {}, {"type": "grocery_items"}
+            if "category" in q_lower and ("spend" in q_lower or "breakdown" in q_lower):
+                date_clause, date_params = build_sql_date_filter(temporal_spec)
+                sql = f"SELECT category, SUM(final_amount) as total_spent, COUNT(*) as txn_count FROM transactions WHERE {date_clause} AND status = 'APPROVED' AND is_spend = 1 GROUP BY category ORDER BY total_spent DESC LIMIT 15"
+                self.last_model_used = "deterministic_sql_fastpath"
+                self.last_role_used = "deterministic"
+                self.last_generation_status = "deterministic"
+                return sql, date_params, {"type": "category_breakdown"}
 
-        if "average" in q_lower and "monthly" in q_lower:
-            sql = "SELECT month_key, SUM(final_amount) as monthly_total FROM transactions WHERE status = 'APPROVED' AND is_spend = 1 GROUP BY month_key ORDER BY month_key DESC LIMIT 12"
-            self.last_model_used = "deterministic_sql_fastpath"
-            self.last_role_used = "deterministic"
-            return sql, {}, {"type": "monthly_trend"}
+            if "grocery" in q_lower and "item" in q_lower:
+                sql = "SELECT item_name, micro_category, COUNT(*) as times_bought, SUM(line_price) as total_spent FROM bill_items GROUP BY item_name ORDER BY times_bought DESC LIMIT 15"
+                self.last_model_used = "deterministic_sql_fastpath"
+                self.last_role_used = "deterministic"
+                self.last_generation_status = "deterministic"
+                return sql, {}, {"type": "grocery_items"}
 
-        # Ollama LLM Generation with explicit Asia/Kolkata date context
-        target_role = classify_query_model_role(question)
+        # 2. Ollama LLM Generation with explicit Asia/Kolkata date context
         schema_ctx = build_schema_context()
         prompt = (
             f"{schema_ctx}\n\n"
@@ -247,20 +313,45 @@ LIMIT 100
                 agent_name="agent_financial_insights",
                 task_type="complex_sql_generation" if target_role == "reasoning" else "sql_generation",
             )
-            if not res.get("ok"):
-                raise RuntimeError(res.get("error") or "Ollama query failed")
-            raw_sql = _extract_sql_from_llm_output(str(res.get("content") or ""))
             self.last_model_used = str(res.get("model") or self.model_adapter.resolve_model(target_role))
             self.last_role_used = str(res.get("role") or target_role)
             self.last_fallback_used = bool(res.get("fallback_used", False))
+
+            if not res.get("ok"):
+                err_type = str(res.get("error_type") or "generation_failed")
+                err_detail = str(res.get("error") or "Local AI model could not generate SQL for this question.")
+                self.last_generation_status = "query_generation_failed"
+                self.last_generation_error_type = err_type
+                self.last_generation_error = (
+                    f"Could not answer this query because AI SQL generation failed ({err_detail}). "
+                    "No partial or unrelated results were returned."
+                )
+                return "", {}, {"type": "generation_failed", "error_type": err_type}
+
+            raw_sql = _extract_sql_from_llm_output(str(res.get("content") or ""))
+            if not raw_sql.strip():
+                self.last_generation_status = "query_generation_failed"
+                self.last_generation_error_type = "empty_sql"
+                self.last_generation_error = (
+                    "Local AI model returned an empty SQL response. "
+                    "Please rephrase the question or verify the model is ready in Settings."
+                )
+                return "", {}, {"type": "generation_failed", "error_type": "empty_sql"}
+
+            self.last_generation_status = "ai_generated"
             return raw_sql, {}, None
         except Exception as e:
-            print(f"Ollama SQL generation fallback: {e}")
-            date_filter = f"COALESCE(transaction_date, SUBSTR(sms_timestamp, 1, 10)) = '{get_ist_today()}'" if temporal_spec and temporal_spec.get("type") == "exact_date" else "1=1"
-            sql = f"SELECT transaction_date as date, merchant, category, final_amount as amount, description FROM transactions WHERE {date_filter} AND status = 'APPROVED' AND is_spend = 1 ORDER BY transaction_date DESC LIMIT 20"
-            self.last_model_used = "deterministic_sql_fallback"
+            clean_exc = sanitize_sql_error(e)
+            self.last_model_used = self.model_adapter.resolve_model(target_role)
             self.last_role_used = target_role
-            return sql, {}, None
+            self.last_fallback_used = False
+            self.last_generation_status = "query_generation_failed"
+            self.last_generation_error_type = "generation_failed"
+            self.last_generation_error = (
+                f"Could not answer this query because AI SQL generation failed ({clean_exc}). "
+                "No partial or unrelated results were returned."
+            )
+            return "", {}, {"type": "generation_failed", "error_type": "generation_failed"}
 
     def _synthesize_reasoning_insight(
         self,
@@ -311,6 +402,44 @@ LIMIT 100
 
         generated_sql, query_params, intent_meta = self.generate_sql(question)
         actual_model = self.last_model_used
+        gen_status = self.last_generation_status
+
+        if gen_status == "query_generation_failed":
+            elapsed_ms = int((time.time() - t0) * 1000)
+            gen_err = self.last_generation_error or "AI SQL generation failed."
+            gen_err_type = self.last_generation_error_type or "generation_failed"
+            self.query_repo.log_query(
+                query_id=qid,
+                user_question=question,
+                model_name=actual_model,
+                generated_sql="",
+                execution_status="GENERATION_FAILED",
+                execution_time_ms=elapsed_ms,
+                result_count=0,
+                error_message=gen_err,
+            )
+            return {
+                "ok": False,
+                "query_id": qid,
+                "question": question,
+                "generated_sql": "",
+                "safe_sql": "",
+                "model_used": actual_model,
+                "model_role": self.last_role_used,
+                "fallback_used": self.last_fallback_used,
+                "sql_source": "none",
+                "outcome": "query_generation_failed",
+                "error": gen_err,
+                "error_type": gen_err_type,
+                "status": "GENERATION_FAILED",
+                "df": pd.DataFrame(),
+                "feedback": {
+                    "case": "ERROR",
+                    "error_type": gen_err_type,
+                    "message": gen_err,
+                },
+            }
+
         is_valid, safe_sql, error_reason = self.validate_sql(generated_sql)
 
         if not is_valid:
@@ -334,11 +463,15 @@ LIMIT 100
                 "model_used": actual_model,
                 "model_role": self.last_role_used,
                 "fallback_used": self.last_fallback_used,
+                "sql_source": gen_status,
+                "outcome": "sql_validation_failed",
                 "error": error_reason,
+                "error_type": "sql_validation_failed",
                 "status": "BLOCKED",
                 "df": pd.DataFrame(),
                 "feedback": {
                     "case": "ERROR",
+                    "error_type": "sql_validation_failed",
                     "message": error_reason
                 }
             }
@@ -371,6 +504,7 @@ LIMIT 100
                 result_snapshot=rows[:5]
             )
 
+            outcome = "deterministic_sql" if gen_status == "deterministic" else "ai_generated_sql"
             return {
                 "ok": True,
                 "query_id": qid,
@@ -380,6 +514,8 @@ LIMIT 100
                 "model_used": actual_model,
                 "model_role": self.last_role_used,
                 "fallback_used": self.last_fallback_used,
+                "sql_source": gen_status,
+                "outcome": outcome,
                 "execution_time_ms": elapsed_ms,
                 "result_count": len(df),
                 "df": df,
@@ -409,11 +545,15 @@ LIMIT 100
                 "model_used": actual_model,
                 "model_role": self.last_role_used,
                 "fallback_used": self.last_fallback_used,
+                "sql_source": gen_status,
+                "outcome": "sql_execution_failed",
                 "error": clean_err,
+                "error_type": "sql_execution_failed",
                 "status": "ERROR",
                 "df": pd.DataFrame(),
                 "feedback": {
                     "case": "ERROR",
+                    "error_type": "sql_execution_failed",
                     "message": clean_err
                 }
             }

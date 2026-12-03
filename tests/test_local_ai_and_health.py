@@ -45,7 +45,8 @@ class TestModelAdapterAndHealth(unittest.TestCase):
             self.assertEqual(adapter.resolve_model("vision"), "qwen3.5:4b")
             self.assertEqual(adapter.resolve_model("embed"), "qwen3-embedding:0.6b")
 
-        # When role-based chat/vision are blank, fall back cleanly to legacy OLLAMA_MODEL
+        # When role-based chat is blank, fall back cleanly to legacy OLLAMA_MODEL,
+        # while vision NEVER silently falls back to a text-only legacy OLLAMA_MODEL.
         with patch.object(settings, "OLLAMA_MODEL", "fallback-qwen:4b"), \
              patch.object(settings, "OLLAMA_CHAT_MODEL", ""), \
              patch.object(settings, "OLLAMA_VISION_MODEL", ""), \
@@ -53,7 +54,7 @@ class TestModelAdapterAndHealth(unittest.TestCase):
              patch.object(settings, "_VISION_MODEL_EXPLICIT", False):
             adapter2 = ModelAdapter()
             self.assertEqual(adapter2.resolve_model("chat"), "fallback-qwen:4b")
-            self.assertEqual(adapter2.resolve_model("vision"), "fallback-qwen:4b")
+            self.assertEqual(adapter2.resolve_model("vision"), "qwen2.5vl:7b")
 
     def test_02_single_client_reuse_and_embedding_api_usage(self):
         mock_client = MagicMock()

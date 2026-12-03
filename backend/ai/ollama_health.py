@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional
 from backend.core.config import settings
 from backend.ai.model_adapter import ModelAdapter, shared_model_adapter
 from backend.ai.model_registry import (
+    InvalidModelRoleError,
     ModelRole,
     ROLE_SPECS,
     model_matches_installed,
@@ -229,6 +230,10 @@ class OllamaHealthService:
                     "source": details["source"],
                     "enabled": False,
                     "installed": _model_matches_installed(resolved_tag, installed_models) if connected else False,
+                    "compatible": None,
+                    "required_capability": spec.required_capability,
+                    "capabilities": [],
+                    "compatibility_error": None,
                     "loaded": False,
                     "status": "Disabled",
                     "install_command": f"ollama pull {resolved_tag}",
@@ -244,13 +249,46 @@ class OllamaHealthService:
                     "source": details["source"],
                     "enabled": True,
                     "installed": False,
+                    "compatible": None,
+                    "required_capability": spec.required_capability,
+                    "capabilities": [],
+                    "compatibility_error": None,
                     "loaded": False,
                     "status": "Unknown (Disconnected)",
                     "install_command": f"ollama pull {resolved_tag}",
                 }
             is_inst = _model_matches_installed(resolved_tag, installed_models)
             is_loaded = any(_model_matches_installed(resolved_tag, [r["name"]]) for r in running_models)
+
+            compat_info = (
+                target_adapter.validate_model_capability(role_enum, resolved_tag, use_cache=False)
+                if is_inst
+                else {
+                    "compatible": None,
+                    "capabilities": [],
+                    "reason": None,
+                }
+            )
+            is_compatible = compat_info.get("compatible")
+            compat_err = compat_info.get("reason")
+            caps_list = compat_info.get("capabilities") or []
+
             fb_inst = bool(fallback_tag and _model_matches_installed(fallback_tag, installed_models))
+            fb_compat = None
+            if fb_inst and fallback_tag:
+                fb_info = target_adapter.validate_model_capability(role_enum, fallback_tag, use_cache=False)
+                fb_compat = fb_info.get("compatible")
+            fb_ready = fb_inst and (fb_compat is not False)
+
+            if is_inst and is_compatible is False:
+                role_status_label = "Fallback Ready" if fb_ready else "Incompatible"
+            elif is_inst:
+                role_status_label = "Ready"
+            elif fb_ready:
+                role_status_label = "Fallback Ready"
+            else:
+                role_status_label = "Model not installed"
+
             return {
                 "role": role_enum.value,
                 "label": spec.label,
@@ -259,11 +297,16 @@ class OllamaHealthService:
                 "resolved_model": resolved_tag,
                 "fallback_model": fallback_tag,
                 "fallback_installed": fb_inst,
+                "fallback_compatible": fb_compat,
                 "source": details["source"],
                 "enabled": True,
                 "installed": is_inst,
+                "compatible": is_compatible,
+                "required_capability": spec.required_capability,
+                "capabilities": caps_list,
+                "compatibility_error": compat_err,
                 "loaded": is_loaded,
-                "status": "Ready" if is_inst else ("Fallback Ready" if fb_inst else "Model not installed"),
+                "status": role_status_label,
                 "install_command": None if is_inst else f"ollama pull {resolved_tag}",
             }
 
@@ -277,18 +320,31 @@ class OllamaHealthService:
 
         missing_commands: List[str] = []
         seen_cmds = set()
+        incompatible_roles: List[Dict[str, Any]] = []
         for r in roles.values():
             if r["enabled"] and not r["installed"] and r.get("install_command"):
                 cmd = r["install_command"]
                 if cmd not in seen_cmds:
                     seen_cmds.add(cmd)
                     missing_commands.append(cmd)
+            if r["enabled"] and r["installed"] and r.get("compatible") is False:
+                incompatible_roles.append({
+                    "role": r["role"],
+                    "label": r["label"],
+                    "model": r["resolved_model"],
+                    "required_capability": r["required_capability"],
+                    "capabilities": r.get("capabilities") or [],
+                    "error": r.get("compatibility_error"),
+                })
 
         queue_snap = self.adapter.get_queue_status()
         if connected:
             enabled_roles = [r for r in roles.values() if r["enabled"]]
             all_installed = all(r["installed"] for r in enabled_roles)
-            if queue_snap.get("busy") and queue_snap.get("active_model"):
+            any_incompatible = any(r["installed"] and r.get("compatible") is False for r in enabled_roles)
+            if any_incompatible:
+                status = "Incompatible Model"
+            elif queue_snap.get("busy") and queue_snap.get("active_model"):
                 status = "Ready"
             elif all_installed:
                 status = "Ready"
@@ -305,6 +361,7 @@ class OllamaHealthService:
             "running_models": [r["name"] for r in running_models],
             "roles": roles,
             "missing_install_commands": missing_commands,
+            "incompatible_roles": incompatible_roles,
             "queue": queue_snap,
             "wsl_windows_gateway_ip": get_wsl_windows_host_hint(),
         }
@@ -349,6 +406,20 @@ class OllamaHealthService:
                 "error": f"Model '{target_model}' is not installed in Ollama. Run: ollama pull {target_model}",
                 "error_type": "model_not_installed",
                 "install_command": f"ollama pull {target_model}",
+                "elapsed_ms": 0,
+            }
+
+        cap_check = target_adapter.validate_model_capability(canon_role, target_model, use_cache=False)
+        if cap_check.get("compatible") is False:
+            return {
+                "ok": False,
+                "role": canon_role.value,
+                "configured_model": details["configured_model"],
+                "resolved_model": target_model,
+                "error": cap_check.get("reason"),
+                "error_type": "model_incompatible",
+                "required_capability": cap_check.get("required_capability"),
+                "capabilities": cap_check.get("capabilities") or [],
                 "elapsed_ms": 0,
             }
 

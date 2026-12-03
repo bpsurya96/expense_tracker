@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from config import (
     DEFAULT_OLLAMA_CHAT_MODEL,
@@ -18,6 +18,10 @@ from config import (
     DEFAULT_OLLAMA_EMBED_MODEL,
 )
 from backend.core.config import settings
+
+
+class InvalidModelRoleError(ValueError):
+    """Raised when an unknown or invalid logical AI model role is requested."""
 
 
 class ModelRole(str, Enum):
@@ -98,7 +102,7 @@ ROLE_SPECS: Dict[ModelRole, RoleSpec] = {
         fallback_settings_attr="OLLAMA_VISION_FALLBACK_MODEL",
         fallback_db_key="ollama_vision_fallback_model",
         required_capability="vision",
-        allow_legacy_fallback=True,
+        allow_legacy_fallback=False,  # Never silently route vision to a text-only legacy model
         description="Receipt images, item extraction, taxes, discounts, and visual verification",
     ),
     ModelRole.EMBEDDING: RoleSpec(
@@ -141,12 +145,167 @@ _ROLE_ALIASES: Dict[str, ModelRole] = {
 }
 
 
-def normalize_role(role: Optional[str]) -> ModelRole:
-    """Map canonical or legacy role strings to a `ModelRole` enum value."""
+def normalize_role(role: Optional[Union[str, ModelRole]]) -> ModelRole:
+    """
+    Map canonical or documented legacy role strings to a `ModelRole` enum value.
+    Never silently redirects unknown or misspelled roles to another role.
+    """
     if isinstance(role, ModelRole):
         return role
-    key = (role or "main_chat").strip().lower()
-    return _ROLE_ALIASES.get(key, ModelRole.MAIN_CHAT)
+    if not isinstance(role, str) or not role.strip():
+        valid = ", ".join(r.value for r in ModelRole)
+        raise InvalidModelRoleError(f"Invalid model role {role!r}. Valid roles are: {valid}.")
+    key = role.strip().lower()
+    if key not in _ROLE_ALIASES:
+        valid = ", ".join(r.value for r in ModelRole)
+        raise InvalidModelRoleError(f"Unknown model role '{role}'. Valid roles are: {valid}.")
+    return _ROLE_ALIASES[key]
+
+
+_EMBEDDING_ONLY_FAMILIES: Set[str] = {
+    "bert",
+    "nomic-bert",
+    "bge",
+    "snowflake-arctic-embed",
+    "e5",
+    "gte",
+    "jina-bert-v2",
+}
+_VISION_FAMILIES: Set[str] = {
+    "clip",
+    "mllama",
+    "qwen2vl",
+    "qwen25vl",
+    "qwen2_vl",
+    "qwen2_5_vl",
+    "llava",
+    "minicpmv",
+    "internvl",
+    "pixtral",
+}
+
+
+def extract_model_capabilities(metadata: Optional[Dict[str, Any]]) -> Tuple[Optional[Set[str]], str]:
+    """
+    Extract normalized Ollama model capabilities strictly from Ollama metadata
+    (`/api/show` `capabilities`, `details.families`, and `modelinfo`) without
+    guessing from model names.
+
+    Returns `(capabilities_set_or_None, source_label)`:
+    - `capabilities_set` is None when no real capability metadata was provided.
+    """
+    if not isinstance(metadata, dict) or not metadata:
+        return None, "unknown"
+
+    raw_caps = metadata.get("capabilities")
+    if isinstance(raw_caps, (list, tuple, set)):
+        caps = {str(c).strip().lower() for c in raw_caps if isinstance(c, str) and c.strip()}
+        if caps:
+            return caps, "ollama_capabilities"
+
+    details = metadata.get("details")
+    modelinfo = metadata.get("modelinfo") if isinstance(metadata.get("modelinfo"), dict) else metadata.get("model_info")
+
+    fams: Set[str] = set()
+    if isinstance(details, dict):
+        fam = details.get("family")
+        if isinstance(fam, str) and fam.strip():
+            fams.add(fam.strip().lower())
+        raw_fams = details.get("families")
+        if isinstance(raw_fams, (list, tuple, set)):
+            for f in raw_fams:
+                if isinstance(f, str) and f.strip():
+                    fams.add(f.strip().lower())
+
+    has_vision_info = False
+    if isinstance(modelinfo, dict) and modelinfo:
+        for k in modelinfo.keys():
+            if isinstance(k, str):
+                kl = k.lower()
+                if kl.startswith("vision.") or ".vision." in kl or "mmproj" in kl:
+                    has_vision_info = True
+                    break
+
+    if fams or has_vision_info:
+        inferred: Set[str] = set()
+        if fams and fams.issubset(_EMBEDDING_ONLY_FAMILIES):
+            inferred.add("embedding")
+        else:
+            inferred.add("completion")
+            if has_vision_info or any(
+                f in _VISION_FAMILIES or f.endswith("vl") for f in fams
+            ):
+                inferred.add("vision")
+        return inferred, "ollama_metadata"
+
+    return None, "unknown"
+
+
+def check_role_model_compatibility(
+    role: Union[str, ModelRole],
+    metadata: Optional[Dict[str, Any]],
+    model_name: str = "",
+) -> Dict[str, Any]:
+    """
+    Validate whether a model's Ollama capability metadata satisfies the requirements for `role`:
+    - main_chat / reasoning / fast_classifier: `completion`
+    - vision: `vision` + `completion`
+    - embedding: `embedding`
+    """
+    canon_role = normalize_role(role)
+    spec = ROLE_SPECS[canon_role]
+    caps, source = extract_model_capabilities(metadata)
+
+    if caps is None:
+        return {
+            "compatible": None,
+            "verified": False,
+            "role": canon_role.value,
+            "required_capability": spec.required_capability,
+            "capabilities": [],
+            "capability_source": source,
+            "reason": None,
+        }
+
+    sorted_caps = sorted(caps)
+    label = f"'{model_name}'" if model_name else "Selected model"
+
+    if canon_role in (ModelRole.MAIN_CHAT, ModelRole.REASONING, ModelRole.FAST_CLASSIFIER):
+        ok = "completion" in caps
+        reason = (
+            None
+            if ok
+            else f"{label} reports capabilities {sorted_caps} and does not support text completion required for role '{canon_role.value}'."
+        )
+    elif canon_role == ModelRole.VISION:
+        ok = ("vision" in caps) and ("completion" in caps)
+        if not ok:
+            if "vision" not in caps:
+                reason = f"{label} reports capabilities {sorted_caps} and lacks 'vision' capability required for role 'vision'."
+            else:
+                reason = f"{label} reports capabilities {sorted_caps} and lacks compatible 'completion' capability required for role 'vision'."
+        else:
+            reason = None
+    elif canon_role == ModelRole.EMBEDDING:
+        ok = "embedding" in caps
+        reason = (
+            None
+            if ok
+            else f"{label} reports capabilities {sorted_caps} and lacks 'embedding' capability required for role 'embedding'."
+        )
+    else:
+        ok = False
+        reason = f"Unsupported role '{canon_role.value}'."
+
+    return {
+        "compatible": ok,
+        "verified": True,
+        "role": canon_role.value,
+        "required_capability": spec.required_capability,
+        "capabilities": sorted_caps,
+        "capability_source": source,
+        "reason": reason,
+    }
 
 
 def normalize_model_tag(name: str) -> str:
@@ -276,6 +435,7 @@ class ModelRegistry:
         self,
         role: ModelRole,
         candidate_model: str,
+        fast_model_override: Optional[str] = None,
     ) -> Tuple[bool, Optional[str]]:
         """Validate whether an explicit fallback model is permitted for `role`."""
         cand = (candidate_model or "").strip()
@@ -284,7 +444,11 @@ class ModelRegistry:
         if role == ModelRole.EMBEDDING:
             return False, "Embedding requests cannot fall back to a non-embedding model."
         if role == ModelRole.REASONING:
-            fast_model = (getattr(settings, "OLLAMA_FAST_MODEL", "") or DEFAULT_OLLAMA_FAST_MODEL).strip()
+            fast_model = (
+                (fast_model_override or "").strip()
+                or getattr(settings, "OLLAMA_FAST_MODEL", "")
+                or DEFAULT_OLLAMA_FAST_MODEL
+            ).strip()
             if normalize_model_tag(cand) == normalize_model_tag(fast_model):
                 return False, "Reasoning requests cannot fall back to the fast classifier model."
         return True, None
@@ -318,9 +482,21 @@ _COMPLEX_REASONING_MARKERS = (
     "month over month",
     "month-over-month",
     "across months",
+    "across six months",
+    "across 6 months",
     "multiple months",
     "last 3 months",
     "last 6 months",
+    "last six months",
+    "past 6 months",
+    "past six months",
+    "six months",
+    "6 months",
+    "three months",
+    "3 months",
+    "12 months",
+    "current and previous month",
+    "average monthly",
     "unusual",
     "anomaly",
     "anomalies",

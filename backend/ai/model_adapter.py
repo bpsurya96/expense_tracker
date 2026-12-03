@@ -25,9 +25,11 @@ from pydantic import BaseModel, ValidationError
 
 from backend.core.config import settings
 from backend.ai.model_registry import (
+    InvalidModelRoleError,
     ModelRegistry,
     ModelRole,
     ROLE_SPECS,
+    check_role_model_compatibility,
     model_matches_installed,
     normalize_model_tag,
     normalize_role,
@@ -166,12 +168,14 @@ class AIExecutionMonitor:
         role: str = "main_chat",
         max_parallel: int = 1,
         cancel_event: Optional[threading.Event] = None,
+        task_id: Optional[str] = None,
     ) -> Optional[str]:
         """
         Acquire an execution slot respecting `max_parallel`.
         Returns previous loaded model name if switching models under single-model memory mode.
         """
         limit = max(1, int(max_parallel or 1))
+        entry_id = task_id or task_name
         with self._gate_cond:
             self.queued_count += 1
             try:
@@ -187,13 +191,31 @@ class AIExecutionMonitor:
 
             self.queued_count = max(0, self.queued_count - 1)
             self.active_count += 1
-            self.active_tasks.append({"task": task_name, "model": model_name, "role": role})
+            self.active_tasks.append({"id": entry_id, "task": task_name, "model": model_name, "role": role})
             self.active_task = task_name
             self.active_model = model_name
             self.active_role = role
             self.total_requests += 1
             prev_model = self.last_loaded_model
             return prev_model
+
+    def can_safely_unload(self, max_loaded_models: int) -> bool:
+        """Unload only when single-model mode is active and no other request is executing."""
+        with self._lock:
+            return int(max_loaded_models or 1) <= 1 and self.active_count <= 1
+
+    def clear_loaded_model(self) -> None:
+        with self._lock:
+            self.last_loaded_model = None
+
+    def update_active_model(self, task_id: str, model_name: str) -> None:
+        with self._lock:
+            for item in self.active_tasks:
+                if item.get("id") == task_id or item.get("task") == task_id:
+                    item["model"] = model_name
+                    break
+            if self.active_tasks:
+                self.active_model = self.active_tasks[0]["model"]
 
     def mark_loaded_model(self, model_name: str) -> None:
         with self._lock:
@@ -204,12 +226,14 @@ class AIExecutionMonitor:
         ok: bool,
         task_name: Optional[str] = None,
         error: Optional[str] = None,
+        task_id: Optional[str] = None,
     ) -> None:
         with self._gate_cond:
             self.active_count = max(0, self.active_count - 1)
-            if task_name:
+            match_key = task_id or task_name
+            if match_key:
                 for idx, item in enumerate(self.active_tasks):
-                    if item["task"] == task_name:
+                    if item.get("id") == match_key or item.get("task") == match_key:
                         self.active_tasks.pop(idx)
                         break
             elif self.active_tasks:
@@ -299,7 +323,9 @@ class ModelAdapter:
         self._cached_client_key: Optional[tuple] = None
 
         self._installed_cache_lock = threading.Lock()
-        self._installed_cache: Optional[Tuple[str, float, List[str]]] = None
+        self._installed_cache: Optional[Tuple[str, float, List[str], Dict[str, Dict[str, Any]]]] = None
+        self._model_info_cache_lock = threading.Lock()
+        self._model_info_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
 
     @property
     def registry(self) -> ModelRegistry:
@@ -390,18 +416,38 @@ class ModelAdapter:
     def get_queue_status(self) -> Dict[str, Any]:
         return _GLOBAL_AI_MONITOR.snapshot()
 
-    def list_installed_models(self, use_cache: bool = True, cache_ttl_seconds: float = 30.0) -> Optional[List[str]]:
-        """
-        Query installed models from Ollama `/api/tags`.
-        Returns None if Ollama cannot be queried or the client is an unconfigured mock.
-        """
+    @staticmethod
+    def _coerce_plain_dict(obj: Any) -> Optional[Dict[str, Any]]:
+        if isinstance(obj, dict):
+            return obj
+        if hasattr(obj, "model_dump") and callable(obj.model_dump):
+            try:
+                dumped = obj.model_dump()
+                if isinstance(dumped, dict):
+                    return dumped
+            except Exception:
+                return None
+        return None
+
+    @staticmethod
+    def _coerce_str_list(obj: Any) -> Optional[List[str]]:
+        if isinstance(obj, (list, tuple, set)):
+            vals = [str(x).strip() for x in obj if isinstance(x, str) and x.strip()]
+            return vals if vals else None
+        return None
+
+    def _query_tags_and_metadata(
+        self,
+        use_cache: bool = True,
+        cache_ttl_seconds: float = 30.0,
+    ) -> Optional[Tuple[List[str], Dict[str, Dict[str, Any]]]]:
         now = time.time()
         if use_cache:
             with self._installed_cache_lock:
                 if self._installed_cache is not None:
-                    c_host, c_ts, c_models = self._installed_cache
+                    c_host, c_ts, c_models, c_meta = self._installed_cache
                     if c_host == self.host and (now - c_ts) <= cache_ttl_seconds:
-                        return list(c_models)
+                        return list(c_models), {k: dict(v) for k, v in c_meta.items()}
 
         try:
             with self._client_lock:
@@ -425,37 +471,150 @@ class ModelAdapter:
             return None
 
         installed: List[str] = []
+        tags_meta: Dict[str, Dict[str, Any]] = {}
         for m in raw_models:
             m_name = m.get("model") or m.get("name") if isinstance(m, dict) else (
                 getattr(m, "model", None) or getattr(m, "name", None)
             )
             if isinstance(m_name, str) and m_name.strip():
-                installed.append(m_name.strip())
+                clean_name = m_name.strip()
+                installed.append(clean_name)
+                meta_entry: Dict[str, Any] = {}
+                raw_caps = m.get("capabilities") if isinstance(m, dict) else getattr(m, "capabilities", None)
+                caps = self._coerce_str_list(raw_caps)
+                if caps:
+                    meta_entry["capabilities"] = caps
+                raw_details = m.get("details") if isinstance(m, dict) else getattr(m, "details", None)
+                det = self._coerce_plain_dict(raw_details)
+                if det:
+                    meta_entry["details"] = det
+                if meta_entry:
+                    tags_meta[normalize_model_tag(clean_name)] = meta_entry
 
         with self._installed_cache_lock:
-            self._installed_cache = (self.host, now, list(installed))
-        return installed
+            self._installed_cache = (
+                self.host,
+                now,
+                list(installed),
+                {k: dict(v) for k, v in tags_meta.items()},
+            )
+        return installed, tags_meta
+
+    def list_installed_models(self, use_cache: bool = True, cache_ttl_seconds: float = 30.0) -> Optional[List[str]]:
+        """
+        Query installed models from Ollama `/api/tags`.
+        Returns None if Ollama cannot be queried or the client is an unconfigured mock.
+        """
+        res = self._query_tags_and_metadata(use_cache=use_cache, cache_ttl_seconds=cache_ttl_seconds)
+        if res is None:
+            return None
+        return res[0]
+
+    def get_model_metadata(
+        self,
+        model_name: str,
+        use_cache: bool = True,
+        cache_ttl_seconds: float = 30.0,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Retrieve Ollama metadata (`capabilities`, `details`, `modelinfo`) from `/api/tags`
+        and `/api/show` without making assumptions from model names.
+        """
+        norm_tag = normalize_model_tag(model_name)
+        if not norm_tag:
+            return None
+
+        now = time.time()
+        cache_key = (self.host, norm_tag)
+        if use_cache:
+            with self._model_info_cache_lock:
+                cached_info = self._model_info_cache.get(cache_key)
+                if cached_info and (now - cached_info[0]) <= cache_ttl_seconds:
+                    return dict(cached_info[1])
+
+        combined: Dict[str, Any] = {}
+        tags_res = self._query_tags_and_metadata(use_cache=use_cache, cache_ttl_seconds=cache_ttl_seconds)
+        if tags_res is not None:
+            _, tags_meta = tags_res
+            if norm_tag in tags_meta:
+                combined.update(tags_meta[norm_tag])
+
+        try:
+            with self._client_lock:
+                cached_client = (
+                    self._cached_client
+                    if (self._cached_client is not None and self._cached_client_key and self._cached_client_key[0] == self.host)
+                    else None
+                )
+            client = cached_client if cached_client is not None else self.get_client()
+            if hasattr(client, "show"):
+                show_resp = client.show(model_name)
+                show_dict = self._coerce_plain_dict(show_resp)
+                if show_dict is not None:
+                    caps = self._coerce_str_list(show_dict.get("capabilities"))
+                    if caps:
+                        combined["capabilities"] = caps
+                    det = self._coerce_plain_dict(show_dict.get("details"))
+                    if det:
+                        combined["details"] = det
+                    mi = self._coerce_plain_dict(show_dict.get("modelinfo") or show_dict.get("model_info"))
+                    if mi:
+                        combined["modelinfo"] = mi
+                elif show_resp is not None:
+                    caps = self._coerce_str_list(getattr(show_resp, "capabilities", None))
+                    if caps:
+                        combined["capabilities"] = caps
+                    det = self._coerce_plain_dict(getattr(show_resp, "details", None))
+                    if det:
+                        combined["details"] = det
+                    mi = self._coerce_plain_dict(
+                        getattr(show_resp, "modelinfo", None) or getattr(show_resp, "model_info", None)
+                    )
+                    if mi:
+                        combined["modelinfo"] = mi
+        except Exception:
+            pass
+
+        if not combined:
+            return None
+
+        with self._model_info_cache_lock:
+            self._model_info_cache[cache_key] = (now, dict(combined))
+        return combined
+
+    def validate_model_capability(
+        self,
+        role: Union[str, ModelRole],
+        model_name: str,
+        use_cache: bool = True,
+    ) -> Dict[str, Any]:
+        canon_role = normalize_role(role)
+        meta = self.get_model_metadata(model_name, use_cache=use_cache)
+        return check_role_model_compatibility(canon_role, meta, model_name=model_name)
 
     def invalidate_model_cache(self) -> None:
         with self._installed_cache_lock:
             self._installed_cache = None
+        with self._model_info_cache_lock:
+            self._model_info_cache.clear()
 
     def validate_model_for_role(
         self,
         role: Union[str, ModelRole],
         model: Optional[str] = None,
         allow_fallback: bool = True,
+        use_cache: bool = True,
     ) -> Dict[str, Any]:
         """
-        Validate the configured model for `role` against Ollama's installed models.
-        Never auto-pulls missing models and never silently routes to an unsafe role.
+        Validate the configured model for `role` against Ollama's installed models AND capabilities.
+        Never auto-pulls missing models and never silently routes to an unsafe or incompatible model.
         """
         details = self.resolve_model_details(role=role, model=model)
         canon_role: ModelRole = details["role"]
         configured = details["configured_model"]
         fallback = details["fallback_model"]
 
-        installed = self.list_installed_models(use_cache=True)
+        installed = self.list_installed_models(use_cache=use_cache)
         if installed is None:
             # Ollama tags unavailable (offline or mocked) — let execution path handle connectivity cleanly
             return {
@@ -466,37 +625,65 @@ class ModelAdapter:
                 "selected_model": configured,
                 "fallback_used": False,
                 "fallback_model": fallback,
+                "compatible": None,
+                "capabilities": [],
             }
 
-        if model_matches_installed(configured, installed):
+        primary_installed = model_matches_installed(configured, installed)
+        primary_compat: Optional[Dict[str, Any]] = None
+        if primary_installed:
+            primary_compat = self.validate_model_capability(canon_role, configured, use_cache=use_cache)
+            if primary_compat["compatible"] is not False:
+                return {
+                    "ok": True,
+                    "validated": True,
+                    "role": canon_role.value,
+                    "configured_model": configured,
+                    "selected_model": configured,
+                    "fallback_used": False,
+                    "fallback_model": fallback,
+                    "compatible": primary_compat["compatible"],
+                    "capabilities": primary_compat["capabilities"],
+                }
+
+        if allow_fallback and fallback and model_matches_installed(fallback, installed):
+            ok_fb, _ = self.registry.validate_fallback_candidate(canon_role, fallback)
+            if ok_fb:
+                fb_compat = self.validate_model_capability(canon_role, fallback, use_cache=use_cache)
+                if fb_compat["compatible"] is not False:
+                    logger.warning(
+                        "Model '%s' for role '%s' unavailable/incompatible; using explicitly configured compatible fallback '%s'.",
+                        configured,
+                        canon_role.value,
+                        fallback,
+                    )
+                    return {
+                        "ok": True,
+                        "validated": True,
+                        "role": canon_role.value,
+                        "configured_model": configured,
+                        "selected_model": fallback,
+                        "fallback_used": True,
+                        "fallback_model": fallback,
+                        "compatible": fb_compat["compatible"],
+                        "capabilities": fb_compat["capabilities"],
+                    }
+
+        if primary_installed and primary_compat and primary_compat["compatible"] is False:
             return {
-                "ok": True,
+                "ok": False,
                 "validated": True,
                 "role": canon_role.value,
                 "configured_model": configured,
                 "selected_model": configured,
                 "fallback_used": False,
                 "fallback_model": fallback,
+                "compatible": False,
+                "capabilities": primary_compat["capabilities"],
+                "error_type": "model_incompatible",
+                "error": primary_compat["reason"],
+                "install_command": None,
             }
-
-        if allow_fallback and fallback and model_matches_installed(fallback, installed):
-            ok_fb, _ = self.registry.validate_fallback_candidate(canon_role, fallback)
-            if ok_fb:
-                logger.warning(
-                    "Model '%s' for role '%s' not installed; using explicitly configured fallback '%s'.",
-                    configured,
-                    canon_role.value,
-                    fallback,
-                )
-                return {
-                    "ok": True,
-                    "validated": True,
-                    "role": canon_role.value,
-                    "configured_model": configured,
-                    "selected_model": fallback,
-                    "fallback_used": True,
-                    "fallback_model": fallback,
-                }
 
         return {
             "ok": False,
@@ -506,6 +693,8 @@ class ModelAdapter:
             "selected_model": configured,
             "fallback_used": False,
             "fallback_model": fallback,
+            "compatible": None,
+            "capabilities": [],
             "error_type": "model_not_installed",
             "error": (
                 f"Model '{configured}' configured for role '{canon_role.value}' is not installed in Ollama. "
@@ -522,9 +711,9 @@ class ModelAdapter:
     ) -> None:
         """
         When OLLAMA_MAX_LOADED_MODELS <= 1 and switching to a different model,
-        unload the previous model safely inside the execution gate.
+        unload the previous model safely inside the execution gate without disrupting concurrent work.
         """
-        if self.max_loaded_models > 1 or not prev_model:
+        if not prev_model or not _GLOBAL_AI_MONITOR.can_safely_unload(self.max_loaded_models):
             return
         if normalize_model_tag(prev_model) == normalize_model_tag(next_model):
             return
@@ -532,6 +721,7 @@ class ModelAdapter:
             return
         try:
             client.generate(model=prev_model, prompt="", keep_alive=0)
+            _GLOBAL_AI_MONITOR.clear_loaded_model()
             logger.info("Unloaded previous Ollama model '%s' before loading '%s'.", prev_model, next_model)
         except Exception as exc:
             logger.debug("Non-fatal unload skipped for '%s': %s", prev_model, exc)
@@ -556,27 +746,30 @@ class ModelAdapter:
         output_tokens: Optional[int] = None,
         fallback_used: bool = False,
     ) -> None:
-        self._usage_tracker.record(
-            ModelUsageEvent(
-                request_id=request_id,
-                agent_name=agent_name,
-                model_role=role.value,
-                actual_model_name=actual_model,
-                configured_model_name=configured_model,
-                task_type=task_type,
-                requested_at=requested_at,
-                completed_at=completed_at,
-                duration_ms=duration_ms,
-                success=success,
-                error_category=error_category,
-                error_message=error_message,
-                retry_count=retry_count,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                fallback_used=fallback_used,
-            ),
-            db_path=self._db_path,
-        )
+        try:
+            self._usage_tracker.record(
+                ModelUsageEvent(
+                    request_id=request_id,
+                    agent_name=agent_name,
+                    model_role=role.value,
+                    actual_model_name=actual_model,
+                    configured_model_name=configured_model,
+                    task_type=task_type,
+                    requested_at=requested_at,
+                    completed_at=completed_at,
+                    duration_ms=duration_ms,
+                    success=success,
+                    error_category=error_category,
+                    error_message=error_message,
+                    retry_count=retry_count,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    fallback_used=fallback_used,
+                ),
+                db_path=self._db_path,
+            )
+        except Exception as exc:
+            logger.warning("Non-fatal AI usage telemetry error: %s", exc)
 
     def _run_with_retries(
         self,
@@ -608,6 +801,7 @@ class ModelAdapter:
                 role=role.value,
                 max_parallel=self.num_parallel,
                 cancel_event=cancel_event,
+                task_id=request_id,
             )
         except InterruptedError as cancel_exc:
             elapsed_ms = int((time.time() - t0) * 1000)
@@ -654,11 +848,18 @@ class ModelAdapter:
                     break
                 try:
                     payload = fn(active_target)
+                    if cancel_event is not None and cancel_event.is_set():
+                        last_err_info = {
+                            "error_type": "cancelled",
+                            "message": f"AI request using '{active_target}' was cancelled.",
+                            "install_command": None,
+                        }
+                        break
                     elapsed_ms = int((time.time() - t0) * 1000)
                     in_tok = payload.pop("_input_tokens", None)
                     out_tok = payload.pop("_output_tokens", None)
                     _GLOBAL_AI_MONITOR.mark_loaded_model(active_target)
-                    _GLOBAL_AI_MONITOR.release(ok=True, task_name=task_name)
+                    _GLOBAL_AI_MONITOR.release(ok=True, task_name=task_name, task_id=request_id)
                     logger.info(
                         "Ollama call succeeded role=%s model=%s agent=%s task=%s duration_ms=%d retries=%d fallback=%s",
                         role.value,
@@ -699,34 +900,56 @@ class ModelAdapter:
                     }
                 except Exception as exc:
                     last_err_info = _classify_ollama_error(exc, active_target, self.host)
-                    # If model missing and an explicit valid fallback is configured, try fallback once
+                    # If model missing and an explicit valid, capability-compatible fallback is configured, try fallback once
                     if (
                         last_err_info["error_type"] == "model_not_installed"
                         and not used_fallback
                         and fallback_model
                     ):
                         ok_fb, _ = self.registry.validate_fallback_candidate(role, fallback_model)
-                        if ok_fb:
+                        fb_compat = (
+                            self.validate_model_capability(role, fallback_model, use_cache=True)
+                            if ok_fb
+                            else {"compatible": False}
+                        )
+                        if ok_fb and fb_compat.get("compatible") is not False:
                             logger.warning(
                                 "Primary model '%s' unavailable; switching to explicit fallback '%s' for role '%s'.",
                                 active_target,
                                 fallback_model,
                                 role.value,
                             )
-                            self._unload_model_if_needed(client, active_target, fallback_model)
+                            self._unload_model_if_needed(client, prev_model, fallback_model)
                             active_target = fallback_model
                             used_fallback = True
                             retries_performed += 1
+                            _GLOBAL_AI_MONITOR.update_active_model(request_id, active_target)
                             continue
 
-                    if last_err_info["error_type"] in ("model_not_installed", "timeout", "feature_disabled", "cancelled"):
+                    if last_err_info["error_type"] in (
+                        "model_not_installed",
+                        "model_incompatible",
+                        "timeout",
+                        "feature_disabled",
+                        "cancelled",
+                    ):
                         break
                     if attempt < attempts - 1:
                         retries_performed += 1
-                        time.sleep(min(0.5 * (attempt + 1), 1.5))
+                        backoff_s = min(0.5 * (attempt + 1), 1.5)
+                        if cancel_event is not None:
+                            if cancel_event.wait(timeout=backoff_s):
+                                last_err_info = {
+                                    "error_type": "cancelled",
+                                    "message": f"AI request using '{active_target}' was cancelled.",
+                                    "install_command": None,
+                                }
+                                break
+                        else:
+                            time.sleep(backoff_s)
 
             elapsed_ms = int((time.time() - t0) * 1000)
-            _GLOBAL_AI_MONITOR.release(ok=False, task_name=task_name, error=last_err_info["message"])
+            _GLOBAL_AI_MONITOR.release(ok=False, task_name=task_name, error=last_err_info["message"], task_id=request_id)
             logger.warning(
                 "Ollama call failed role=%s model=%s agent=%s task=%s error_type=%s duration_ms=%d",
                 role.value,
@@ -766,7 +989,7 @@ class ModelAdapter:
                 "retry_count": retries_performed,
             }
         except BaseException as exc:
-            _GLOBAL_AI_MONITOR.release(ok=False, task_name=task_name, error=str(exc))
+            _GLOBAL_AI_MONITOR.release(ok=False, task_name=task_name, error=str(exc), task_id=request_id)
             raise
 
     def chat_structured(
@@ -787,7 +1010,7 @@ class ModelAdapter:
         Routes by role ('vision' when images are present or role='vision', else requested role).
         Disables thinking mode (`think=False`) by default and strips any residual `<think>` tags.
         """
-        effective_role_in = role or (ModelRole.VISION if images else ModelRole.FAST_CLASSIFIER)
+        effective_role_in = role if role is not None else (ModelRole.VISION if images else ModelRole.FAST_CLASSIFIER)
         canon_role = normalize_role(effective_role_in)
 
         if (canon_role == ModelRole.VISION or images) and not settings.ENABLE_VISION:
@@ -1042,7 +1265,18 @@ class ModelAdapter:
         """
         canon_role = normalize_role(role)
         if canon_role != ModelRole.EMBEDDING:
-            canon_role = ModelRole.EMBEDDING
+            details = self.resolve_model_details(role=canon_role, model=model)
+            return {
+                "ok": False,
+                "embeddings": [],
+                "error": f"Role '{canon_role.value}' cannot be used for embeddings; use 'embedding'.",
+                "error_type": "invalid_role",
+                "elapsed_ms": 0,
+                "model": details["resolved_model"],
+                "configured_model": details["configured_model"],
+                "role": canon_role.value,
+                "fallback_used": False,
+            }
 
         details = self.resolve_model_details(role=canon_role, model=model)
         target_model = details["resolved_model"]

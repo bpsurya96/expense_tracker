@@ -272,12 +272,26 @@ export interface OllamaRoleStatus {
   resolved_model?: string;
   fallback_model?: string | null;
   fallback_installed?: boolean;
+  fallback_compatible?: boolean | null;
   source?: string;
   enabled: boolean;
   installed: boolean;
+  compatible?: boolean | null;
+  required_capability?: string;
+  capabilities?: string[];
+  compatibility_error?: string | null;
   loaded?: boolean;
   status: string;
   install_command?: string | null;
+}
+
+export interface IncompatibleRoleInfo {
+  role: string;
+  label: string;
+  model: string;
+  required_capability: string;
+  capabilities: string[];
+  error?: string | null;
 }
 
 export interface OllamaHealthStatus {
@@ -297,6 +311,7 @@ export interface OllamaHealthStatus {
     [key: string]: OllamaRoleStatus | undefined;
   };
   missing_install_commands: string[];
+  incompatible_roles?: IncompatibleRoleInfo[];
   wsl_windows_gateway_ip?: string | null;
 }
 

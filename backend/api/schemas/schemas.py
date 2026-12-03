@@ -2,6 +2,7 @@
 Pydantic v2 DTO Schemas for API Requests & Responses
 """
 
+import math
 from typing import Optional
 from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator
@@ -130,6 +131,13 @@ class SettingUpdateRequest(BaseModel):
     receipt_max_pages: Optional[int] = Field(default=None, ge=1, le=30)
     receipt_max_image_dimension: Optional[int] = Field(default=None, ge=512, le=4096)
     receipt_max_file_size_mb: Optional[int] = Field(default=None, ge=1, le=50)
+
+    @field_validator("ollama_timeout_seconds")
+    @classmethod
+    def check_finite_timeout(cls, v: Optional[float]) -> Optional[float]:
+        if v is not None and not math.isfinite(v):
+            raise ValueError("ollama_timeout_seconds must be a finite number")
+        return v
 
 
 class OllamaTestRequest(BaseModel):

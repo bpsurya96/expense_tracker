@@ -10,14 +10,29 @@ import uuid
 import time
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any, Tuple, Union
+from typing import Optional, List, Dict, Any, Tuple, Union, Set
 
-BLOCKED_INTERNAL_TABLES = {
-    "schema_migrations", "application_logs", "ai_query_logs",
-    "sync_logs", "monthly_sheet_history", "app_settings"
+ALLOWED_READONLY_TABLES: Set[str] = {
+    "transactions",
+    "bill_items",
+    "category_rules",
+    "products",
+    "product_aliases",
+    "receipts",
 }
-DANGEROUS_FUNCTIONS = {
-    "readfile", "writefile", "edit", "load_extension", "eval", "char"
+
+BLOCKED_INTERNAL_TABLES: Set[str] = {
+    "schema_migrations", "application_logs", "ai_query_logs",
+    "sync_logs", "monthly_sheet_history", "app_settings",
+    "ai_extraction_logs", "approval_history", "budgets",
+    "ai_model_usage_logs",
+}
+
+DANGEROUS_FUNCTIONS: Set[str] = {
+    "readfile", "writefile", "edit", "load_extension", "eval", "char",
+    "fts3_tokenizer", "sqlite_compileoption_get", "sqlite_compileoption_used",
+    "sqlite_source_id", "sqlite_version", "sqlite_offset",
+    "randomblob", "zeroblob",
 }
 
 class QueryRepository:
@@ -43,17 +58,20 @@ class QueryRepository:
             pass
 
         def authorizer(action_code, arg1, arg2, db_name, trigger_name):
-            # Strictly block access to internal / schema tables
+            # Strictly enforce table allowlist and main schema at the SQLite engine level
             if action_code == sqlite3.SQLITE_READ:
-                if arg1:
-                    t_lower = str(arg1).lower()
-                    if t_lower in BLOCKED_INTERNAL_TABLES or t_lower.startswith("sqlite_"):
-                        return sqlite3.SQLITE_DENY
+                if db_name is not None and str(db_name).lower() != "main":
+                    return sqlite3.SQLITE_DENY
+                if not arg1:
+                    return sqlite3.SQLITE_DENY
+                t_lower = str(arg1).lower()
+                if t_lower not in ALLOWED_READONLY_TABLES:
+                    return sqlite3.SQLITE_DENY
                 return sqlite3.SQLITE_OK
 
             # Strictly block dangerous functions
             if action_code == sqlite3.SQLITE_FUNCTION:
-                if arg2 and str(arg2).lower() in DANGEROUS_FUNCTIONS:
+                if not arg2 or str(arg2).lower() in DANGEROUS_FUNCTIONS:
                     return sqlite3.SQLITE_DENY
                 return sqlite3.SQLITE_OK
 
@@ -61,7 +79,7 @@ class QueryRepository:
             if action_code == sqlite3.SQLITE_SELECT:
                 return sqlite3.SQLITE_OK
 
-            # Deny all mutations, DDL, PRAGMA, ATTACH, DETACH
+            # Deny all mutations, DDL, PRAGMA, ATTACH, DETACH, RECURSIVE, transactions
             return sqlite3.SQLITE_DENY
 
         ro_conn.set_authorizer(authorizer)
@@ -143,20 +161,23 @@ class QueryRepository:
         self,
         sql: str,
         params: Union[Tuple, Dict[str, Any]] = (),
-        max_rows: int = 100
+        max_rows: int = 100,
+        timeout_seconds: float = 5.0,
     ) -> Tuple[List[str], List[Dict[str, Any]]]:
         """
         Executes a validated read-only SQL query against SQLite using engine-level authorizer.
-        Limits results to at most max_rows (default 100).
-        Halts queries that take longer than 5 seconds.
+        Limits results to at most max_rows (capped at 100).
+        Halts queries that take longer than timeout_seconds (default 5.0s).
         Returns (columns, list_of_dict_rows).
         """
+        eff_max_rows = max(1, min(int(max_rows or 100), 100))
+        eff_timeout = max(0.1, float(timeout_seconds or 5.0))
         ro_conn = self._get_read_only_conn()
         try:
             start_time = time.time()
 
             def progress_handler():
-                if (time.time() - start_time) > 5.0:
+                if (time.time() - start_time) > eff_timeout:
                     return 1  # Interrupts query execution
                 return 0
 
@@ -165,8 +186,8 @@ class QueryRepository:
             cur = ro_conn.cursor()
             cur.execute(sql, params)
             columns = [d[0] for d in cur.description] if cur.description else []
-            raw_rows = cur.fetchmany(max_rows + 1)
-            rows = [dict(zip(columns, row)) for row in raw_rows[:max_rows]]
+            raw_rows = cur.fetchmany(eff_max_rows + 1)
+            rows = [dict(zip(columns, row)) for row in raw_rows[:eff_max_rows]]
             return columns, rows
         finally:
             if ro_conn is not self.conn:

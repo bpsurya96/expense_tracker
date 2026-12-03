@@ -21,6 +21,7 @@ import { friendlyErrorMessage } from '../../lib/format';
 import {
   SettingsData,
   SystemStatusResponse,
+  OllamaRoleStatus,
   OllamaModelTestResponse,
   AIObservabilitySummary,
 } from '../../types';
@@ -208,6 +209,18 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
     if (!Number.isFinite(tNum) || tNum < 5 || tNum > 600) {
       return 'Request timeout must be between 5 and 600 seconds.';
     }
+    const ka = keepAlive.trim();
+    if (!ka || !/^(?:-1|\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h)?)$/.test(ka)) {
+      return "Keep-alive must be a valid duration (e.g. '5m', '30s', '1h', '0', or '-1').";
+    }
+    const ctxNum = Number(contextWindow);
+    if (!Number.isInteger(ctxNum) || ctxNum < 1024 || ctxNum > 131072) {
+      return 'Context window must be an integer between 1024 and 131072.';
+    }
+    const retriesNum = Number(maxRetries);
+    if (!Number.isInteger(retriesNum) || retriesNum < 0 || retriesNum > 5) {
+      return 'Max retries must be an integer between 0 and 5.';
+    }
     return null;
   };
 
@@ -248,9 +261,16 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
         receipt_max_image_dimension: Number(maxDim) || 1280,
         receipt_max_file_size_mb: Number(maxFileMb) || 15,
       });
-      hydrateFromSettings(res.settings);
-      onSettingsSaved?.(res.settings);
-      const freshStatus = await api.getSystemStatus().catch(() => null);
+      if (!res?.ok || !res?.settings) {
+        throw new Error('Failed to save settings.');
+      }
+      setRoleTestResults({});
+      const [reloadedSettings, freshStatus] = await Promise.all([
+        api.getSettings().catch(() => res.settings),
+        api.getSystemStatus().catch(() => null),
+      ]);
+      hydrateFromSettings(reloadedSettings);
+      onSettingsSaved?.(reloadedSettings);
       if (freshStatus) {
         setSystemStatus(freshStatus);
         if (freshStatus.observability) setObservability(freshStatus.observability);
@@ -269,7 +289,40 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
     try {
       setTestingOllama(true);
       const res = await api.testOllamaConnection(ollamaHost.trim());
-      setSystemStatus((prev) => (prev ? { ...prev, ollama: res } : null));
+      setSystemStatus((prev) =>
+        prev
+          ? { ...prev, ollama: res }
+          : {
+              ollama: res,
+              ocr: {
+                enabled: enablePaddleOcr,
+                available: false,
+                status: enablePaddleOcr ? 'Not Checked' : 'Disabled',
+                device: ocrDevice,
+                model_name: ocrModelName,
+                python_path: '.venv-ocr/bin/python',
+              },
+              resources: {
+                ram_total_gb: null,
+                ram_available_gb: null,
+                ram_used_pct: null,
+                gpu_available: null,
+                gpu_name: null,
+                gpu_vram_total_mb: null,
+                gpu_vram_free_mb: null,
+                queue: {
+                  queued_count: 0,
+                  busy: false,
+                  active_task: null,
+                  active_model: null,
+                  last_success_at: null,
+                  last_error: null,
+                  last_error_at: null,
+                  total_requests: 0,
+                },
+              },
+            }
+      );
       if (res.connected) {
         showToast(
           res.status === 'Ready'
@@ -354,6 +407,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
   const ollamaTone =
     ollamaHealth?.status === 'Ready'
       ? 'success'
+      : ollamaHealth?.status === 'Incompatible Model'
+      ? 'danger'
       : ollamaHealth?.connected
       ? 'warning'
       : 'danger';
@@ -388,11 +443,14 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
     },
   ];
 
-  const roleBadge = (installed?: boolean, enabled?: boolean, loaded?: boolean) => {
+  const roleBadge = (roleStatus?: OllamaRoleStatus, enabled?: boolean) => {
     if (enabled === false) return <Badge tone="neutral">Disabled</Badge>;
     if (!ollamaHealth?.connected) return <Badge tone="neutral">Not Checked</Badge>;
-    if (loaded) return <Badge tone="teal">Loaded</Badge>;
-    return installed ? <Badge tone="success">Installed</Badge> : <Badge tone="warning">Missing</Badge>;
+    if (roleStatus?.installed && roleStatus?.compatible === false) {
+      return <Badge tone="danger">Incompatible</Badge>;
+    }
+    if (roleStatus?.loaded) return <Badge tone="teal">Loaded</Badge>;
+    return roleStatus?.installed ? <Badge tone="success">Installed</Badge> : <Badge tone="warning">Missing</Badge>;
   };
 
   const roleCards = [
@@ -559,6 +617,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
             {roleCards.map((rc) => {
               const roleStatus = ollamaHealth?.roles?.[rc.key];
               const resMeta = roleResolutions[rc.key];
+              const configuredModel = roleStatus?.configured_model || resMeta?.configured_model || rc.value;
               const resolvedModel = roleStatus?.resolved_model || resMeta?.resolved_model || rc.value;
               const sourceLabel = roleStatus?.source || resMeta?.source || 'default';
               const testRes = roleTestResults[rc.key];
@@ -568,7 +627,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
                   <div className="space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-bold text-ink">{rc.title}</span>
-                      {roleBadge(roleStatus?.installed, rc.enabled, roleStatus?.loaded)}
+                      {roleBadge(roleStatus, rc.enabled)}
                     </div>
 
                     {installedModels.length > 0 && (
@@ -605,11 +664,19 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
                     <div className="text-[11px] text-slate space-y-0.5">
                       <p>{rc.desc}</p>
                       <p className="text-[10px]">
+                        Configured: <code className="font-mono text-ink">{configuredModel}</code>
+                      </p>
+                      <p className="text-[10px]">
                         Active resolved: <code className="font-mono text-ink">{resolvedModel}</code> ({sourceLabel})
                       </p>
                       {rc.fallbackValue && (
                         <p className="text-[10px]">
                           Explicit fallback: <code className="font-mono text-ink">{rc.fallbackValue}</code>
+                        </p>
+                      )}
+                      {roleStatus?.installed && roleStatus?.compatible === false && (
+                        <p className="text-[10px] text-danger font-semibold pt-0.5">
+                          {roleStatus.compatibility_error || `Incompatible model for ${rc.title}.`}
                         </p>
                       )}
                     </div>
@@ -655,6 +722,23 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
                   http://{ollamaHealth.wsl_windows_gateway_ip || '<WINDOWS_HOST_IP>'}:11434
                 </code>.
               </p>
+            </div>
+          )}
+
+          {ollamaHealth && ollamaHealth.connected && ollamaHealth.incompatible_roles && ollamaHealth.incompatible_roles.length > 0 && (
+            <div className="p-3.5 rounded-xl bg-danger-bg border border-danger-border text-xs text-danger space-y-1.5">
+              <p className="font-bold flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4" />
+                Incompatible model capability detected — assign a compatible model for each flagged role:
+              </p>
+              <div className="space-y-1 text-[11px]">
+                {ollamaHealth.incompatible_roles.map((inc) => (
+                  <div key={inc.role} className="px-2.5 py-1.5 rounded bg-surface border border-danger-border text-ink">
+                    <span className="font-semibold">{inc.label}</span> (<code className="font-mono">{inc.model}</code>):{' '}
+                    {inc.error || `Requires '${inc.required_capability}' capability.`}
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 

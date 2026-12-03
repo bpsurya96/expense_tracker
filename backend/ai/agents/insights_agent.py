@@ -50,6 +50,10 @@ class FinancialInsightsAgent(BaseAgent):
             "chart_rec": result.get("chart_rec", {}),
             "execution_time_ms": result.get("execution_time_ms", 0),
             "model_role": result.get("model_role"),
+            "fallback_used": bool(result.get("fallback_used", False)),
+            "sql_source": result.get("sql_source"),
+            "outcome": result.get("outcome"),
+            "error_type": result.get("error_type"),
             "tool_used": "readonly_sql" if result.get("safe_sql") else None,
         }
 
@@ -67,4 +71,8 @@ class FinancialInsightsAgent(BaseAgent):
             chart_rec=result.get("chart_rec", {}),
             execution_time_ms=result.get("execution_time_ms", 0),
             model_role=result.get("model_role"),
+            fallback_used=bool(result.get("fallback_used", False)),
+            sql_source=result.get("sql_source"),
+            outcome=result.get("outcome"),
+            error_type=result.get("error_type"),
         )
