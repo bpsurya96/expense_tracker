@@ -15,10 +15,16 @@ import pandas as pd
 from datetime import datetime, timezone
 from typing import Tuple, Dict, Any, List, Optional, Union
 
-import ollama
-from config import OLLAMA_MODEL, DB_PATH
+from config import DB_PATH
 from database.connection import get_db_connection
 from database.repositories.query_repository import QueryRepository
+from backend.ai.model_registry import classify_query_model_role
+from backend.ai.tools.readonly_sql_tool import (
+    ALLOWED_TABLES,
+    FORBIDDEN_KEYWORDS,
+    sanitize_sql_error,
+    validate_readonly_sql,
+)
 from services.date_helper import (
     get_ist_now,
     get_ist_today,
@@ -36,32 +42,18 @@ from analytics.merchant_normalizer import (
 )
 from backend.core.categories import TRANSACTION_CATEGORIES, MICRO_CATEGORIES
 
-ALLOWED_TABLES = {"transactions", "bill_items", "category_rules", "products", "product_aliases", "receipts"}
-FORBIDDEN_KEYWORDS = [
-    r"\binsert\b", r"\bupdate\b", r"\bdelete\b", r"\bdrop\b",
-    r"\balter\b", r"\btruncate\b", r"\bcreate\b", r"\battach\b",
-    r"\bdetach\b", r"\bpragma\b", r"\bexec\b", r"\bexecute\b",
-    r"\breplace\b", r"\bupsert\b", r"--", r"/\*",
-    r"\breadfile\b", r"\bwritefile\b", r"\bedit\b", r"\bload_extension\b"
-]
+sanitize_error_message = sanitize_sql_error
 
-def sanitize_error_message(err: Union[str, Exception]) -> str:
-    """
-    Sanitizes SQL error messages returned to the user, stripping local file paths,
-    usernames, SQLite internals, and security exception traces.
-    """
-    msg = str(err)
-    # Strip paths
-    msg = re.sub(r"/[a-zA-Z0-9_\-\./]+", "<internal_path>", msg)
-    msg = re.sub(r"[a-zA-Z]:\\[a-zA-Z0-9_\-\.\\]+", "<internal_path>", msg)
-    # Strip username hints
-    msg = re.sub(r"\b(?:bpsurya96|root|home|Users)\b", "user", msg, flags=re.IGNORECASE)
-    # Engine authorizer error handling
-    if "not authorized" in msg.lower() or "authorizer" in msg.lower():
-        return "Security policy violation: query accesses restricted tables, functions, or operations."
-    if "interrupted" in msg.lower():
-        return "Query execution timed out (maximum execution limit is 5.0 seconds)."
-    return msg.strip()
+
+def _extract_sql_from_llm_output(raw_text: str) -> str:
+    txt = str(raw_text or "").strip()
+    fenced = re.search(r"```(?:sql)?\s*([\s\S]*?)\s*```", txt, re.IGNORECASE)
+    if fenced:
+        return fenced.group(1).strip()
+    stmt = re.search(r"((?:WITH|SELECT)\b[\s\S]*)", txt, re.IGNORECASE)
+    if stmt:
+        return stmt.group(1).strip()
+    return txt
 
 def build_schema_context() -> str:
     today_str = get_ist_today()
@@ -150,79 +142,24 @@ class AIQueryService:
         else:
             from backend.ai.model_adapter import shared_model_adapter
             self.model_adapter = shared_model_adapter
+        self.last_model_used: str = "deterministic_sql_fastpath"
+        self.last_role_used: str = "deterministic"
+        self.last_fallback_used: bool = False
 
     def validate_sql(self, sql_str: str) -> Tuple[bool, str, str]:
-        """
-        Validates that the SQL is strictly a read-only SELECT query.
-        Enforces:
-        - Must start with SELECT or CTE WITH (SELECT-only)
-        - No multi-statement queries (; delimiter)
-        - No comments (-- or /* */)
-        - No CTE mutations (INSERT/UPDATE/DELETE)
-        - No dangerous functions (readfile, writefile, edit, load_extension)
-        - Table whitelist (only transactions, bill_items, category_rules)
-        - Enforced LIMIT 100
-        """
-        if not sql_str or not sql_str.strip():
-            return False, "", "Empty SQL query."
-
-        clean_sql = re.sub(r"^```(?:sql)?", "", sql_str.strip(), flags=re.IGNORECASE)
-        clean_sql = re.sub(r"```$", "", clean_sql.strip()).strip()
-
-        # Check for comments
-        if re.search(r"--", clean_sql) or re.search(r"/\*", clean_sql):
-            return False, clean_sql, "Disallowed SQL syntax: comments (-- or /* */) are not permitted."
-
-        # Check for multi-statement queries
-        stripped_semicolon = clean_sql.rstrip().rstrip(";")
-        if ";" in stripped_semicolon:
-            return False, clean_sql, "Disallowed SQL keyword or syntax detected matching security rule: multiple statements (;) are not permitted."
-        clean_sql = stripped_semicolon
-
-        # Sanitization: Replace hallucinated `sms_timestamp LIKE '%T%'` with today's date filter
-        if re.search(r"sms_timestamp\s+LIKE\s+['\"]%T%['\"]", clean_sql, re.IGNORECASE):
-            today_str = get_ist_today()
-            clean_sql = re.sub(
-                r"sms_timestamp\s+LIKE\s+['\"]%T%['\"]",
-                f"COALESCE(transaction_date, SUBSTR(sms_timestamp, 1, 10)) = '{today_str}'",
-                clean_sql,
-                flags=re.IGNORECASE
-            )
-
-        # 1. Must start with SELECT or WITH
-        if not re.match(r"^\s*(?:SELECT|WITH)\b", clean_sql, re.IGNORECASE):
-            return False, clean_sql, "Only SELECT or WITH (Common Table Expression) queries are permitted."
-
-        # 2. Check for forbidden mutation keywords
-        lowered = clean_sql.lower()
-        for pattern in FORBIDDEN_KEYWORDS:
-            if re.search(pattern, lowered):
-                return False, clean_sql, f"Disallowed SQL keyword or syntax detected matching security rule '{pattern}'."
-
-        # 3. Restrict tables to approved list (including quoted/bracketed identifiers)
-        tables_found = set(re.findall(r"\b(?:from|join)\s+['\"`\[]?([a-zA-Z0-9_]+)['\"`\]]?", clean_sql, re.IGNORECASE))
-        for t in tables_found:
-            if t.lower() not in ALLOWED_TABLES:
-                return False, clean_sql, f"Access to table '{t}' is restricted. Only {sorted(list(ALLOWED_TABLES))} may be queried."
-
-        # 4. Enforce limit <= 100
-        limit_match = re.search(r"\blimit\s+(\d+)", clean_sql, re.IGNORECASE)
-        if limit_match:
-            val = int(limit_match.group(1))
-            if val > 100:
-                clean_sql = re.sub(r"\blimit\s+\d+", "LIMIT 100", clean_sql, flags=re.IGNORECASE)
-        else:
-            clean_sql += " LIMIT 100"
-
-        return True, clean_sql, ""
+        """Delegate to the single authoritative ReadOnlySQLTool validator."""
+        return validate_readonly_sql(sql_str, normalize_date_hallucinations=True)
 
     def generate_sql(self, question: str) -> Tuple[str, Dict[str, Any], Optional[Dict[str, Any]]]:
         """
         Translates a natural language question into SQL.
+        Runs deterministic fast-paths first, then routes simple SQL to `main_chat`
+        and complex analytical/comparative SQL to `reasoning`.
         Returns: (sql_query, params_dict, parsed_intent_meta)
         """
         q_lower = question.lower()
         temporal_spec = parse_temporal_intent(question)
+        self.last_fallback_used = False
 
         # 1. Check for specific merchant spending query
         # e.g. "How much I spent in BLINKIT today?", "What did I spend on Swiggy yesterday?"
@@ -244,7 +181,6 @@ class AIQueryService:
 
             all_params = {**merch_params, **date_params}
 
-            # Inline params into safe literal SQL for display & verification, while keeping safe execution
             sql = f"""
 SELECT
     COUNT(*) AS match_count,
@@ -264,51 +200,107 @@ LIMIT 100
                 "temporal": temporal_spec,
                 "label": temporal_spec["label"] if temporal_spec else "all-time"
             }
+            self.last_model_used = "deterministic_sql_fastpath"
+            self.last_role_used = "deterministic"
             return sql, all_params, intent_meta
 
         # Fast-paths for common analytical queries
         if "top" in q_lower and "merchant" in q_lower:
             sql = "SELECT merchant, SUM(final_amount) as total_spent, COUNT(*) as txn_count FROM transactions WHERE status = 'APPROVED' AND is_spend = 1 GROUP BY merchant ORDER BY total_spent DESC LIMIT 10"
+            self.last_model_used = "deterministic_sql_fastpath"
+            self.last_role_used = "deterministic"
             return sql, {}, {"type": "top_merchants"}
 
         if "category" in q_lower and ("spend" in q_lower or "breakdown" in q_lower):
             sql = "SELECT category, SUM(final_amount) as total_spent, COUNT(*) as txn_count FROM transactions WHERE status = 'APPROVED' AND is_spend = 1 GROUP BY category ORDER BY total_spent DESC LIMIT 15"
+            self.last_model_used = "deterministic_sql_fastpath"
+            self.last_role_used = "deterministic"
             return sql, {}, {"type": "category_breakdown"}
 
         if "grocery" in q_lower and "item" in q_lower:
             sql = "SELECT item_name, micro_category, COUNT(*) as times_bought, SUM(line_price) as total_spent FROM bill_items GROUP BY item_name ORDER BY times_bought DESC LIMIT 15"
+            self.last_model_used = "deterministic_sql_fastpath"
+            self.last_role_used = "deterministic"
             return sql, {}, {"type": "grocery_items"}
 
         if "average" in q_lower and "monthly" in q_lower:
             sql = "SELECT month_key, SUM(final_amount) as monthly_total FROM transactions WHERE status = 'APPROVED' AND is_spend = 1 GROUP BY month_key ORDER BY month_key DESC LIMIT 12"
+            self.last_model_used = "deterministic_sql_fastpath"
+            self.last_role_used = "deterministic"
             return sql, {}, {"type": "monthly_trend"}
 
         # Ollama LLM Generation with explicit Asia/Kolkata date context
+        target_role = classify_query_model_role(question)
         schema_ctx = build_schema_context()
         prompt = (
             f"{schema_ctx}\n\n"
             f"User Question: {question}\n\n"
-            "Generate ONLY the SQLite SELECT query:"
+            "Generate ONLY the SQLite SELECT or WITH query:"
         )
 
         try:
             res = self.model_adapter.chat_completion(
                 messages=[{"role": "user", "content": prompt}],
-                role="chat",
+                role=target_role,
                 temperature=0.0,
-                think=False,
+                think=False if target_role == "main_chat" else None,
+                agent_name="agent_financial_insights",
+                task_type="complex_sql_generation" if target_role == "reasoning" else "sql_generation",
             )
             if not res.get("ok"):
                 raise RuntimeError(res.get("error") or "Ollama query failed")
-            raw_sql = str(res.get("content") or "").strip()
-            raw_sql = re.sub(r"^```(?:sql)?\s*", "", raw_sql, flags=re.IGNORECASE)
-            raw_sql = re.sub(r"\s*```$", "", raw_sql).strip()
+            raw_sql = _extract_sql_from_llm_output(str(res.get("content") or ""))
+            self.last_model_used = str(res.get("model") or self.model_adapter.resolve_model(target_role))
+            self.last_role_used = str(res.get("role") or target_role)
+            self.last_fallback_used = bool(res.get("fallback_used", False))
             return raw_sql, {}, None
         except Exception as e:
             print(f"Ollama SQL generation fallback: {e}")
             date_filter = f"COALESCE(transaction_date, SUBSTR(sms_timestamp, 1, 10)) = '{get_ist_today()}'" if temporal_spec and temporal_spec.get("type") == "exact_date" else "1=1"
             sql = f"SELECT transaction_date as date, merchant, category, final_amount as amount, description FROM transactions WHERE {date_filter} AND status = 'APPROVED' AND is_spend = 1 ORDER BY transaction_date DESC LIMIT 20"
+            self.last_model_used = "deterministic_sql_fallback"
+            self.last_role_used = target_role
             return sql, {}, None
+
+    def _synthesize_reasoning_insight(
+        self,
+        question: str,
+        df: pd.DataFrame,
+        default_message: str,
+    ) -> str:
+        """
+        For complex analytical queries handled by `reasoning`, summarize the verified SQL rows
+        in plain English without ever inventing records or numbers.
+        """
+        if df.empty or classify_query_model_role(question) != "reasoning":
+            return default_message
+        try:
+            preview_rows = df.head(15).to_dict(orient="records")
+            prompt = (
+                "Summarize these verified SQLite query results for the user.\n"
+                "STRICT RULES:\n"
+                "- Use ONLY numbers, merchants, dates, and categories present in the JSON rows below.\n"
+                "- NEVER invent transaction IDs, amounts, or records.\n"
+                "- Clearly distinguish verified database facts from any analytical observation or estimate.\n"
+                "- Keep the response concise (3-5 bullet points or a short paragraph).\n"
+                f"Question: {question}\n"
+                f"SQL Result Rows ({len(df)} total, showing up to 15): {json.dumps(preview_rows, default=str)}\n"
+            )
+            res = self.model_adapter.chat_completion(
+                messages=[{"role": "user", "content": prompt}],
+                role="reasoning",
+                temperature=0.2,
+                agent_name="agent_financial_insights",
+                task_type="insight_synthesis",
+            )
+            if res.get("ok") and res.get("content"):
+                if res.get("model"):
+                    self.last_model_used = str(res["model"])
+                    self.last_role_used = str(res.get("role") or "reasoning")
+                return str(res["content"]).strip()
+        except Exception:
+            pass
+        return default_message
 
     def execute_natural_language_query(self, question: str) -> Dict[str, Any]:
         """
@@ -318,6 +310,7 @@ LIMIT 100
         qid = str(uuid.uuid4())[:8]
 
         generated_sql, query_params, intent_meta = self.generate_sql(question)
+        actual_model = self.last_model_used
         is_valid, safe_sql, error_reason = self.validate_sql(generated_sql)
 
         if not is_valid:
@@ -325,7 +318,7 @@ LIMIT 100
             self.query_repo.log_query(
                 query_id=qid,
                 user_question=question,
-                model_name=OLLAMA_MODEL,
+                model_name=actual_model,
                 generated_sql=generated_sql,
                 execution_status="BLOCKED",
                 execution_time_ms=elapsed_ms,
@@ -338,6 +331,9 @@ LIMIT 100
                 "question": question,
                 "generated_sql": generated_sql,
                 "safe_sql": "",
+                "model_used": actual_model,
+                "model_role": self.last_role_used,
+                "fallback_used": self.last_fallback_used,
                 "error": error_reason,
                 "status": "BLOCKED",
                 "df": pd.DataFrame(),
@@ -354,15 +350,20 @@ LIMIT 100
 
             # Analyze and diagnose the result (Case A, Case B, Case C)
             diagnosis = self._diagnose_query_result(df, intent_meta, question)
+            if intent_meta is None and not df.empty:
+                diagnosis["message"] = self._synthesize_reasoning_insight(
+                    question, df, diagnosis.get("message", "")
+                )
+                actual_model = self.last_model_used
 
             # Recommend chart visualization
             chart_rec = self.recommend_visualization(df, diagnosis)
 
-            # Save query log
+            # Save query log with ACTUAL model used
             self.query_repo.log_query(
                 query_id=qid,
                 user_question=question,
-                model_name=OLLAMA_MODEL,
+                model_name=actual_model,
                 generated_sql=safe_sql,
                 execution_status="SUCCESS",
                 execution_time_ms=elapsed_ms,
@@ -376,6 +377,9 @@ LIMIT 100
                 "question": question,
                 "generated_sql": safe_sql,
                 "safe_sql": safe_sql,
+                "model_used": actual_model,
+                "model_role": self.last_role_used,
+                "fallback_used": self.last_fallback_used,
                 "execution_time_ms": elapsed_ms,
                 "result_count": len(df),
                 "df": df,
@@ -389,7 +393,7 @@ LIMIT 100
             self.query_repo.log_query(
                 query_id=qid,
                 user_question=question,
-                model_name=OLLAMA_MODEL,
+                model_name=actual_model,
                 generated_sql=safe_sql,
                 execution_status="ERROR",
                 execution_time_ms=elapsed_ms,
@@ -402,6 +406,9 @@ LIMIT 100
                 "question": question,
                 "generated_sql": safe_sql,
                 "safe_sql": safe_sql,
+                "model_used": actual_model,
+                "model_role": self.last_role_used,
+                "fallback_used": self.last_fallback_used,
                 "error": clean_err,
                 "status": "ERROR",
                 "df": pd.DataFrame(),

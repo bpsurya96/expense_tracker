@@ -2,30 +2,53 @@
 
 ## 1. Architecture Overview
 
-This Expense Tracker runs a **hybrid Windows + WSL2** local AI architecture designed for **16 GB RAM** and an **NVIDIA RTX 4050 (6 GB VRAM)**:
+This Expense Tracker runs a **5-role, hardware-aware hybrid Windows + WSL2** local AI architecture designed for **16 GB RAM** and an **NVIDIA RTX 4050 (6 GB VRAM)**:
 
-| Component | Role | Where It Runs | Default Setting |
+| Logical Role | Default Model | Env Variable | Primary Responsibilities |
 | --- | --- | --- | --- |
-| **Chat / Reasoning Model** | Categorisation, SQL generation, text fallback | Windows Ollama | `qwen3.5:4b` (`OLLAMA_CHAT_MODEL`) |
-| **Vision Model** | Receipt image inspection when OCR is incomplete/complex | Windows Ollama | `qwen3.5:4b` (`OLLAMA_VISION_MODEL`) |
-| **Embedding Model** | Product similarity candidates via `/api/embed` | Windows Ollama | `qwen3-embedding:0.6b` (`OLLAMA_EMBED_MODEL`) |
-| **OCR Engine** | Pre-extraction of receipt text & bounding boxes | WSL2 (`.venv-ocr`) | PaddleOCR 3.x (`PP-OCRv6_small`, CPU default) |
-| **FastAPI + React + SQLite** | Web API, UI, deterministic reconciliation, permanent storage | WSL2 (`.venv`) | SQLite WAL (`data/expense_tracker.db`) |
+| **Main Chat** (`main_chat`) | `qwen2.5:7b` | `OLLAMA_CHAT_MODEL` | General expense Q&A, spending summaries, explanations, simple SQL generation |
+| **Reasoning** (`reasoning`) | `deepseek-r1:8b` | `OLLAMA_REASONING_MODEL` | Multi-step analysis, multi-month comparisons, anomalies, complex SQL, budget advice |
+| **Fast Classifier** (`fast_classifier`) | `qwen3.5:4b` | `OLLAMA_FAST_MODEL` | SMS categorisation fallback, merchant classification, text-only receipt extraction |
+| **Vision** (`vision`) | `qwen2.5vl:7b` | `OLLAMA_VISION_MODEL` | Receipt image understanding, line items, discounts, taxes, and visual verification |
+| **Embedding** (`embedding`) | `qwen3-embedding:0.6b` | `OLLAMA_EMBED_MODEL` | Semantic retrieval and product similarity matching via `/api/embed` |
+| **OCR Engine** | `PP-OCRv6_small` | `OCR_MODEL_NAME` | Pre-extraction of receipt text & bounding boxes in `.venv-ocr` (CPU default) |
 
-### Difference Between Models & Engines
-- **Chat Model (`OLLAMA_CHAT_MODEL`)**: Interprets ambiguous bank SMS text and generates safe read-only SQL queries.
-- **Vision Model (`OLLAMA_VISION_MODEL`)**: Reads receipt photos/rendered PDF pages when OCR text is incomplete, blurry, or has complex layout/discount tables.
-- **Embedding Model (`OLLAMA_EMBED_MODEL`)**: Uses Ollama's dedicated `/api/embed` API (`client.embed`) to compute semantic vectors for product candidate matching. It is never used for chat completion and is loaded only on demand.
-- **OCR Engine (`PaddleOCR`)**: Fast CPU text extractor running in an isolated Python virtualenv (`.venv-ocr`) so the main backend stays lightweight and never breaks if OCR is disabled or unconfigured.
+> **Important**: The five AI roles are **logical roles**, not five models kept loaded simultaneously. `OLLAMA_NUM_PARALLEL=1` and `OLLAMA_MAX_LOADED_MODELS=1` ensure sequential inference and safe model unloading (`keep_alive=0` inside the central queue lock) when switching between roles.
+
+### Deterministic-First Execution (No Unnecessary LLM Calls)
+- **Bank SMS parsing & category rules**: Known Axis, IDFC FIRST, HDFC, IndusInd, and ICICI SMS patterns and SQLite `category_rules` resolve deterministically in Python (`0` LLM tokens). `fast_classifier` runs only when deterministic rules cannot decide.
+- **Receipt financial reconciliation**: Subtotals, taxes, item vs receipt discounts, and grand-total checks are computed deterministically in Python (`reconcile_receipt_financials`); SQLite remains the authoritative financial record.
+- **Budget pacing & backup audits**: `BudgetService` and `BackupDomainService` execute deterministically; `reasoning` / `main_chat` are invoked only when recommendations or plain-English error explanations are requested.
+- **Common SQL fast-paths**: Known merchant spend queries, top merchants, category breakdowns, grocery items, and monthly trends run parameterized SQL builders directly without LLM latency.
 
 ---
 
-## 2. Windows Ollama Setup
+## 2. Task Routing & Configuration Precedence
 
-1. Install **Ollama for Windows** from the official installer so NVIDIA RTX 4050 GPU acceleration works natively on Windows.
-2. Pull the required models in **Windows PowerShell** or **Command Prompt** (the Expense Tracker never auto-downloads models at startup):
+All model calls pass through the single central `ModelAdapter` (`backend/ai/model_adapter.py`) backed by `ModelRegistry` (`backend/ai/model_registry.py`).
+
+### Configuration Precedence (Highest -> Lowest)
+1. **Explicit per-call or constructor override** (internal callers).
+2. **Database-persisted settings** (`app_settings` table in SQLite, editable in **Settings → Role-Based Ollama Local AI** — applied live in FastAPI without restart and synced on every `SyncWorker` poll cycle).
+3. **Role-specific environment variables** (`OLLAMA_CHAT_MODEL`, `OLLAMA_REASONING_MODEL`, `OLLAMA_FAST_MODEL`, `OLLAMA_VISION_MODEL`, `OLLAMA_EMBED_MODEL`).
+4. **Role built-in defaults** (`qwen2.5:7b`, `deepseek-r1:8b`, `qwen3.5:4b`, `qwen2.5vl:7b`, `qwen3-embedding:0.6b`).
+5. **Legacy `OLLAMA_MODEL` fallback**: Preserved only when a compatible non-embedding/non-reasoning role setting is explicitly left blank. Embedding never falls back to a chat model, and reasoning never silently routes to a classifier model.
+
+### How to Replace a Model
+1. Pull the replacement model manually in Ollama (`ollama pull <model_tag>`). The app **never** auto-downloads missing models.
+2. Either update it live in **Settings → Role-Based Ollama Local AI** and click **Test Model** + **Save Changes** (no restart needed), or update the corresponding `OLLAMA_*_MODEL` variable in `.env` and restart.
+
+---
+
+## 3. Windows Ollama Setup
+
+1. Install **Ollama for Windows** so NVIDIA RTX 4050 GPU acceleration works natively on Windows.
+2. Pull the five role models in **Windows PowerShell** or **Command Prompt**:
    ```powershell
+   ollama pull qwen2.5:7b
+   ollama pull deepseek-r1:8b
    ollama pull qwen3.5:4b
+   ollama pull qwen2.5vl:7b
    ollama pull qwen3-embedding:0.6b
    ```
 3. Configure memory-efficient Windows environment variables for Ollama (16 GB RAM / 6 GB VRAM):
@@ -42,54 +65,55 @@ This Expense Tracker runs a **hybrid Windows + WSL2** local AI architecture desi
      -Direction Inbound -Action Allow -Protocol TCP -LocalPort 11434 `
      -RemoteAddress 172.16.0.0/12,127.0.0.1 -Profile Private
    ```
-   Verify no public allow rule exists for TCP 11434 in Windows Defender Firewall.
 
 ---
 
-## 3. WSL2 Connectivity Guide
+## 4. WSL2 Connectivity & `.env` Configuration
 
-From WSL2 Ubuntu, determine your Windows host IP dynamically (do **not** hardcode an IP in committed code):
-
+Check Ollama availability from WSL2:
 ```bash
-ip route show default | awk '{print $3}'
-```
-
-Test connectivity from WSL2:
-
-```bash
+curl -s http://localhost:11434/api/tags
+# Or using the Windows gateway IP if mirrored localhost is not enabled:
 WIN_IP=$(ip route show default | awk '{print $3}')
 curl -s "http://${WIN_IP}:11434/api/tags"
 ```
 
-Set `.env` in WSL2:
-
+Recommended `.env` configuration:
 ```env
-OLLAMA_HOST=http://<WINDOWS_HOST_IP>:11434
-OLLAMA_MODEL=qwen3.5:4b
-OLLAMA_CHAT_MODEL=qwen3.5:4b
-OLLAMA_VISION_MODEL=qwen3.5:4b
+OLLAMA_HOST=http://localhost:11434
+
+OLLAMA_CHAT_MODEL=qwen2.5:7b
+OLLAMA_REASONING_MODEL=deepseek-r1:8b
+OLLAMA_FAST_MODEL=qwen3.5:4b
+OLLAMA_VISION_MODEL=qwen2.5vl:7b
 OLLAMA_EMBED_MODEL=qwen3-embedding:0.6b
+
 OLLAMA_NUM_PARALLEL=1
 OLLAMA_MAX_LOADED_MODELS=1
+OLLAMA_REQUEST_TIMEOUT=180
+OLLAMA_KEEP_ALIVE=5m
 OLLAMA_CONTEXT_WINDOW=8192
+OLLAMA_MAX_RETRIES=2
 ```
-
-*(Note: If WSL2 mirrored networking or localhost forwarding is enabled on your Windows machine, `http://localhost:11434` may also work. You can verify either URL using **Settings → Ollama Local AI → Test Connection**.)*
 
 ---
 
-## 4. PaddleOCR Setup (Isolated WSL2 Environment)
+## 5. Concurrency, Model Unloading & Observability
 
-PaddleOCR runs in a separate `.venv-ocr` virtualenv so `paddlepaddle` / `paddleocr` never conflict with the main `.venv`.
+- **Central Inference Queue**: `AIExecutionMonitor` inside `ModelAdapter` enforces `OLLAMA_NUM_PARALLEL=1`, queuing concurrent requests safely and reporting queue depth in **Settings → System Resources & AI Queue**.
+- **Safe Model Switching**: When `OLLAMA_MAX_LOADED_MODELS=1` and a new task uses a different model than the previous call, `ModelAdapter` sends `keep_alive=0` for the previous model inside the execution lock so an active request's model is never unloaded mid-flight.
+- **DeepSeek Reasoning Sanitization**: `ModelAdapter` strips `<think>...</think>` blocks so end users receive clean answers rather than raw internal reasoning tokens.
+- **Observability**: Every model call is logged (without raw prompts or sensitive data) to `ai_model_usage_logs` and summarized in **Settings → AI Model Usage & Observability** (`/api/v1/settings/ai-observability`). Every SQL query logs the actual model used in `ai_query_logs`.
+
+---
+
+## 6. PaddleOCR Setup (Isolated WSL2 Environment)
 
 ```bash
 cd /path/to/Expense_tracker
 chmod +x scripts/setup_ocr_env.sh
 ./scripts/setup_ocr_env.sh
 ```
-
-This creates `.venv-ocr`, installs CPU-only `paddlepaddle>=3.0.0` and `paddleocr>=3.0.0` (never CUDA automatically), and runs a health check.
-
 In `.env`:
 ```env
 ENABLE_PADDLEOCR=true
@@ -97,57 +121,22 @@ OCR_DEVICE=cpu
 OCR_MODEL_NAME=PP-OCRv6_small
 OCR_PYTHON_PATH=.venv-ocr/bin/python
 ```
-
-If `.venv-ocr` is not installed or `ENABLE_PADDLEOCR=false`, receipt processing automatically falls back to the Qwen Vision pipeline.
+If `.venv-ocr` is unavailable, `ReceiptProcessingAgent` automatically falls back to `qwen2.5vl:7b` (`vision` role).
 
 ---
 
-## 5. Starting Services
+## 7. Starting Services
 
 1. **Ollama (Windows)**: Ensure Ollama desktop/service is running on Windows.
-2. **Web App + API (WSL2)**:
-   ```bash
-   ./start_app.sh
-   ```
-   Open `http://127.0.0.1:8000`.
-3. **Background SMS & Sheets Sync Worker (WSL2)**:
-   ```bash
-   ./start_worker.sh
-   ```
+2. **Web App + API (WSL2)**: `./start_app.sh` -> open `http://127.0.0.1:8000`.
+3. **Background Sync Worker (WSL2)**: `./start_worker.sh`.
 
 ---
 
-## 6. Troubleshooting Guide
+## 8. Troubleshooting Guide
 
-### 1. Ollama not reachable from WSL2
-- Check Ollama is running on Windows: `curl.exe http://localhost:11434/api/tags`.
-- Check Windows Ollama is listening on `0.0.0.0:11434` (`OLLAMA_HOST=0.0.0.0:11434`) and restart Ollama.
-- Check WSL2 gateway IP (`ip route show default | awk '{print $3}'`) and test `curl http://<IP>:11434/api/tags`.
-- Check Windows Defender Firewall allows TCP port `11434` from the WSL2 `172.16.0.0/12` subnet.
-
-### 2. NVIDIA GPU not detected
-- Run `nvidia-smi` on Windows PowerShell and verify RTX 4050 drivers are installed.
-- Ollama runs natively on Windows specifically so it can use the Windows NVIDIA driver directly without needing CUDA inside WSL2.
-- Inside WSL2, if `nvidia-smi` is not exposed or fails, Settings → System Resources honestly reports `Not detected from WSL2` while Windows Ollama still uses the GPU.
-
-### 3. Model not installed
-- Symptoms: Settings shows `Model not installed` or extraction fails with `ollama pull <model>`.
-- Fix in Windows PowerShell:
-  ```powershell
-  ollama pull qwen3.5:4b
-  ollama pull qwen3-embedding:0.6b
-  ```
-
-### 4. Out-of-memory (OOM) errors
-- Ensure `OLLAMA_NUM_PARALLEL=1` and `OLLAMA_MAX_LOADED_MODELS=1` are set on Windows Ollama and in `.env`.
-- Keep `OLLAMA_CONTEXT_WINDOW=8192` and `OCR_DEVICE=cpu`.
-- Reduce `RECEIPT_MAX_IMAGE_DIMENSION` (e.g. `1024`) or `RECEIPT_MAX_PAGES` (e.g. `4`) in Settings → Advanced.
-
-### 5. PaddleOCR import errors
-- Run `./scripts/setup_ocr_env.sh` inside WSL2.
-- Ensure you are NOT trying to `import paddleocr` from `.venv`; it belongs strictly in `.venv-ocr`.
-
-### 6. OCR environment unavailable
-- Symptoms: Settings → PaddleOCR shows `OCR environment unavailable`.
-- Non-blocking: Receipts still process via Qwen Vision automatically.
-- To enable PaddleOCR, run `./scripts/setup_ocr_env.sh` and click **Test OCR** in Settings.
+1. **Ollama not reachable from WSL2**: Verify `curl.exe http://localhost:11434/api/tags` on Windows, ensure `OLLAMA_HOST=0.0.0.0:11434` if using the WSL2 gateway IP, and use **Settings → Test Connection**.
+2. **Model not installed**: Symptoms show `model_not_installed` with exact `ollama pull <model>`. Pull manually in Windows Terminal/PowerShell; the app never auto-pulls.
+3. **Slow first response or model switching**: Switching between 7B/8B models under `OLLAMA_MAX_LOADED_MODELS=1` unloads the previous model before loading the next (~5–15s on RTX 4050). Keep `OLLAMA_REQUEST_TIMEOUT=180`.
+4. **Out-of-memory (OOM) errors**: Ensure `OLLAMA_NUM_PARALLEL=1`, `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_CONTEXT_WINDOW=8192`, and `OCR_DEVICE=cpu`.
+5. **GPU not detected in WSL2 UI**: Ollama runs natively on Windows to use the RTX 4050 directly; WSL2 `nvidia-smi` may report `Not detected from WSL2` even while Windows Ollama uses GPU acceleration.

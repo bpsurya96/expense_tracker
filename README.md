@@ -23,13 +23,13 @@ An automated, local-first personal finance platform designed for non-technical u
 - **Central Agent Supervisor (`AgentSupervisor`)**: Deterministic fast-path routing (bypasses LLM for simple queries and known rules), intent classification, context aggregation, safety validation, and clear structured answers.
 - **Dynamic Plugin Agent Registry (`@register_agent`)**: Add new agents simply by decorating any `BaseAgent` subclass with `@register_agent` without modifying supervisor core logic.
 - **6 Discrete Specialized Agents**:
-  1. **Categorisation Agent**: Classifies merchants into standard categories, applies SQLite category rules, and flags duplicate transactions.
-  2. **Receipt Processing Agent**: Extracts merchant, total, line items, and micro-categories from bills/receipts.
-  3. **Financial Insights Agent**: Analyzes spending periods, calculates category trends, and discovers savings opportunities.
-  4. **Budget Planning Agent**: Monitors monthly spending pacing and suggests realistic category limits.
-  5. **Conversational Finance Agent**: Answers natural-language financial questions using verified database queries and visual charts.
-  6. **Backup & Data Health Agent**: Audits database integrity, checks backup freshness, flags unreceipted transactions, and explains system health.
-- **AST-Validated Read-Only SQL Safety Tool**: Strictly limits AI-generated SQL to `SELECT` queries on authorized tables; blocks mutations, drops, schemas, attachments, and subquery injection.
+  1. **Categorisation Agent**: Runs deterministic Indian bank SMS parsing & SQLite category rules first; falls back to `fast_classifier` (`qwen3.5:4b`) only when ambiguous.
+  2. **Receipt Processing Agent**: Uses PaddleOCR + `vision` (`qwen2.5vl:7b`) for receipt images and `fast_classifier` (`qwen3.5:4b`) for lightweight text-only extraction.
+  3. **Financial Insights Agent**: Uses deterministic SQL fast-paths first, `main_chat` (`qwen2.5:7b`) for standard NL-to-SQL, and `reasoning` (`deepseek-r1:8b`) for complex multi-step analysis.
+  4. **Budget Planning Agent**: Computes budget pacing deterministically first; uses `reasoning` (`deepseek-r1:8b`) only for complex rebalancing recommendations.
+  5. **Conversational Finance Agent**: Orchestrates domain agents and handles general conversational finance Q&A via `main_chat` (`qwen2.5:7b`).
+  6. **Backup & Data Health Agent**: Performs deterministic integrity & backup audits; uses `main_chat` (`qwen2.5:7b`) only when asked to explain errors.
+- **Read-Only SQL Safety Tool (`ReadOnlySQLTool`)**: Single authoritative validator permitting only `SELECT` and safe `WITH` queries against allowlisted tables, blocking mutations/comments/multi-statements, enforcing `LIMIT 100`, and running under a SQLite C-level authorizer.
 
 ### 3. High-Performance Decoupled Backend (`backend/`)
 - **FastAPI + Pydantic v2**: Fully typed asynchronous REST API with auto-generated OpenAPI documentation at `/docs`.
@@ -109,9 +109,12 @@ Expense_tracker/
 ### 1. Prerequisites
 - **Python 3.10+** (WSL2 Ubuntu recommended for backend & worker)
 - **Node.js 20+** & **npm** (for frontend development)
-- **Ollama on Windows** (for native NVIDIA GPU acceleration) with required models pulled manually:
+- **Ollama on Windows** (for native NVIDIA GPU acceleration) with role-based models pulled manually:
   ```powershell
+  ollama pull qwen2.5:7b
+  ollama pull deepseek-r1:8b
   ollama pull qwen3.5:4b
+  ollama pull qwen2.5vl:7b
   ollama pull qwen3-embedding:0.6b
   ```
 - *(Optional)* **PaddleOCR 3.x** in a separate WSL2 virtual environment (`.venv-ocr`):

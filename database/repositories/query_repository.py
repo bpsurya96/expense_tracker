@@ -171,3 +171,10 @@ class QueryRepository:
         finally:
             if ro_conn is not self.conn:
                 ro_conn.close()
+            else:
+                try:
+                    ro_conn.set_authorizer(None)
+                    ro_conn.set_progress_handler(None, 0)
+                    ro_conn.execute("PRAGMA query_only = OFF;")
+                except Exception:
+                    pass

@@ -199,6 +199,20 @@ export interface CurrencyOption {
   label: string;
 }
 
+export interface RoleResolutionSummary {
+  role: string;
+  label: string;
+  configured_model: string;
+  resolved_model: string;
+  fallback_model?: string | null;
+  default_model: string;
+  source: string;
+  env_var: string;
+  db_key: string;
+  required_capability: string;
+  description: string;
+}
+
 export interface SettingsData {
   currency: string;
   supported_currencies: CurrencyOption[];
@@ -210,8 +224,14 @@ export interface SettingsData {
     ollama_host: string;
     ollama_model: string;
     ollama_chat_model: string;
+    ollama_reasoning_model: string;
+    ollama_fast_model: string;
     ollama_vision_model: string;
     ollama_embed_model: string;
+    ollama_chat_fallback_model?: string;
+    ollama_reasoning_fallback_model?: string;
+    ollama_fast_fallback_model?: string;
+    ollama_vision_fallback_model?: string;
     ollama_num_parallel: number;
     ollama_max_loaded_models: number;
     ollama_timeout_seconds: number;
@@ -220,6 +240,8 @@ export interface SettingsData {
     ollama_max_retries: number;
     enable_vision: boolean;
     enable_embeddings: boolean;
+    role_resolutions?: Record<string, RoleResolutionSummary>;
+    restart_required_settings?: string[];
   };
   ocr_config?: {
     enable_paddleocr: boolean;
@@ -244,7 +266,13 @@ export interface SettingsData {
 
 export interface OllamaRoleStatus {
   role: string;
+  label?: string;
   model: string;
+  configured_model?: string;
+  resolved_model?: string;
+  fallback_model?: string | null;
+  fallback_installed?: boolean;
+  source?: string;
   enabled: boolean;
   installed: boolean;
   loaded?: boolean;
@@ -261,12 +289,71 @@ export interface OllamaHealthStatus {
   installed_models: string[];
   running_models: string[];
   roles: {
-    chat: OllamaRoleStatus;
-    vision: OllamaRoleStatus;
-    embed: OllamaRoleStatus;
+    main_chat?: OllamaRoleStatus;
+    reasoning?: OllamaRoleStatus;
+    fast_classifier?: OllamaRoleStatus;
+    vision?: OllamaRoleStatus;
+    embedding?: OllamaRoleStatus;
+    [key: string]: OllamaRoleStatus | undefined;
   };
   missing_install_commands: string[];
   wsl_windows_gateway_ip?: string | null;
+}
+
+export interface OllamaModelTestResponse {
+  ok: boolean;
+  role: string;
+  configured_model: string;
+  resolved_model: string;
+  elapsed_ms: number;
+  error?: string | null;
+  error_type?: string | null;
+  install_command?: string | null;
+  sample_output?: string | null;
+  dimensions?: number;
+}
+
+export interface AIObservabilitySummary {
+  total_calls: number;
+  success_count: number;
+  failure_count: number;
+  avg_duration_ms: number;
+  fallback_count: number;
+  calls_by_model: {
+    model: string;
+    calls: number;
+    success_count: number;
+    failure_count: number;
+    avg_duration_ms: number;
+    input_tokens?: number;
+    output_tokens?: number;
+  }[];
+  calls_by_role: {
+    role: string;
+    calls: number;
+    success_count: number;
+    failure_count: number;
+    avg_duration_ms: number;
+  }[];
+  calls_by_agent: {
+    agent_name: string;
+    calls: number;
+    success_count: number;
+    failure_count: number;
+    avg_duration_ms: number;
+  }[];
+  recent_errors: {
+    request_id: string;
+    agent_name: string;
+    model_role: string;
+    actual_model_name: string;
+    task_type: string;
+    error_category?: string | null;
+    error_message?: string | null;
+    duration_ms: number;
+    retry_count: number;
+    completed_at: string;
+  }[];
 }
 
 export interface OcrHealthStatus {
@@ -309,6 +396,7 @@ export interface SystemStatusResponse {
   ollama: OllamaHealthStatus;
   ocr: OcrHealthStatus;
   resources: SystemResourcesStatus;
+  observability?: AIObservabilitySummary;
 }
 
 export interface ProductMasterItem {

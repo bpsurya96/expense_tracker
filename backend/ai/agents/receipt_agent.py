@@ -378,6 +378,8 @@ class ReceiptProcessingAgent(BaseAgent):
                     role="vision",
                     images=target_images,
                     temperature=0.0,
+                    agent_name=self.metadata.agent_id,
+                    task_type="receipt_vision_extraction",
                 )
             else:
                 if ocr_text:
@@ -385,9 +387,11 @@ class ReceiptProcessingAgent(BaseAgent):
                 res = self.model_adapter.chat_structured(
                     messages=[{"role": "user", "content": prompt}],
                     schema=ReceiptSchema,
-                    role="chat",
+                    role="fast_classifier",
                     images=None,
                     temperature=0.0,
+                    agent_name=self.metadata.agent_id,
+                    task_type="receipt_text_extraction",
                 )
 
             if not res.get("ok") or res.get("structured") is None:
@@ -395,13 +399,26 @@ class ReceiptProcessingAgent(BaseAgent):
                     ok=False,
                     data=None,
                     error=res.get("error") or "Receipt extraction failed.",
-                    model_used=res.get("model") or ("vision" if use_vision else "chat"),
+                    model_used=res.get("model") or ("vision" if use_vision else "fast_classifier"),
                     confidence=0.0,
                 )
 
             structured: ReceiptSchema = res["structured"]
             if ocr_text:
                 _merge_ocr_and_vision(structured, ocr_text)
+            # Validate extracted date and non-negative monetary totals / quantities
+            if structured.invoice_date:
+                cleaned_dt = str(structured.invoice_date).strip()
+                if not re.match(r"^\d{4}-\d{2}-\d{2}$", cleaned_dt):
+                    structured.invoice_date = None
+            if structured.bill_total is not None and float(structured.bill_total) < 0:
+                structured.bill_total = None
+            for itm in structured.items or []:
+                if itm.qty is not None and float(itm.qty) <= 0:
+                    itm.qty = 1.0
+                if itm.item_type == "PRODUCT" and float(itm.price) < 0:
+                    itm.price = abs(float(itm.price))
+                    itm.uncertain = True
             merchant_raw = (structured.merchant or "").strip()
             merchant_clean = clean_merchant_name(merchant_raw) or merchant_raw
 

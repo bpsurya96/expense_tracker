@@ -110,8 +110,14 @@ class SettingUpdateRequest(BaseModel):
     ollama_model: Optional[str] = None
     ollama_host: Optional[str] = None
     ollama_chat_model: Optional[str] = None
+    ollama_reasoning_model: Optional[str] = None
+    ollama_fast_model: Optional[str] = None
     ollama_vision_model: Optional[str] = None
     ollama_embed_model: Optional[str] = None
+    ollama_chat_fallback_model: Optional[str] = None
+    ollama_reasoning_fallback_model: Optional[str] = None
+    ollama_fast_fallback_model: Optional[str] = None
+    ollama_vision_fallback_model: Optional[str] = None
     ollama_timeout_seconds: Optional[float] = Field(default=None, ge=5.0, le=600.0)
     ollama_keep_alive: Optional[str] = None
     ollama_context_window: Optional[int] = Field(default=None, ge=1024, le=131072)
@@ -127,4 +133,10 @@ class SettingUpdateRequest(BaseModel):
 
 
 class OllamaTestRequest(BaseModel):
+    host: Optional[str] = None
+
+
+class OllamaModelTestRequest(BaseModel):
+    role: str
+    model: Optional[str] = None
     host: Optional[str] = None

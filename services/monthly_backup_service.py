@@ -55,6 +55,25 @@ def compute_sha256(file_path: Path) -> str:
     return h.hexdigest()
 
 
+def _count_approved_rows_for_month(approved_rows: List[List[Any]], month_key: str) -> int:
+    """Count data rows in the Approved sheet belonging to target month_key (YYYY-MM)."""
+    if not approved_rows or len(approved_rows) <= 1:
+        return 0
+    header = [str(h).strip().lower() for h in approved_rows[0]]
+    date_idx = header.index("date") if "date" in header else 1
+    month_idx = header.index("month") if "month" in header else 10
+
+    count = 0
+    for row in approved_rows[1:]:
+        if not row or not any(str(cell).strip() for cell in row):
+            continue
+        row_date = str(row[date_idx]).strip() if date_idx < len(row) else ""
+        row_month = str(row[month_idx]).strip() if month_idx < len(row) else ""
+        if row_month[:7] == month_key or row_date[:7] == month_key:
+            count += 1
+    return count
+
+
 class MonthlyBackupService:
     def __init__(
         self,
@@ -400,7 +419,8 @@ class MonthlyBackupService:
             "drive_backup_url": drive_backup_url,
             "tab_counts": tab_counts,
             "inbox_rows_copied": len(snapshot_data["inbox_queue"]),
-            "approved_rows_copied": len(snapshot_data["approved"])
+            "approved_rows_copied": len(snapshot_data["approved"]),
+            "approved_rows_for_month": _count_approved_rows_for_month(snapshot_data["approved"], month_key),
         }
 
     # ── Component 2: SQLite Database Backup ─────────────────────────────────
@@ -845,7 +865,16 @@ class MonthlyBackupService:
             db_approved_count = cur.fetchone()[0]
             sheet_approved_count = 0
             if sheet_backup.get("ok"):
-                sheet_approved_count = max(0, sheet_backup.get("approved_rows_copied", 1) - 1)
+                if sheet_backup.get("approved_rows_for_month") is not None:
+                    sheet_approved_count = int(sheet_backup["approved_rows_for_month"])
+                elif sheet_backup.get("local_snapshot_path") and Path(sheet_backup["local_snapshot_path"]).exists():
+                    try:
+                        snap = json.loads(Path(sheet_backup["local_snapshot_path"]).read_text(encoding="utf-8"))
+                        sheet_approved_count = _count_approved_rows_for_month(snap.get("approved", []), month_key)
+                    except Exception:
+                        sheet_approved_count = max(0, sheet_backup.get("approved_rows_copied", 1) - 1)
+                else:
+                    sheet_approved_count = max(0, sheet_backup.get("approved_rows_copied", 1) - 1)
                 if db_approved_count < sheet_approved_count:
                     validation_errors.append(
                         f"Discrepancy: SQLite approved count ({db_approved_count}) is less than sheet count ({sheet_approved_count})."

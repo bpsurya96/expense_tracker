@@ -245,6 +245,101 @@ class TestMonthlyBackupService(unittest.TestCase):
         self.backup_svc.clear_operational_sheets.assert_not_called()
         self.assertIsNone(res["clear_result"])
 
+    def test_run_full_monthly_backup_filters_approved_sheet_rows_by_month(self):
+        """Multi-month Approved sheets must reconcile only rows belonging to the target month_key."""
+        conn = get_db_connection(self.db_path)
+        TransactionRepository(conn).upsert({
+            "txn_id": "tx_dec_1",
+            "transaction_date": "2026-12-01",
+            "sms_timestamp": "2026-12-01T10:00:00+05:30",
+            "sms_amount": 120.0,
+            "final_amount": 120.0,
+            "merchant": "Tea Shop",
+            "category": "Food",
+            "status": "APPROVED",
+            "is_spend": 1,
+            "month_key": "2026-12"
+        })
+        conn.close()
+
+        mock_wb = MagicMock()
+        mock_wb.id = "mock_sheet_multi_month"
+        mock_wb.title = "Expense_Ledger"
+
+        mock_inbox = MagicMock()
+        mock_inbox.title = "Inbox Queue"
+        mock_inbox.get_all_values.return_value = [INBOX_HEADERS]
+
+        mock_approved = MagicMock()
+        mock_approved.title = "Approved"
+        mock_approved.get_all_values.return_value = [
+            APPROVED_HEADERS,
+            ["tx_nov_1", "2026-11-10", "500", "UPI", "Zepto", "Groceries", "", "", "2026-11-10T11:00:00Z", "2026", "2026-11", "W46-2026", "Tuesday"],
+            ["tx_nov_2", "2026-11-15", "250", "UPI", "Swiggy", "Food", "", "", "2026-11-15T15:00:00Z", "2026", "2026-11", "W46-2026", "Sunday"],
+            ["tx_dec_1", "2026-12-01", "120", "UPI", "Tea Shop", "Food", "", "", "2026-12-01T10:05:00Z", "2026", "2026-12", "W49-2026", "Tuesday"],
+        ]
+
+        mock_wb.worksheets.return_value = [mock_inbox, mock_approved]
+        self.backup_svc.sheets_svc.get_spreadsheet = MagicMock(return_value=mock_wb)
+        self.backup_svc.sheets_svc.get_inbox_sheet = MagicMock(return_value=mock_inbox)
+        self.backup_svc.sheets_svc.get_approved_sheet = MagicMock(return_value=mock_approved)
+
+        res = self.backup_svc.run_full_monthly_backup("2026-12", clear_sheets=False, upload_to_drive=False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "COMPLETED")
+        self.assertEqual(res["db_approved_count"], 1)
+        self.assertEqual(res["sheet_approved_count"], 1)
+        self.assertEqual(res["validation_errors"], [])
+
+    def test_run_full_monthly_backup_detects_real_month_discrepancy(self):
+        """Genuine missing rows within the target month_key must still be flagged as a discrepancy."""
+        conn = get_db_connection(self.db_path)
+        TransactionRepository(conn).upsert({
+            "txn_id": "tx_dec_1",
+            "transaction_date": "2026-12-01",
+            "sms_timestamp": "2026-12-01T10:00:00+05:30",
+            "sms_amount": 120.0,
+            "final_amount": 120.0,
+            "merchant": "Tea Shop",
+            "category": "Food",
+            "status": "APPROVED",
+            "is_spend": 1,
+            "month_key": "2026-12"
+        })
+        conn.close()
+
+        mock_wb = MagicMock()
+        mock_wb.id = "mock_sheet_discrepancy"
+        mock_wb.title = "Expense_Ledger"
+
+        mock_inbox = MagicMock()
+        mock_inbox.title = "Inbox Queue"
+        mock_inbox.get_all_values.return_value = [INBOX_HEADERS]
+
+        mock_approved = MagicMock()
+        mock_approved.title = "Approved"
+        mock_approved.get_all_values.return_value = [
+            APPROVED_HEADERS,
+            ["tx_nov_1", "2026-11-10", "500", "UPI", "Zepto", "Groceries", "", "", "2026-11-10T11:00:00Z", "2026", "2026-11", "W46-2026", "Tuesday"],
+            ["tx_dec_1", "2026-12-01", "120", "UPI", "Tea Shop", "Food", "", "", "2026-12-01T10:05:00Z", "2026", "2026-12", "W49-2026", "Tuesday"],
+            ["tx_dec_2", "2026-12-02", "80", "UPI", "Bakery", "Food", "", "", "2026-12-02T10:05:00Z", "2026", "2026-12", "W49-2026", "Wednesday"],
+        ]
+
+        mock_wb.worksheets.return_value = [mock_inbox, mock_approved]
+        self.backup_svc.sheets_svc.get_spreadsheet = MagicMock(return_value=mock_wb)
+        self.backup_svc.sheets_svc.get_inbox_sheet = MagicMock(return_value=mock_inbox)
+        self.backup_svc.sheets_svc.get_approved_sheet = MagicMock(return_value=mock_approved)
+
+        res = self.backup_svc.run_full_monthly_backup("2026-12", clear_sheets=False, upload_to_drive=False)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], "PARTIAL")
+        self.assertEqual(res["db_approved_count"], 1)
+        self.assertEqual(res["sheet_approved_count"], 2)
+        self.assertIn(
+            "Discrepancy: SQLite approved count (1) is less than sheet count (2).",
+            res["validation_errors"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,8 @@
 """
 Central Ollama Connectivity & Health Service + Honest System Resource Inspection
-Checks Ollama API connectivity, chat/vision/embed model availability, loading status,
-and provides clear installation instructions without ever auto-pulling models.
+Checks Ollama API connectivity, all five role models (main_chat, reasoning,
+fast_classifier, vision, embedding), loading status, and provides clear
+installation instructions without ever auto-pulling models.
 """
 
 from __future__ import annotations
@@ -14,6 +15,12 @@ from typing import Any, Dict, List, Optional
 
 from backend.core.config import settings
 from backend.ai.model_adapter import ModelAdapter, shared_model_adapter
+from backend.ai.model_registry import (
+    ModelRole,
+    ROLE_SPECS,
+    model_matches_installed,
+    normalize_role,
+)
 
 
 def _normalize_model_tag(name: str) -> str:
@@ -24,15 +31,7 @@ def _normalize_model_tag(name: str) -> str:
 
 
 def _model_matches_installed(target: str, installed_names: List[str]) -> bool:
-    if not target:
-        return False
-    t_low = target.strip().lower()
-    t_norm = _normalize_model_tag(t_low)
-    for inst in installed_names:
-        i_low = (inst or "").strip().lower()
-        if i_low == t_low or _normalize_model_tag(i_low) == t_norm:
-            return True
-    return False
+    return model_matches_installed(target, installed_names)
 
 
 def get_wsl_windows_host_hint() -> Optional[str]:
@@ -73,7 +72,6 @@ def inspect_system_resources() -> Dict[str, Any]:
         ram_available_gb = round(vm.available / (1024 ** 3), 2)
         ram_used_pct = round(float(vm.percent), 1)
     except Exception:
-        # Fallback to /proc/meminfo on Linux/WSL2
         try:
             with open("/proc/meminfo", "r", encoding="utf-8") as f:
                 meminfo = {}
@@ -137,7 +135,7 @@ def inspect_system_resources() -> Dict[str, Any]:
 
 
 class OllamaHealthService:
-    """Checks Ollama connectivity, installed role models, running models, and errors."""
+    """Checks Ollama connectivity, all five role models, running models, and per-role tests."""
 
     def __init__(self, adapter: Optional[ModelAdapter] = None):
         self.adapter = adapter or shared_model_adapter
@@ -154,9 +152,6 @@ class OllamaHealthService:
             else self.adapter
         )
         effective_host = target_adapter.host
-        chat_model = target_adapter.resolve_model("chat")
-        vision_model = target_adapter.resolve_model("vision")
-        embed_model = target_adapter.resolve_model("embed")
 
         t0 = time.time()
         installed_models: List[str] = []
@@ -178,12 +173,13 @@ class OllamaHealthService:
                 else getattr(tags_resp, "models", [])
             )
             for m in raw_models or []:
-                m_name = m.get("model") or m.get("name") if isinstance(m, dict) else (getattr(m, "model", None) or getattr(m, "name", None))
+                m_name = m.get("model") or m.get("name") if isinstance(m, dict) else (
+                    getattr(m, "model", None) or getattr(m, "name", None)
+                )
                 if m_name:
                     installed_models.append(str(m_name))
             connected = True
 
-            # Check currently loaded models (/api/ps) if client supports it
             if hasattr(client, "ps"):
                 try:
                     ps_resp = client.ps()
@@ -193,7 +189,9 @@ class OllamaHealthService:
                         else getattr(ps_resp, "models", [])
                     )
                     for rm in raw_ps or []:
-                        rm_name = rm.get("model") or rm.get("name") if isinstance(rm, dict) else (getattr(rm, "model", None) or getattr(rm, "name", None))
+                        rm_name = rm.get("model") or rm.get("name") if isinstance(rm, dict) else (
+                            getattr(rm, "model", None) or getattr(rm, "name", None)
+                        )
                         if rm_name:
                             running_models.append({"name": str(rm_name)})
                 except Exception:
@@ -203,7 +201,7 @@ class OllamaHealthService:
             low = err_txt.lower()
             if "timed out" in low or "timeout" in low:
                 status = "Error"
-                error_msg = f"Timed out connecting to Ollama at {effective_host} after {timeout_seconds:.0f}s."
+                error_msg = f"Timed out connecting to Ollama at {effective_host} after {eff_timeout:.0f}s."
             elif "connection" in low or "refused" in low or "connect" in low or "unreachable" in low:
                 status = "Disconnected"
                 error_msg = f"Cannot reach Ollama at {effective_host}."
@@ -213,41 +211,68 @@ class OllamaHealthService:
 
         latency_ms = int((time.time() - t0) * 1000)
 
-        def _role_info(role_name: str, model_tag: str, enabled: bool = True) -> Dict[str, Any]:
+        def _role_info(role_enum: ModelRole, enabled: bool = True) -> Dict[str, Any]:
+            details = target_adapter.resolve_model_details(role_enum)
+            spec = ROLE_SPECS[role_enum]
+            configured_tag = details["configured_model"]
+            resolved_tag = details["resolved_model"]
+            fallback_tag = details.get("fallback_model")
+
             if not enabled:
                 return {
-                    "role": role_name,
-                    "model": model_tag,
+                    "role": role_enum.value,
+                    "label": spec.label,
+                    "model": resolved_tag,
+                    "configured_model": configured_tag,
+                    "resolved_model": resolved_tag,
+                    "fallback_model": fallback_tag,
+                    "source": details["source"],
                     "enabled": False,
-                    "installed": _model_matches_installed(model_tag, installed_models) if connected else False,
+                    "installed": _model_matches_installed(resolved_tag, installed_models) if connected else False,
+                    "loaded": False,
                     "status": "Disabled",
-                    "install_command": f"ollama pull {model_tag}",
+                    "install_command": f"ollama pull {resolved_tag}",
                 }
             if not connected:
                 return {
-                    "role": role_name,
-                    "model": model_tag,
+                    "role": role_enum.value,
+                    "label": spec.label,
+                    "model": resolved_tag,
+                    "configured_model": configured_tag,
+                    "resolved_model": resolved_tag,
+                    "fallback_model": fallback_tag,
+                    "source": details["source"],
                     "enabled": True,
                     "installed": False,
+                    "loaded": False,
                     "status": "Unknown (Disconnected)",
-                    "install_command": f"ollama pull {model_tag}",
+                    "install_command": f"ollama pull {resolved_tag}",
                 }
-            is_inst = _model_matches_installed(model_tag, installed_models)
-            is_loaded = any(_model_matches_installed(model_tag, [r["name"]]) for r in running_models)
+            is_inst = _model_matches_installed(resolved_tag, installed_models)
+            is_loaded = any(_model_matches_installed(resolved_tag, [r["name"]]) for r in running_models)
+            fb_inst = bool(fallback_tag and _model_matches_installed(fallback_tag, installed_models))
             return {
-                "role": role_name,
-                "model": model_tag,
+                "role": role_enum.value,
+                "label": spec.label,
+                "model": resolved_tag,
+                "configured_model": configured_tag,
+                "resolved_model": resolved_tag,
+                "fallback_model": fallback_tag,
+                "fallback_installed": fb_inst,
+                "source": details["source"],
                 "enabled": True,
                 "installed": is_inst,
                 "loaded": is_loaded,
-                "status": "Ready" if is_inst else "Model not installed",
-                "install_command": None if is_inst else f"ollama pull {model_tag}",
+                "status": "Ready" if is_inst else ("Fallback Ready" if fb_inst else "Model not installed"),
+                "install_command": None if is_inst else f"ollama pull {resolved_tag}",
             }
 
-        roles = {
-            "chat": _role_info("chat", chat_model, enabled=True),
-            "vision": _role_info("vision", vision_model, enabled=settings.ENABLE_VISION),
-            "embed": _role_info("embed", embed_model, enabled=settings.ENABLE_EMBEDDINGS),
+        roles: Dict[str, Dict[str, Any]] = {
+            ModelRole.MAIN_CHAT.value: _role_info(ModelRole.MAIN_CHAT, enabled=True),
+            ModelRole.REASONING.value: _role_info(ModelRole.REASONING, enabled=True),
+            ModelRole.FAST_CLASSIFIER.value: _role_info(ModelRole.FAST_CLASSIFIER, enabled=True),
+            ModelRole.VISION.value: _role_info(ModelRole.VISION, enabled=settings.ENABLE_VISION),
+            ModelRole.EMBEDDING.value: _role_info(ModelRole.EMBEDDING, enabled=settings.ENABLE_EMBEDDINGS),
         }
 
         missing_commands: List[str] = []
@@ -261,14 +286,14 @@ class OllamaHealthService:
 
         queue_snap = self.adapter.get_queue_status()
         if connected:
+            enabled_roles = [r for r in roles.values() if r["enabled"]]
+            all_installed = all(r["installed"] for r in enabled_roles)
             if queue_snap.get("busy") and queue_snap.get("active_model"):
                 status = "Ready"
-            elif roles["chat"]["installed"] and (not settings.ENABLE_VISION or roles["vision"]["installed"]) and (not settings.ENABLE_EMBEDDINGS or roles["embed"]["installed"]):
+            elif all_installed:
                 status = "Ready"
-            elif not roles["chat"]["installed"] or (settings.ENABLE_VISION and not roles["vision"]["installed"]) or (settings.ENABLE_EMBEDDINGS and not roles["embed"]["installed"]):
-                status = "Model not installed"
             else:
-                status = "Connected"
+                status = "Model not installed"
 
         return {
             "status": status,
@@ -282,4 +307,86 @@ class OllamaHealthService:
             "missing_install_commands": missing_commands,
             "queue": queue_snap,
             "wsl_windows_gateway_ip": get_wsl_windows_host_hint(),
+        }
+
+    def test_role_model(
+        self,
+        role: str,
+        model: Optional[str] = None,
+        host: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Verify connectivity and run a lightweight smoke check for a specific role & model
+        through the central ModelAdapter.
+        """
+        canon_role = normalize_role(role)
+        target_adapter = (
+            ModelAdapter(host=host, timeout_seconds=min(self.adapter.timeout_seconds, 45.0))
+            if host and host.strip() and host.strip() != self.adapter.host
+            else self.adapter
+        )
+        details = target_adapter.resolve_model_details(role=canon_role, model=model)
+        target_model = details["resolved_model"]
+
+        installed = target_adapter.list_installed_models(use_cache=False)
+        if installed is None:
+            return {
+                "ok": False,
+                "role": canon_role.value,
+                "configured_model": details["configured_model"],
+                "resolved_model": target_model,
+                "error": f"Cannot reach Ollama at {target_adapter.host}.",
+                "error_type": "ollama_unavailable",
+                "elapsed_ms": 0,
+            }
+
+        if not model_matches_installed(target_model, installed):
+            return {
+                "ok": False,
+                "role": canon_role.value,
+                "configured_model": details["configured_model"],
+                "resolved_model": target_model,
+                "error": f"Model '{target_model}' is not installed in Ollama. Run: ollama pull {target_model}",
+                "error_type": "model_not_installed",
+                "install_command": f"ollama pull {target_model}",
+                "elapsed_ms": 0,
+            }
+
+        if canon_role == ModelRole.EMBEDDING:
+            res = target_adapter.embed(
+                ["health check test"],
+                model=target_model,
+                role=canon_role,
+                agent_name="settings_test",
+                task_type="role_test",
+            )
+            return {
+                "ok": bool(res.get("ok")),
+                "role": canon_role.value,
+                "configured_model": details["configured_model"],
+                "resolved_model": res.get("model") or target_model,
+                "elapsed_ms": res.get("elapsed_ms", 0),
+                "error": res.get("error"),
+                "error_type": res.get("error_type"),
+                "dimensions": len(res["embeddings"][0]) if res.get("embeddings") else 0,
+            }
+
+        res = target_adapter.chat_completion(
+            messages=[{"role": "user", "content": "Reply with OK"}],
+            model=target_model,
+            role=canon_role,
+            temperature=0.0,
+            think=False if canon_role != ModelRole.REASONING else None,
+            agent_name="settings_test",
+            task_type="role_test",
+        )
+        return {
+            "ok": bool(res.get("ok")),
+            "role": canon_role.value,
+            "configured_model": details["configured_model"],
+            "resolved_model": res.get("model") or target_model,
+            "elapsed_ms": res.get("elapsed_ms", 0),
+            "error": res.get("error"),
+            "error_type": res.get("error_type"),
+            "sample_output": (res.get("content") or "")[:80] if res.get("ok") else None,
         }

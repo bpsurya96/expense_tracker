@@ -324,6 +324,38 @@ def downgrade_007_local_ai_ocr_and_product_embeddings(conn: sqlite3.Connection):
     conn.commit()
 
 
+def migration_008_ai_model_usage_logs(conn: sqlite3.Connection):
+    """Non-destructively creates ai_model_usage_logs table for central model observability."""
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ai_model_usage_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            request_id TEXT NOT NULL,
+            agent_name TEXT NOT NULL,
+            model_role TEXT NOT NULL,
+            actual_model_name TEXT NOT NULL,
+            configured_model_name TEXT,
+            task_type TEXT NOT NULL,
+            requested_at TEXT NOT NULL,
+            completed_at TEXT NOT NULL,
+            duration_ms INTEGER NOT NULL,
+            success INTEGER NOT NULL,
+            error_category TEXT,
+            error_message TEXT,
+            retry_count INTEGER DEFAULT 0,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            fallback_used INTEGER DEFAULT 0
+        );
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_ai_usage_req_id ON ai_model_usage_logs(request_id);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_ai_usage_model ON ai_model_usage_logs(actual_model_name);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_ai_usage_agent ON ai_model_usage_logs(agent_name);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_ai_usage_role ON ai_model_usage_logs(model_role);")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_ai_usage_completed ON ai_model_usage_logs(completed_at);")
+    conn.commit()
+
+
 MIGRATIONS = [
     (1, "001_initial_schema", SCHEMA_SQL),
     (2, "002_monthly_history_details", migration_002_monthly_history_details),
@@ -332,6 +364,7 @@ MIGRATIONS = [
     (5, "005_product_tracking_and_items", migration_005_product_tracking_and_items),
     (6, "006_complete_receipt_intelligence", migration_006_complete_receipt_intelligence),
     (7, "007_local_ai_ocr_and_product_embeddings", migration_007_local_ai_ocr_and_product_embeddings),
+    (8, "008_ai_model_usage_logs", migration_008_ai_model_usage_logs),
 ]
 
 def run_migrations(db_path: str):

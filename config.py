@@ -106,18 +106,40 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
 # === Ollama & Local AI ===
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b").strip() or "qwen3.5:4b"
-OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434").strip() or "http://localhost:11434"
-OLLAMA_CHAT_MODEL = (os.getenv("OLLAMA_CHAT_MODEL") or "").strip() or OLLAMA_MODEL
-OLLAMA_VISION_MODEL = (os.getenv("OLLAMA_VISION_MODEL") or "").strip() or OLLAMA_MODEL
-OLLAMA_EMBED_MODEL = (os.getenv("OLLAMA_EMBED_MODEL") or "").strip() or "qwen3-embedding:0.6b"
+DEFAULT_OLLAMA_CHAT_MODEL = "qwen2.5:7b"
+DEFAULT_OLLAMA_REASONING_MODEL = "deepseek-r1:8b"
+DEFAULT_OLLAMA_FAST_MODEL = "qwen3.5:4b"
+DEFAULT_OLLAMA_VISION_MODEL = "qwen2.5vl:7b"
+DEFAULT_OLLAMA_EMBED_MODEL = "qwen3-embedding:0.6b"
 
-OLLAMA_NUM_PARALLEL = int(os.getenv("OLLAMA_NUM_PARALLEL", "1"))
-OLLAMA_MAX_LOADED_MODELS = int(os.getenv("OLLAMA_MAX_LOADED_MODELS", "1"))
-OLLAMA_TIMEOUT_SECONDS = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "90"))
+OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434").strip() or "http://localhost:11434"
+# Legacy single-model env var preserved strictly as backwards-compatible fallback
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", DEFAULT_OLLAMA_FAST_MODEL).strip() or DEFAULT_OLLAMA_FAST_MODEL
+
+OLLAMA_CHAT_MODEL = (os.getenv("OLLAMA_CHAT_MODEL") or "").strip() or DEFAULT_OLLAMA_CHAT_MODEL
+OLLAMA_REASONING_MODEL = (os.getenv("OLLAMA_REASONING_MODEL") or "").strip() or DEFAULT_OLLAMA_REASONING_MODEL
+OLLAMA_FAST_MODEL = (os.getenv("OLLAMA_FAST_MODEL") or "").strip() or DEFAULT_OLLAMA_FAST_MODEL
+OLLAMA_VISION_MODEL = (os.getenv("OLLAMA_VISION_MODEL") or "").strip() or DEFAULT_OLLAMA_VISION_MODEL
+OLLAMA_EMBED_MODEL = (os.getenv("OLLAMA_EMBED_MODEL") or "").strip() or DEFAULT_OLLAMA_EMBED_MODEL
+
+# Optional explicitly configured per-role fallbacks (never silently cross-routed)
+OLLAMA_CHAT_FALLBACK_MODEL = (os.getenv("OLLAMA_CHAT_FALLBACK_MODEL") or "").strip()
+OLLAMA_REASONING_FALLBACK_MODEL = (os.getenv("OLLAMA_REASONING_FALLBACK_MODEL") or "").strip()
+OLLAMA_FAST_FALLBACK_MODEL = (os.getenv("OLLAMA_FAST_FALLBACK_MODEL") or "").strip()
+OLLAMA_VISION_FALLBACK_MODEL = (os.getenv("OLLAMA_VISION_FALLBACK_MODEL") or "").strip()
+
+OLLAMA_NUM_PARALLEL = max(1, int(os.getenv("OLLAMA_NUM_PARALLEL", "1")))
+OLLAMA_MAX_LOADED_MODELS = max(1, int(os.getenv("OLLAMA_MAX_LOADED_MODELS", "1")))
+_RAW_OLLAMA_TIMEOUT = (
+    os.getenv("OLLAMA_REQUEST_TIMEOUT")
+    or os.getenv("OLLAMA_TIMEOUT_SECONDS")
+    or "180"
+).strip() or "180"
+OLLAMA_REQUEST_TIMEOUT = float(_RAW_OLLAMA_TIMEOUT)
+OLLAMA_TIMEOUT_SECONDS = OLLAMA_REQUEST_TIMEOUT
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "5m").strip() or "5m"
 OLLAMA_CONTEXT_WINDOW = int(os.getenv("OLLAMA_CONTEXT_WINDOW", "8192"))
-OLLAMA_MAX_RETRIES = int(os.getenv("OLLAMA_MAX_RETRIES", "2"))
+OLLAMA_MAX_RETRIES = max(0, int(os.getenv("OLLAMA_MAX_RETRIES", "2")))
 
 
 def _env_bool(name: str, default: bool) -> bool:

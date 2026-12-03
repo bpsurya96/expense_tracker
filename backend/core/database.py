@@ -56,6 +56,8 @@ def initialize_database() -> None:
         from database.connection import init_db
         init_db(settings.DB_PATH)
     Base.metadata.create_all(bind=engine)
+    from backend.core.config import sync_settings_from_db
+    sync_settings_from_db(settings.DB_PATH)
 
 
 def get_db() -> Generator[Session, None, None]:

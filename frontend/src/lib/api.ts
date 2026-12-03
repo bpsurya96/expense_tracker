@@ -14,6 +14,8 @@ import {
   SettingsData,
   SystemStatusResponse,
   OllamaHealthStatus,
+  OllamaModelTestResponse,
+  AIObservabilitySummary,
   OcrHealthStatus,
   TableMeta,
   TableRecordsResponse,
@@ -179,8 +181,14 @@ export const api = {
     ollama_model?: string;
     ollama_host?: string;
     ollama_chat_model?: string;
+    ollama_reasoning_model?: string;
+    ollama_fast_model?: string;
     ollama_vision_model?: string;
     ollama_embed_model?: string;
+    ollama_chat_fallback_model?: string;
+    ollama_reasoning_fallback_model?: string;
+    ollama_fast_fallback_model?: string;
+    ollama_vision_fallback_model?: string;
     ollama_timeout_seconds?: number;
     ollama_keep_alive?: string;
     ollama_context_window?: number;
@@ -202,10 +210,19 @@ export const api = {
   getSystemStatus: () =>
     fetchJson<SystemStatusResponse>(`${API_BASE}/settings/system-status`),
 
+  getAiObservability: () =>
+    fetchJson<AIObservabilitySummary>(`${API_BASE}/settings/ai-observability`),
+
   testOllamaConnection: (host?: string) =>
     fetchJson<OllamaHealthStatus>(`${API_BASE}/settings/ollama/test`, {
       method: 'POST',
       body: JSON.stringify(host ? { host } : {}),
+    }),
+
+  testOllamaRoleModel: (role: string, model?: string, host?: string) =>
+    fetchJson<OllamaModelTestResponse>(`${API_BASE}/settings/ollama/test-model`, {
+      method: 'POST',
+      body: JSON.stringify({ role, model, host }),
     }),
 
   testPaddleOcr: () =>

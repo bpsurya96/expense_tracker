@@ -106,8 +106,15 @@ class TestModelAdapterAndHealth(unittest.TestCase):
 
     def test_04_health_service_installed_and_missing_models(self):
         mock_client = MagicMock()
-        mock_client.list.return_value = {"models": [{"model": "qwen3.5:4b"}]}
-        mock_client.ps.return_value = {"models": [{"model": "qwen3.5:4b"}]}
+        mock_client.list.return_value = {
+            "models": [
+                {"model": "qwen2.5:7b"},
+                {"model": "deepseek-r1:8b"},
+                {"model": "qwen3.5:4b"},
+                {"model": "qwen2.5vl:7b"},
+            ]
+        }
+        mock_client.ps.return_value = {"models": [{"model": "qwen2.5:7b"}]}
 
         adapter = ModelAdapter(host="http://172.22.144.1:11434", timeout_seconds=5.0)
         adapter._cached_client = mock_client
@@ -115,22 +122,41 @@ class TestModelAdapterAndHealth(unittest.TestCase):
 
         with patch.object(settings, "ENABLE_VISION", True), \
              patch.object(settings, "ENABLE_EMBEDDINGS", True), \
+             patch.object(settings, "OLLAMA_CHAT_MODEL", "qwen2.5:7b"), \
+             patch.object(settings, "OLLAMA_REASONING_MODEL", "deepseek-r1:8b"), \
+             patch.object(settings, "OLLAMA_FAST_MODEL", "qwen3.5:4b"), \
+             patch.object(settings, "OLLAMA_VISION_MODEL", "qwen2.5vl:7b"), \
              patch.object(settings, "OLLAMA_EMBED_MODEL", "qwen3-embedding:0.6b"):
             health = OllamaHealthService(adapter).check_health(timeout_seconds=5.0)
             self.assertTrue(health["connected"])
             self.assertEqual(health["status"], "Model not installed")
-            self.assertTrue(health["roles"]["chat"]["installed"])
+            self.assertTrue(health["roles"]["main_chat"]["installed"])
+            self.assertTrue(health["roles"]["reasoning"]["installed"])
+            self.assertTrue(health["roles"]["fast_classifier"]["installed"])
             self.assertTrue(health["roles"]["vision"]["installed"])
-            self.assertFalse(health["roles"]["embed"]["installed"])
+            self.assertFalse(health["roles"]["embedding"]["installed"])
             self.assertIn("ollama pull qwen3-embedding:0.6b", health["missing_install_commands"])
 
         # When embed is also installed -> Ready
         mock_client.list.return_value = {
-            "models": [{"model": "qwen3.5:4b"}, {"model": "qwen3-embedding:0.6b"}]
+            "models": [
+                {"model": "qwen2.5:7b"},
+                {"model": "deepseek-r1:8b"},
+                {"model": "qwen3.5:4b"},
+                {"model": "qwen2.5vl:7b"},
+                {"model": "qwen3-embedding:0.6b"},
+            ]
         }
-        health_ready = OllamaHealthService(adapter).check_health(timeout_seconds=5.0)
-        self.assertEqual(health_ready["status"], "Ready")
-        self.assertEqual(health_ready["missing_install_commands"], [])
+        with patch.object(settings, "ENABLE_VISION", True), \
+             patch.object(settings, "ENABLE_EMBEDDINGS", True), \
+             patch.object(settings, "OLLAMA_CHAT_MODEL", "qwen2.5:7b"), \
+             patch.object(settings, "OLLAMA_REASONING_MODEL", "deepseek-r1:8b"), \
+             patch.object(settings, "OLLAMA_FAST_MODEL", "qwen3.5:4b"), \
+             patch.object(settings, "OLLAMA_VISION_MODEL", "qwen2.5vl:7b"), \
+             patch.object(settings, "OLLAMA_EMBED_MODEL", "qwen3-embedding:0.6b"):
+            health_ready = OllamaHealthService(adapter).check_health(timeout_seconds=5.0)
+            self.assertEqual(health_ready["status"], "Ready")
+            self.assertEqual(health_ready["missing_install_commands"], [])
 
         res_hw = inspect_system_resources()
         self.assertIn("ram_total_gb", res_hw)

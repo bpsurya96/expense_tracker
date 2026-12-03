@@ -33,10 +33,10 @@ from config import (
     BILLS_ROOT_FOLDER_ID,
     APPS_SCRIPT_URL,
     SMS_SECRET,
-    OLLAMA_MODEL,
     POLL_INTERVAL_SECONDS,
     DB_PATH
 )
+from backend.core.config import sync_settings_from_db
 from database.connection import get_db_connection, init_db
 from database.repositories.transaction_repository import TransactionRepository
 from database.repositories.bill_item_repository import BillItemRepository
@@ -174,6 +174,7 @@ class SyncWorker:
     def process_queue_once(self):
         """Execute one processing cycle."""
         init_db(self.db_path)
+        sync_settings_from_db(self.db_path)
         conn = get_db_connection(self.db_path)
         try:
             self._process_queue_internal(conn)
@@ -330,7 +331,8 @@ class SyncWorker:
                             )
 
                     elapsed_ms = int((time.time() - t0) * 1000)
-                    model_used = ai_res.get("model_used") or OLLAMA_MODEL
+                    default_role = "vision" if bill_file_id else "fast_classifier"
+                    model_used = ai_res.get("model_used") or self.supervisor.model_adapter.resolve_model(default_role)
                     extraction_ok = bool(ai_res.get("ok"))
                     confidence = float(ai_res.get("confidence") or (0.95 if extraction_ok else 0.0))
 
@@ -495,9 +497,10 @@ class SyncWorker:
 
             except Exception as exc:
                 print(f"Error on row {sheet_row} [{seq}/{total_count}]: {exc}")
+                err_role = "vision" if bill_file_id else "fast_classifier"
                 ext_repo.log_extraction(
                     txn_id=txn_id,
-                    model_name=OLLAMA_MODEL,
+                    model_name=self.supervisor.model_adapter.resolve_model(err_role),
                     execution_status="FAILED",
                     error_message=str(exc)
                 )
@@ -545,8 +548,11 @@ class SyncWorker:
             err_msg = str(init_err).strip() or repr(init_err) or "Initialization error"
             print(f"Setup note ({type(init_err).__name__}): {err_msg}")
 
+        sync_settings_from_db(self.db_path)
         print(
-            f"Sync Worker active using AgentSupervisor ({OLLAMA_MODEL}). "
+            f"Sync Worker active using AgentSupervisor "
+            f"(fast={self.supervisor.model_adapter.resolve_model('fast_classifier')}, "
+            f"vision={self.supervisor.model_adapter.resolve_model('vision')}). "
             f"Polling every {POLL_INTERVAL_SECONDS}s..."
         )
         while True:

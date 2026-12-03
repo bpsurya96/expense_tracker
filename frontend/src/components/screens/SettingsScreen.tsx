@@ -13,10 +13,17 @@ import {
   ChevronUp,
   Terminal,
   AlertTriangle,
+  Activity,
+  Play,
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { friendlyErrorMessage } from '../../lib/format';
-import { SettingsData, SystemStatusResponse } from '../../types';
+import {
+  SettingsData,
+  SystemStatusResponse,
+  OllamaModelTestResponse,
+  AIObservabilitySummary,
+} from '../../types';
 import {
   Card,
   CardHeader,
@@ -33,19 +40,30 @@ interface SettingsScreenProps {
   onSettingsSaved?: (settings: SettingsData) => void;
 }
 
+const MODEL_TAG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/;
+
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved }) => {
   const { showToast } = useToast();
   const [savedSettings, setSavedSettings] = useState<SettingsData | null>(null);
   const [systemStatus, setSystemStatus] = useState<SystemStatusResponse | null>(null);
+  const [observability, setObservability] = useState<AIObservabilitySummary | null>(null);
 
   // Basic preferences
   const [currency, setCurrency] = useState<string>('₹');
 
-  // Ollama settings
+  // 5-Role Ollama settings
   const [ollamaHost, setOllamaHost] = useState<string>('http://localhost:11434');
-  const [chatModel, setChatModel] = useState<string>('qwen3.5:4b');
-  const [visionModel, setVisionModel] = useState<string>('qwen3.5:4b');
+  const [chatModel, setChatModel] = useState<string>('qwen2.5:7b');
+  const [reasoningModel, setReasoningModel] = useState<string>('deepseek-r1:8b');
+  const [fastModel, setFastModel] = useState<string>('qwen3.5:4b');
+  const [visionModel, setVisionModel] = useState<string>('qwen2.5vl:7b');
   const [embedModel, setEmbedModel] = useState<string>('qwen3-embedding:0.6b');
+
+  // Optional explicit fallbacks
+  const [chatFallback, setChatFallback] = useState<string>('');
+  const [reasoningFallback, setReasoningFallback] = useState<string>('');
+  const [fastFallback, setFastFallback] = useState<string>('');
+  const [visionFallback, setVisionFallback] = useState<string>('');
 
   // PaddleOCR settings
   const [enablePaddleOcr, setEnablePaddleOcr] = useState<boolean>(true);
@@ -56,7 +74,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
   const [enableVision, setEnableVision] = useState<boolean>(true);
   const [enableEmbeddings, setEnableEmbeddings] = useState<boolean>(true);
-  const [timeoutSec, setTimeoutSec] = useState<string>('60');
+  const [timeoutSec, setTimeoutSec] = useState<string>('180');
   const [keepAlive, setKeepAlive] = useState<string>('5m');
   const [contextWindow, setContextWindow] = useState<string>('8192');
   const [maxRetries, setMaxRetries] = useState<string>('2');
@@ -66,20 +84,32 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
 
   const [loading, setLoading] = useState<boolean>(true);
   const [saving, setSaving] = useState<boolean>(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
   const [testingOllama, setTestingOllama] = useState<boolean>(false);
   const [testingOcr, setTestingOcr] = useState<boolean>(false);
+  const [testingRole, setTestingRole] = useState<string | null>(null);
+  const [roleTestResults, setRoleTestResults] = useState<Record<string, OllamaModelTestResponse>>({});
+  const [refreshingObs, setRefreshingObs] = useState<boolean>(false);
 
   const hydrateFromSettings = (data: SettingsData) => {
     setSavedSettings(data);
     setCurrency(data.currency || '₹');
     const ai = data.ai_config;
     setOllamaHost(ai?.ollama_host || 'http://localhost:11434');
-    setChatModel(ai?.ollama_chat_model || data.ollama_model || 'qwen3.5:4b');
-    setVisionModel(ai?.ollama_vision_model || data.ollama_model || 'qwen3.5:4b');
+    setChatModel(ai?.ollama_chat_model || 'qwen2.5:7b');
+    setReasoningModel(ai?.ollama_reasoning_model || 'deepseek-r1:8b');
+    setFastModel(ai?.ollama_fast_model || 'qwen3.5:4b');
+    setVisionModel(ai?.ollama_vision_model || 'qwen2.5vl:7b');
     setEmbedModel(ai?.ollama_embed_model || 'qwen3-embedding:0.6b');
+
+    setChatFallback(ai?.ollama_chat_fallback_model || '');
+    setReasoningFallback(ai?.ollama_reasoning_fallback_model || '');
+    setFastFallback(ai?.ollama_fast_fallback_model || '');
+    setVisionFallback(ai?.ollama_vision_fallback_model || '');
+
     setEnableVision(ai?.enable_vision ?? true);
     setEnableEmbeddings(ai?.enable_embeddings ?? true);
-    setTimeoutSec(String(ai?.ollama_timeout_seconds ?? 60));
+    setTimeoutSec(String(ai?.ollama_timeout_seconds ?? 180));
     setKeepAlive(ai?.ollama_keep_alive || '5m');
     setContextWindow(String(ai?.ollama_context_window ?? 8192));
     setMaxRetries(String(ai?.ollama_max_retries ?? 2));
@@ -93,6 +123,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
     setMaxPages(String(lim?.max_pages ?? 6));
     setMaxDim(String(lim?.max_image_dimension ?? 1280));
     setMaxFileMb(String(lim?.max_file_size_mb ?? 15));
+    setValidationError(null);
   };
 
   const loadAll = useCallback(async () => {
@@ -103,7 +134,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
         api.getSystemStatus().catch(() => null),
       ]);
       hydrateFromSettings(settingsRes);
-      if (statusRes) setSystemStatus(statusRes);
+      if (statusRes) {
+        setSystemStatus(statusRes);
+        if (statusRes.observability) {
+          setObservability(statusRes.observability);
+        }
+      }
     } catch (err) {
       showToast(friendlyErrorMessage(err, 'Failed to load settings.'), 'danger');
     } finally {
@@ -118,15 +154,21 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
   const isDirty = Boolean(savedSettings) && (
     currency !== savedSettings?.currency ||
     ollamaHost.trim() !== (savedSettings?.ai_config?.ollama_host || 'http://localhost:11434') ||
-    chatModel.trim() !== (savedSettings?.ai_config?.ollama_chat_model || savedSettings?.ollama_model || '') ||
-    visionModel.trim() !== (savedSettings?.ai_config?.ollama_vision_model || savedSettings?.ollama_model || '') ||
+    chatModel.trim() !== (savedSettings?.ai_config?.ollama_chat_model || 'qwen2.5:7b') ||
+    reasoningModel.trim() !== (savedSettings?.ai_config?.ollama_reasoning_model || 'deepseek-r1:8b') ||
+    fastModel.trim() !== (savedSettings?.ai_config?.ollama_fast_model || 'qwen3.5:4b') ||
+    visionModel.trim() !== (savedSettings?.ai_config?.ollama_vision_model || 'qwen2.5vl:7b') ||
     embedModel.trim() !== (savedSettings?.ai_config?.ollama_embed_model || 'qwen3-embedding:0.6b') ||
+    chatFallback.trim() !== (savedSettings?.ai_config?.ollama_chat_fallback_model || '') ||
+    reasoningFallback.trim() !== (savedSettings?.ai_config?.ollama_reasoning_fallback_model || '') ||
+    fastFallback.trim() !== (savedSettings?.ai_config?.ollama_fast_fallback_model || '') ||
+    visionFallback.trim() !== (savedSettings?.ai_config?.ollama_vision_fallback_model || '') ||
     enablePaddleOcr !== (savedSettings?.ocr_config?.enable_paddleocr ?? true) ||
     ocrDevice !== (savedSettings?.ocr_config?.ocr_device || 'cpu') ||
     ocrModelName.trim() !== (savedSettings?.ocr_config?.ocr_model_name || 'PP-OCRv6_small') ||
     enableVision !== (savedSettings?.ai_config?.enable_vision ?? true) ||
     enableEmbeddings !== (savedSettings?.ai_config?.enable_embeddings ?? true) ||
-    Number(timeoutSec) !== (savedSettings?.ai_config?.ollama_timeout_seconds ?? 60) ||
+    Number(timeoutSec) !== (savedSettings?.ai_config?.ollama_timeout_seconds ?? 180) ||
     keepAlive.trim() !== (savedSettings?.ai_config?.ollama_keep_alive || '5m') ||
     Number(contextWindow) !== (savedSettings?.ai_config?.ollama_context_window ?? 8192) ||
     Number(maxRetries) !== (savedSettings?.ai_config?.ollama_max_retries ?? 2) ||
@@ -135,28 +177,70 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
     Number(maxFileMb) !== (savedSettings?.receipt_limits?.max_file_size_mb ?? 15)
   );
 
+  const validateBeforeSave = (): string | null => {
+    try {
+      const parsed = new URL(ollamaHost.trim());
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return 'Ollama host must start with http:// or https://.';
+      }
+    } catch {
+      return 'Ollama host must be a valid URL (e.g. http://localhost:11434).';
+    }
+
+    const requiredModels = [
+      { label: 'Main Chat', value: chatModel.trim() },
+      { label: 'Reasoning', value: reasoningModel.trim() },
+      { label: 'Fast Classifier', value: fastModel.trim() },
+      { label: 'Vision', value: visionModel.trim() },
+      { label: 'Embedding', value: embedModel.trim() },
+    ];
+    for (const m of requiredModels) {
+      if (!m.value || !MODEL_TAG_PATTERN.test(m.value)) {
+        return `Invalid model tag for ${m.label}: '${m.value || '(empty)'}'.`;
+      }
+    }
+
+    if (reasoningFallback.trim() && reasoningFallback.trim().toLowerCase() === fastModel.trim().toLowerCase()) {
+      return 'Reasoning fallback cannot be set to the Fast Classifier model.';
+    }
+
+    const tNum = Number(timeoutSec);
+    if (!Number.isFinite(tNum) || tNum < 5 || tNum > 600) {
+      return 'Request timeout must be between 5 and 600 seconds.';
+    }
+    return null;
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!chatModel.trim() || !visionModel.trim() || !embedModel.trim()) {
-      showToast('Please enter valid model names for Chat, Vision, and Embedding.', 'warning');
+    const errText = validateBeforeSave();
+    if (errText) {
+      setValidationError(errText);
+      showToast(errText, 'warning');
       return;
     }
+    setValidationError(null);
 
     try {
       setSaving(true);
       const res = await api.updateSettings({
         currency,
-        ollama_model: chatModel.trim(),
         ollama_host: ollamaHost.trim(),
         ollama_chat_model: chatModel.trim(),
+        ollama_reasoning_model: reasoningModel.trim(),
+        ollama_fast_model: fastModel.trim(),
         ollama_vision_model: visionModel.trim(),
         ollama_embed_model: embedModel.trim(),
+        ollama_chat_fallback_model: chatFallback.trim(),
+        ollama_reasoning_fallback_model: reasoningFallback.trim(),
+        ollama_fast_fallback_model: fastFallback.trim(),
+        ollama_vision_fallback_model: visionFallback.trim(),
         enable_vision: enableVision,
         enable_embeddings: enableEmbeddings,
         enable_paddleocr: enablePaddleOcr,
         ocr_device: ocrDevice,
         ocr_model_name: ocrModelName.trim(),
-        ollama_timeout_seconds: Number(timeoutSec) || 60,
+        ollama_timeout_seconds: Number(timeoutSec) || 180,
         ollama_keep_alive: keepAlive.trim() || '5m',
         ollama_context_window: Number(contextWindow) || 8192,
         ollama_max_retries: Number(maxRetries) >= 0 ? Number(maxRetries) : 2,
@@ -167,10 +251,15 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
       hydrateFromSettings(res.settings);
       onSettingsSaved?.(res.settings);
       const freshStatus = await api.getSystemStatus().catch(() => null);
-      if (freshStatus) setSystemStatus(freshStatus);
-      showToast('Settings saved and applied.', 'success');
+      if (freshStatus) {
+        setSystemStatus(freshStatus);
+        if (freshStatus.observability) setObservability(freshStatus.observability);
+      }
+      showToast('Settings saved and applied immediately without restart.', 'success');
     } catch (err) {
-      showToast(friendlyErrorMessage(err, 'Failed to save settings.'), 'danger');
+      const msg = friendlyErrorMessage(err, 'Failed to save settings.');
+      setValidationError(msg);
+      showToast(msg, 'danger');
     } finally {
       setSaving(false);
     }
@@ -184,7 +273,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
       if (res.connected) {
         showToast(
           res.status === 'Ready'
-            ? `Ollama is ready (${res.latency_ms}ms).`
+            ? `Ollama is ready (${res.latency_ms}ms) with ${res.installed_models.length} model(s).`
             : `Connected to Ollama (${res.status}).`,
           res.status === 'Ready' ? 'success' : 'warning'
         );
@@ -195,6 +284,39 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
       showToast(friendlyErrorMessage(err, 'Failed to test Ollama connection.'), 'danger');
     } finally {
       setTestingOllama(false);
+    }
+  };
+
+  const handleTestRoleModel = async (roleKey: string, modelName: string) => {
+    try {
+      setTestingRole(roleKey);
+      const res = await api.testOllamaRoleModel(roleKey, modelName.trim(), ollamaHost.trim());
+      setRoleTestResults((prev) => ({ ...prev, [roleKey]: res }));
+      if (res.ok) {
+        showToast(`${roleKey}: '${res.resolved_model}' responded in ${res.elapsed_ms}ms.`, 'success');
+      } else {
+        showToast(res.error || `Model test failed for ${roleKey}.`, 'warning');
+      }
+      const obs = await api.getAiObservability().catch(() => null);
+      if (obs) setObservability(obs);
+    } catch (err) {
+      showToast(friendlyErrorMessage(err, `Failed to test ${roleKey} model.`), 'danger');
+    } finally {
+      setTestingRole(null);
+    }
+  };
+
+  const handleRefreshObservability = async () => {
+    try {
+      setRefreshingObs(true);
+      const [statusRes, obsRes] = await Promise.all([
+        api.getSystemStatus().catch(() => null),
+        api.getAiObservability().catch(() => null),
+      ]);
+      if (statusRes) setSystemStatus(statusRes);
+      if (obsRes) setObservability(obsRes);
+    } finally {
+      setRefreshingObs(false);
     }
   };
 
@@ -216,9 +338,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
 
   if (loading && !savedSettings) {
     return (
-      <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-4xl mx-auto">
+      <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-5xl mx-auto">
         <LoadingSkeleton className="h-44" />
-        <LoadingSkeleton className="h-44" />
+        <LoadingSkeleton className="h-64" />
       </div>
     );
   }
@@ -226,6 +348,8 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
   const ollamaHealth = systemStatus?.ollama;
   const ocrHealth = systemStatus?.ocr;
   const resources = systemStatus?.resources;
+  const installedModels = ollamaHealth?.installed_models || [];
+  const roleResolutions = savedSettings?.ai_config?.role_resolutions || {};
 
   const ollamaTone =
     ollamaHealth?.status === 'Ready'
@@ -264,14 +388,73 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
     },
   ];
 
-  const roleBadge = (installed?: boolean, enabled?: boolean) => {
+  const roleBadge = (installed?: boolean, enabled?: boolean, loaded?: boolean) => {
     if (enabled === false) return <Badge tone="neutral">Disabled</Badge>;
     if (!ollamaHealth?.connected) return <Badge tone="neutral">Not Checked</Badge>;
+    if (loaded) return <Badge tone="teal">Loaded</Badge>;
     return installed ? <Badge tone="success">Installed</Badge> : <Badge tone="warning">Missing</Badge>;
   };
 
+  const roleCards = [
+    {
+      key: 'main_chat',
+      title: 'Main Chat',
+      value: chatModel,
+      setter: setChatModel,
+      fallbackValue: chatFallback,
+      fallbackSetter: setChatFallback,
+      enabled: true,
+      desc: 'General conversation, spending summaries, explanations, and simple SQL',
+      placeholder: 'qwen2.5:7b',
+    },
+    {
+      key: 'reasoning',
+      title: 'Reasoning',
+      value: reasoningModel,
+      setter: setReasoningModel,
+      fallbackValue: reasoningFallback,
+      fallbackSetter: setReasoningFallback,
+      enabled: true,
+      desc: 'Multi-step analysis, month comparisons, anomaly detection, and complex SQL',
+      placeholder: 'deepseek-r1:8b',
+    },
+    {
+      key: 'fast_classifier',
+      title: 'Fast Classifier',
+      value: fastModel,
+      setter: setFastModel,
+      fallbackValue: fastFallback,
+      fallbackSetter: setFastFallback,
+      enabled: true,
+      desc: 'SMS categorisation, merchant classification, and lightweight text extraction',
+      placeholder: 'qwen3.5:4b',
+    },
+    {
+      key: 'vision',
+      title: 'Vision',
+      value: visionModel,
+      setter: setVisionModel,
+      fallbackValue: visionFallback,
+      fallbackSetter: setVisionFallback,
+      enabled: enableVision,
+      desc: 'Receipt photos, line items, discounts, taxes, and visual verification',
+      placeholder: 'qwen2.5vl:7b',
+    },
+    {
+      key: 'embedding',
+      title: 'Embedding',
+      value: embedModel,
+      setter: setEmbedModel,
+      fallbackValue: '',
+      fallbackSetter: undefined,
+      enabled: enableEmbeddings,
+      desc: 'Semantic retrieval, product matching, and vector embeddings (/api/embed)',
+      placeholder: 'qwen3-embedding:0.6b',
+    },
+  ];
+
   return (
-    <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-4xl mx-auto">
+    <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-5xl mx-auto">
       <form onSubmit={handleSave} className="space-y-6">
         {/* 1. General Preferences */}
         <Card className="space-y-4">
@@ -315,7 +498,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
           </div>
         </Card>
 
-        {/* 2. Ollama Local AI Card */}
+        {/* 2. Role-Based Ollama Local AI Card */}
         <Card className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
@@ -323,9 +506,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
                 <Bot className="w-4 h-4" />
               </div>
               <div>
-                <h3 className="font-bold text-ink text-base">Ollama Local AI</h3>
+                <h3 className="font-bold text-ink text-base">Role-Based Ollama Local AI</h3>
                 <p className="text-xs text-slate">
-                  Private AI running on your PC (Windows Ollama reachable from WSL2)
+                  5 logical roles sharing 1 active GPU model slot at a time (sequential switching, no restart required)
                 </p>
               </div>
             </div>
@@ -356,60 +539,115 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
             placeholder="http://localhost:11434 or http://<WINDOWS_HOST_IP>:11434"
             helperText={
               ollamaHealth?.wsl_windows_gateway_ip
-                ? `Detected WSL2 Windows gateway IP: ${ollamaHealth.wsl_windows_gateway_ip} (try http://${ollamaHealth.wsl_windows_gateway_ip}:11434 if localhost is unreachable)`
+                ? `Detected WSL2 Windows gateway IP: ${ollamaHealth.wsl_windows_gateway_ip} (use http://${ollamaHealth.wsl_windows_gateway_ip}:11434 if localhost is unreachable)`
                 : 'Use http://localhost:11434 or your Windows host IP from WSL2.'
             }
           />
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div className="p-3 rounded-xl bg-surface-muted border border-border space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-ink">Chat & Reasoning</span>
-                {roleBadge(ollamaHealth?.roles?.chat?.installed, true)}
-              </div>
-              <input
-                type="text"
-                value={chatModel}
-                onChange={(e) => setChatModel(e.target.value)}
-                className="w-full px-2.5 py-1.5 rounded-lg border border-border bg-surface text-xs text-ink"
-              />
-              <p className="text-[11px] text-slate">Used for SMS & expense questions</p>
+          {installedModels.length > 0 && (
+            <div className="p-3 rounded-xl bg-surface-muted border border-border text-xs flex flex-wrap items-center gap-1.5">
+              <span className="font-semibold text-ink mr-1">Discovered in Ollama:</span>
+              {installedModels.map((m) => (
+                <Badge key={m} tone="neutral">
+                  {m}
+                </Badge>
+              ))}
             </div>
+          )}
 
-            <div className="p-3 rounded-xl bg-surface-muted border border-border space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-ink">Receipt Vision</span>
-                {roleBadge(ollamaHealth?.roles?.vision?.installed, enableVision)}
-              </div>
-              <input
-                type="text"
-                value={visionModel}
-                onChange={(e) => setVisionModel(e.target.value)}
-                className="w-full px-2.5 py-1.5 rounded-lg border border-border bg-surface text-xs text-ink"
-              />
-              <p className="text-[11px] text-slate">Inspects complex bill photos</p>
-            </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {roleCards.map((rc) => {
+              const roleStatus = ollamaHealth?.roles?.[rc.key];
+              const resMeta = roleResolutions[rc.key];
+              const resolvedModel = roleStatus?.resolved_model || resMeta?.resolved_model || rc.value;
+              const sourceLabel = roleStatus?.source || resMeta?.source || 'default';
+              const testRes = roleTestResults[rc.key];
 
-            <div className="p-3 rounded-xl bg-surface-muted border border-border space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-ink">Product Matching</span>
-                {roleBadge(ollamaHealth?.roles?.embed?.installed, enableEmbeddings)}
-              </div>
-              <input
-                type="text"
-                value={embedModel}
-                onChange={(e) => setEmbedModel(e.target.value)}
-                className="w-full px-2.5 py-1.5 rounded-lg border border-border bg-surface text-xs text-ink"
-              />
-              <p className="text-[11px] text-slate">Matches similar product names</p>
-            </div>
+              return (
+                <div key={rc.key} className="p-3.5 rounded-xl bg-surface-muted border border-border space-y-2.5 flex flex-col justify-between">
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-ink">{rc.title}</span>
+                      {roleBadge(roleStatus?.installed, rc.enabled, roleStatus?.loaded)}
+                    </div>
+
+                    {installedModels.length > 0 && (
+                      <select
+                        aria-label={`${rc.title} installed model selector`}
+                        value={installedModels.includes(rc.value) ? rc.value : '__custom__'}
+                        onChange={(e) => {
+                          if (e.target.value !== '__custom__') {
+                            rc.setter(e.target.value);
+                          }
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-border bg-surface text-xs text-ink"
+                      >
+                        {installedModels.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                        {!installedModels.includes(rc.value) && (
+                          <option value="__custom__">Custom: {rc.value}</option>
+                        )}
+                      </select>
+                    )}
+
+                    <input
+                      type="text"
+                      aria-label={`${rc.title} model name`}
+                      value={rc.value}
+                      onChange={(e) => rc.setter(e.target.value)}
+                      placeholder={rc.placeholder}
+                      className="w-full px-2.5 py-1.5 rounded-lg border border-border bg-surface text-xs font-mono text-ink"
+                    />
+
+                    <div className="text-[11px] text-slate space-y-0.5">
+                      <p>{rc.desc}</p>
+                      <p className="text-[10px]">
+                        Active resolved: <code className="font-mono text-ink">{resolvedModel}</code> ({sourceLabel})
+                      </p>
+                      {rc.fallbackValue && (
+                        <p className="text-[10px]">
+                          Explicit fallback: <code className="font-mono text-ink">{rc.fallbackValue}</code>
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="pt-1 flex items-center justify-between gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      loading={testingRole === rc.key}
+                      icon={<Play className="w-3 h-3" />}
+                      onClick={() => handleTestRoleModel(rc.key, rc.value)}
+                    >
+                      Test Model
+                    </Button>
+                    {testRes && (
+                      <span className={`text-[10px] font-semibold ${testRes.ok ? 'text-brand' : 'text-danger'}`}>
+                        {testRes.ok ? `OK (${testRes.elapsed_ms}ms)` : testRes.error_type || 'Failed'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
+
+          {validationError && (
+            <div className="p-3 rounded-xl bg-danger-bg border border-danger-border text-xs text-danger font-medium">
+              {validationError}
+            </div>
+          )}
 
           {ollamaHealth && !ollamaHealth.connected && (
             <div className="p-3.5 rounded-xl bg-warning-bg border border-warning-border text-xs text-warning space-y-1.5">
               <p className="font-bold flex items-center gap-1.5">
                 <AlertTriangle className="w-4 h-4" />
-                Ollama is currently unreachable — non-AI features continue working normally
+                Ollama is currently unreachable — deterministic rules & non-AI features continue working normally
               </p>
               <p>
                 Make sure Ollama is running on Windows. If connecting from WSL2, allow local WSL access on port 11434 or set OLLAMA_HOST to{' '}
@@ -424,7 +662,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
             <div className="p-3.5 rounded-xl bg-warning-bg border border-warning-border text-xs text-warning space-y-1.5">
               <p className="font-bold flex items-center gap-1.5">
                 <Terminal className="w-4 h-4" />
-                Install missing model(s) in Windows Terminal / PowerShell:
+                Missing configured model(s) — pull manually in Windows Terminal / PowerShell (never auto-downloaded):
               </p>
               <div className="space-y-1 font-mono text-[11px]">
                 {ollamaHealth.missing_install_commands.map((cmd) => (
@@ -520,9 +758,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
             className="w-full flex items-center justify-between text-left"
           >
             <div>
-              <h3 className="font-bold text-ink text-sm">Advanced AI & Receipt Limits</h3>
+              <h3 className="font-bold text-ink text-sm">Advanced AI, Explicit Fallbacks & Receipt Limits</h3>
               <p className="text-xs text-slate">
-                Context window, timeouts, keep-alive, feature toggles, and upload limits
+                Context window, timeouts, explicit role fallbacks, feature toggles, and upload limits
               </p>
             </div>
             {showAdvanced ? <ChevronUp className="w-4 h-4 text-slate" /> : <ChevronDown className="w-4 h-4 text-slate" />}
@@ -537,7 +775,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
                     checked={enableVision}
                     onChange={(e) => setEnableVision(e.target.checked)}
                   />
-                  <span>Enable Qwen Vision image inspection</span>
+                  <span>Enable Vision receipt image inspection</span>
                 </label>
 
                 <label className="flex items-center gap-2.5 p-3 rounded-xl border border-border bg-surface-muted cursor-pointer text-xs font-semibold text-ink">
@@ -548,6 +786,33 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
                   />
                   <span>Enable embedding-based product similarity</span>
                 </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <Input
+                  label="Main Chat Fallback (Optional)"
+                  value={chatFallback}
+                  onChange={(e) => setChatFallback(e.target.value)}
+                  placeholder="Optional fallback tag"
+                />
+                <Input
+                  label="Reasoning Fallback (Optional)"
+                  value={reasoningFallback}
+                  onChange={(e) => setReasoningFallback(e.target.value)}
+                  placeholder="Never classifier"
+                />
+                <Input
+                  label="Fast Classifier Fallback (Optional)"
+                  value={fastFallback}
+                  onChange={(e) => setFastFallback(e.target.value)}
+                  placeholder="Optional fallback tag"
+                />
+                <Input
+                  label="Vision Fallback (Optional)"
+                  value={visionFallback}
+                  onChange={(e) => setVisionFallback(e.target.value)}
+                  placeholder="Optional vision tag"
+                />
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -593,6 +858,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
                   onChange={(e) => setMaxFileMb(e.target.value)}
                 />
               </div>
+
+              <p className="text-[11px] text-slate">
+                Note: Model selections, timeouts, and toggles apply immediately without restarting the app. Changing server-side{' '}
+                <code className="font-mono">OLLAMA_NUM_PARALLEL</code> or{' '}
+                <code className="font-mono">OLLAMA_MAX_LOADED_MODELS</code> in Windows environment variables requires restarting the Ollama service.
+              </p>
             </div>
           )}
 
@@ -622,7 +893,110 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
         </Card>
       </form>
 
-      {/* 5. System Resources Card */}
+      {/* 5. AI Model Usage & Observability Card */}
+      <Card className="space-y-4">
+        <CardHeader
+          title="AI Model Usage & Observability"
+          subtitle="Live invocation telemetry across models and agents (raw prompts and financial payloads are never stored)"
+          action={
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              loading={refreshingObs}
+              icon={<RefreshCw className="w-3.5 h-3.5" />}
+              onClick={handleRefreshObservability}
+            >
+              Refresh
+            </Button>
+          }
+        />
+
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+          <div className="p-3 rounded-xl bg-surface-muted border border-border">
+            <p className="text-slate">Total Model Calls</p>
+            <p className="font-bold text-ink text-base mt-0.5">{observability?.total_calls ?? 0}</p>
+          </div>
+          <div className="p-3 rounded-xl bg-surface-muted border border-border">
+            <p className="text-slate">Succeeded</p>
+            <p className="font-bold text-brand text-base mt-0.5">{observability?.success_count ?? 0}</p>
+          </div>
+          <div className="p-3 rounded-xl bg-surface-muted border border-border">
+            <p className="text-slate">Failed</p>
+            <p className="font-bold text-danger text-base mt-0.5">{observability?.failure_count ?? 0}</p>
+          </div>
+          <div className="p-3 rounded-xl bg-surface-muted border border-border">
+            <p className="text-slate">Avg Response</p>
+            <p className="font-bold text-ink text-base mt-0.5">{observability?.avg_duration_ms ?? 0} ms</p>
+          </div>
+          <div className="p-3 rounded-xl bg-surface-muted border border-border">
+            <p className="text-slate">Fallback Events</p>
+            <p className="font-bold text-ink text-base mt-0.5">{observability?.fallback_count ?? 0}</p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+          <div className="p-3.5 rounded-xl bg-surface-muted border border-border space-y-2">
+            <p className="font-bold text-ink flex items-center gap-1.5">
+              <Activity className="w-3.5 h-3.5 text-accent" />
+              Calls by Model
+            </p>
+            {observability?.calls_by_model?.length ? (
+              <div className="space-y-1.5">
+                {observability.calls_by_model.map((row) => (
+                  <div key={row.model} className="flex items-center justify-between gap-2 py-1 border-b border-border-subtle last:border-0">
+                    <code className="font-mono text-ink truncate">{row.model}</code>
+                    <span className="text-slate shrink-0">
+                      {row.calls} calls ({row.success_count} ok / {row.failure_count} err) • {row.avg_duration_ms}ms
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-slate">No model invocations recorded yet.</p>
+            )}
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-surface-muted border border-border space-y-2">
+            <p className="font-bold text-ink flex items-center gap-1.5">
+              <Bot className="w-3.5 h-3.5 text-brand" />
+              Calls by Agent
+            </p>
+            {observability?.calls_by_agent?.length ? (
+              <div className="space-y-1.5">
+                {observability.calls_by_agent.map((row) => (
+                  <div key={row.agent_name} className="flex items-center justify-between gap-2 py-1 border-b border-border-subtle last:border-0">
+                    <span className="font-medium text-ink truncate">{row.agent_name}</span>
+                    <span className="text-slate shrink-0">
+                      {row.calls} calls ({row.success_count} ok) • {row.avg_duration_ms}ms
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-slate">No agent invocations recorded yet.</p>
+            )}
+          </div>
+        </div>
+
+        {observability?.recent_errors && observability.recent_errors.length > 0 && (
+          <div className="p-3.5 rounded-xl bg-warning-bg border border-warning-border text-xs space-y-2">
+            <p className="font-bold text-warning">Recent Model Errors</p>
+            <div className="space-y-1.5">
+              {observability.recent_errors.slice(0, 5).map((err) => (
+                <div key={err.request_id} className="p-2 rounded-lg bg-surface border border-border text-[11px] flex flex-wrap justify-between gap-2">
+                  <span className="font-semibold text-ink">
+                    {err.agent_name} [{err.model_role}] • <code className="font-mono">{err.actual_model_name}</code>
+                  </span>
+                  <span className="text-danger">{err.error_category || 'error'}: {err.error_message || 'Failed'}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </Card>
+
+      {/* 6. System Resources Card */}
       <Card className="space-y-4">
         <CardHeader
           title="System Resources & AI Queue"
@@ -677,7 +1051,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ onSettingsSaved 
         </div>
       </Card>
 
-      {/* 6. Integration Connection Status */}
+      {/* 7. Integration Connection Status */}
       <Card className="space-y-4">
         <CardHeader
           title="Connected Integrations"

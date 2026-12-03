@@ -62,7 +62,12 @@ class EmbeddingService:
         clean = [t.strip() for t in texts if t and t.strip()]
         if not clean:
             return {"ok": True, "embeddings": [], "model": self.adapter.resolve_model("embed")}
-        return self.adapter.embed(clean, role="embed")
+        return self.adapter.embed(
+            clean,
+            role="embedding",
+            agent_name="embedding_service",
+            task_type="product_embedding",
+        )
 
     def get_or_compute_product_embedding(
         self,

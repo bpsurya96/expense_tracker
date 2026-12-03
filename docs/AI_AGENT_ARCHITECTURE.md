@@ -301,19 +301,32 @@ class AgentRegistry:
 
 ---
 
-## 5. Model Abstraction Layer & Role-Based Local AI
+## 5. Model Abstraction Layer, Registry & 5-Role Local AI
 
-The architecture routes every AI call through a unified `ModelAdapter` (`backend/ai/model_adapter.py`) with a single reused `ollama.Client` per host/timeout and a sequential execution queue (`OLLAMA_NUM_PARALLEL=1`, `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_CONTEXT_WINDOW=8192`) sized for 16 GB RAM / RTX 4050:
+The architecture routes every AI call through a unified `ModelAdapter` (`backend/ai/model_adapter.py`) and `ModelRegistry` (`backend/ai/model_registry.py`) with a single reused `ollama.Client` per host/timeout, a central inference queue (`OLLAMA_NUM_PARALLEL=1`, `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_CONTEXT_WINDOW=8192`, `OLLAMA_REQUEST_TIMEOUT=180`), and safe sequential unloading (`keep_alive=0` inside the queue lock when switching models):
 
-- **Chat & Reasoning Role (`OLLAMA_CHAT_MODEL`)**: Defaults to `qwen3.5:4b` (falls back to legacy `OLLAMA_MODEL`). Used for ambiguous SMS categorisation fallback and NL-to-SQL generation.
-- **Vision Role (`OLLAMA_VISION_MODEL`)**: Defaults to `qwen3.5:4b` (falls back to legacy `OLLAMA_MODEL`). Invoked by `ReceiptProcessingAgent` when PaddleOCR output is unavailable, incomplete, complex, or needs visual verification.
-- **Embedding Role (`OLLAMA_EMBED_MODEL`)**: Defaults to `qwen3-embedding:0.6b`. Strictly invokes Ollama's `/api/embed` API (`client.embed`), loaded lazily only when deterministic product matching needs candidate similarity scoring.
+- **Main Chat (`MAIN_CHAT` / `OLLAMA_CHAT_MODEL`)**: Defaults to `qwen2.5:7b`. Used for general expense Q&A, spending summaries, transaction/data-health explanations, and simple SQL generation.
+- **Reasoning (`REASONING` / `OLLAMA_REASONING_MODEL`)**: Defaults to `deepseek-r1:8b`. Used for complex multi-step spending analysis, month-over-month comparisons, anomaly detection, complex SQL generation, and budget rebalancing recommendations. `<think>...</think>` blocks are stripped before returning answers. Never silently falls back to a classifier model.
+- **Fast Classifier (`FAST_CLASSIFIER` / `OLLAMA_FAST_MODEL`)**: Defaults to `qwen3.5:4b`. Used for ambiguous bank SMS categorisation fallback (after deterministic `parse_bank_sms`), merchant classification, and lightweight text-only receipt extraction.
+- **Vision (`VISION` / `OLLAMA_VISION_MODEL`)**: Defaults to `qwen2.5vl:7b`. Invoked by `ReceiptProcessingAgent` for receipt photos/PDF pages when PaddleOCR output is unavailable, incomplete, complex, or needs visual verification.
+- **Embedding (`EMBEDDING` / `OLLAMA_EMBED_MODEL`)**: Defaults to `qwen3-embedding:0.6b`. Strictly invokes Ollama's `/api/embed` API (`client.embed`), loaded lazily only for semantic product matching. Never used for chat completion.
 - **PaddleOCR (`backend/ocr/`)**: Runs in an isolated WSL2 virtual environment (`.venv-ocr`) using CPU inference by default (`PP-OCRv6_small` / PaddleOCR 3.x), feeding `raw_text_hint` and page/bounding-box results into `ReceiptProcessingAgent`. Falls back seamlessly to Vision when unavailable.
 
-### 5.2 Local Inference & Strict Privacy Guarantee
+### 5.1 Agent-to-Model Role Matrix
+| Agent | Deterministic First | Primary AI Role | Reasoning / Secondary Role |
+| --- | --- | --- | --- |
+| **Categorisation Agent** (`agent_categorisation`) | `parse_bank_sms` + `category_rules` | `fast_classifier` (`qwen3.5:4b`) | — |
+| **Receipt Processing Agent** (`agent_receipt_vision`) | PaddleOCR + `_merge_ocr_and_vision` + `reconcile_receipt_financials` | `vision` (`qwen2.5vl:7b`) | `fast_classifier` (`qwen3.5:4b`) for clean text-only OCR |
+| **Financial Insights Agent** (`agent_financial_insights`) | Parameterized SQL fast-paths | `main_chat` (`qwen2.5:7b`) for simple SQL | `reasoning` (`deepseek-r1:8b`) for complex multi-step SQL & synthesis |
+| **Budget Planning Agent** (`agent_budget_planner`) | `BudgetService.get_budget_overview` | Deterministic engine | `reasoning` (`deepseek-r1:8b`) for rebalancing recommendations |
+| **Conversational Finance Agent** (`agent_conversational_assistant`) | Keyword/intent delegation | `main_chat` (`qwen2.5:7b`) for general Q&A | Delegates to Insights / Budget / Data Health agents |
+| **Backup & Data Health Agent** (`agent_data_health`) | `BackupDomainService.get_backup_status` | Deterministic auditor | `main_chat` (`qwen2.5:7b`) for error explanations |
+
+### 5.2 Local Inference, Observability & Strict Privacy Guarantee
 - All inference runs locally via Windows Ollama and WSL2 PaddleOCR.
 - No transaction details, SMS messages, receipt images, or financial numbers are ever transmitted to third-party cloud LLM APIs.
-- If Ollama is offline or a model is not installed, `OllamaHealthService` reports actionable status (`Disconnected`, `Model not installed`, `Error`) with exact `ollama pull` commands while non-AI functionality continues working normally.
+- Every model call is recorded in `ai_model_usage_logs` (agent name, role, actual model, task type, duration, token counts, error category, fallback flag) without storing raw prompts, and `ai_query_logs` records the actual model used for each query.
+- If Ollama is offline or a model is not installed, `OllamaHealthService` reports actionable status (`Disconnected`, `Model not installed`, `Error`) with exact `ollama pull` commands while deterministic/non-AI functionality continues working normally.
 
 ---
 
@@ -321,12 +334,13 @@ The architecture routes every AI call through a unified `ModelAdapter` (`backend
 
 All interactions between agents and application state are governed by the `ToolShield`:
 
-1. **ReadOnlySQLTool Guardrails**:
-   - Only `SELECT` statements are permitted.
-   - Enforces an Abstract Syntax Tree (AST) parser check: any query containing `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `ATTACH`, `PRAGMA`, or `;` is aborted before execution.
-   - Restricts tables strictly to `transactions`, `bill_items`, and `category_rules`.
-   - Automatically injects `LIMIT 100` if not present.
-   - Authorizer callback registered with SQLite connection (`conn.set_authorizer(...)`) to block unauthorized table access at the C engine level.
+1. **ReadOnlySQLTool Guardrails (`backend/ai/tools/readonly_sql_tool.py`)**:
+   - Single authoritative SQL validator shared with `AIQueryService` (no duplicated validation rules).
+   - Only `SELECT` and safe `WITH` (CTE) statements are permitted.
+   - Blocks `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `ATTACH`, `DETACH`, `PRAGMA`, comments (`--`, `/*`), and multi-statement `;` queries before execution.
+   - Restricts tables strictly to the explicit allowlist (`transactions`, `bill_items`, `category_rules`, `products`, `product_aliases`, `receipts`), while supporting valid CTE aliases.
+   - Automatically injects/caps `LIMIT 100`.
+   - Authorizer callback registered on isolated `mode=ro` SQLite connections (`conn.set_authorizer(...)`) with a 5.0-second `set_progress_handler` timeout to enforce read-only execution at the C engine level.
 2. **Audit Logging**:
    - Every agent execution is permanently logged in `ai_extraction_logs` (for ingestion) or `ai_query_logs` (for conversational questions).
    - Records prompt version, latency in milliseconds, token counts, generated SQL, and execution status (`SUCCESS`, `FAILED`, `POLICY_VIOLATION`).

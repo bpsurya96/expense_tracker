@@ -2,7 +2,7 @@
 
 ## Executive Summary
 
-The existing Expense Tracker is a hybrid, automated personal finance platform connecting Android bank SMS ingestion, Google Apps Script webhooks, Telegram interactive cards, local AI receipt processing (Ollama `qwen3.5:4b`), permanent SQLite storage, two-tab Google Sheets operational relay, and a monolithic Streamlit visual dashboard.
+The existing Expense Tracker is a hybrid, automated personal finance platform connecting Android bank SMS ingestion, Google Apps Script webhooks, Telegram interactive cards, local role-based Ollama AI (via `ModelAdapter` and `ModelRegistry`), permanent SQLite storage, two-tab Google Sheets operational relay, and a decoupled FastAPI + React web application.
 
 This document presents a comprehensive, read-only architectural evaluation of the current system, mapping all components, dependencies, data flows, reusable modules, and critical bottlenecks.
 
@@ -29,7 +29,7 @@ flowchart TD
         PCPoll -->|"Lock: 'PROCESSING'"| GSheetInbox
         PCPoll -->|"Download & Resize (1280x1280)"| GDriveInbox
         PCPoll -->|"File Image: Bills/YYYY/MM/Week/"| GDriveBills["Google Drive: Hierarchical Bills"]
-        PCPoll -->|"Inference Request (Ollama)"| OllamaLocal["Ollama Service (localhost:11434)\nModel: qwen3.5:4b"]
+        PCPoll -->|"Inference Request (Ollama)"| OllamaLocal["Ollama Service (localhost:11434)\nRoles: fast_classifier / vision"]
         PCPoll -->|"Check Keywords / VPA"| SQLiteRules["SQLite: category_rules"]
         PCPoll -->|"Write AI Results & Line Items"| SQLiteDB[("SQLite Database\n(data/expense_tracker.db)")]
         PCPoll -->|"Update 'PENDING_APPROVAL'"| GSheetInbox
@@ -129,13 +129,12 @@ The SQLite database (`data/expense_tracker.db`) serves as the permanent local hi
    - Receives Telegram webhook callbacks and handles user photo uploads directly to Google Drive `Inbox`.
    - **Crucial finding:** The Apps Script and Telegram bot are already tested, operational, and reliable. Rewriting them would break mobile SMS ingestion. They must be preserved.
 
-2. **Ollama Local AI Inference**
+2. **Ollama Local AI Inference (Role-Based 5-Model Registry)**
    - Host: `http://localhost:11434`
-   - Model: `qwen3.5:4b` (hardcoded in `config.py`).
-   - Runs locally on GPU (RTX 4050 6GB VRAM).
-   - Downsizes images to 1280x1280 via Pillow before sending to Ollama.
-   - Uses Pydantic schema validation (`format=ExpenseExtraction.model_json_schema()`).
-   - **Limitations:** Single model used for all tasks (vision, categorization, and NL-to-SQL). No fallback if Ollama service is stopped. No streaming output.
+   - Logical roles configured via `backend/ai/model_registry.py` & `ModelAdapter` (`qwen2.5:7b` main chat, `deepseek-r1:8b` reasoning, `qwen3.5:4b` fast classifier, `qwen2.5vl:7b` vision, `qwen3-embedding:0.6b` embedding), with `OLLAMA_MODEL` retained as legacy fallback.
+   - Runs sequentially (`OLLAMA_NUM_PARALLEL=1`, `OLLAMA_MAX_LOADED_MODELS=1`) on RTX 4050 (6 GB VRAM) with safe model unloading (`keep_alive=0`) when switching roles.
+   - Downsizes receipt images to 1280x1280 via Pillow before sending to Vision / PaddleOCR.
+   - Uses strict Pydantic schema validation (`format=schema.model_json_schema()`), DeepSeek thinking-token sanitization, and central observability logging (`ai_model_usage_logs`).
 
 3. **Disaster Recovery & CLI Utilities (`scripts/`)**
    - `scripts/restore_from_backup.py`: Dry-run validation, SQLite DB restoration, Google Sheets repopulation, ZIP receipt unpacking.
@@ -178,10 +177,9 @@ The SQLite database (`data/expense_tracker.db`) serves as the permanent local hi
    - Inability to edit an expense inline or fix a miscategorized transaction from the UI.
    - Custom CSS injected via `st.markdown("<style>...")` frequently breaks or looks inconsistent across screen sizes.
 
-2. **Monolithic AI Implementation**:
-   - Both receipt extraction (vision OCR) and financial queries (NL-to-SQL) share the same model (`qwen3.5:4b`) and execution path.
-   - If a receipt has poor lighting, `qwen3.5:4b` occasionally misses items or hallucinates subtotals.
-   - No multi-agent coordination: the system cannot perform multi-step reasoning (e.g. "Find all grocery expenses from Zepto, check my budget limit, and suggest where I overspent").
+2. **AI Role Specialization (Resolved)**:
+   - Previously, receipt extraction and financial queries shared a single `qwen3.5:4b` model.
+   - Now, tasks route across 5 logical roles (`qwen2.5:7b`, `deepseek-r1:8b`, `qwen3.5:4b`, `qwen2.5vl:7b`, `qwen3-embedding:0.6b`) through `ModelAdapter` with deterministic-first fast-paths.
 
 3. **Absence of a Formal API Layer**:
    - `app.py` directly connects to `data/expense_tracker.db` using `sqlite3.connect()`.

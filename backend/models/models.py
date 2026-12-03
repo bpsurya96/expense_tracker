@@ -322,3 +322,25 @@ class AppSetting(Base):
     key = Column(String, primary_key=True)
     value = Column(String, nullable=False)
     updated_at = Column(String, nullable=False)
+
+
+class AIModelUsageLog(Base):
+    __tablename__ = "ai_model_usage_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    request_id = Column(String, nullable=False, index=True)
+    agent_name = Column(String, nullable=False, index=True)
+    model_role = Column(String, nullable=False, index=True)
+    actual_model_name = Column(String, nullable=False, index=True)
+    configured_model_name = Column(String, nullable=True)
+    task_type = Column(String, nullable=False)
+    requested_at = Column(String, nullable=False)
+    completed_at = Column(String, nullable=False, index=True)
+    duration_ms = Column(Integer, nullable=False)
+    success = Column(Integer, nullable=False)
+    error_category = Column(String, nullable=True)
+    error_message = Column(Text, nullable=True)
+    retry_count = Column(Integer, default=0)
+    input_tokens = Column(Integer, nullable=True)
+    output_tokens = Column(Integer, nullable=True)
+    fallback_used = Column(Integer, default=0)

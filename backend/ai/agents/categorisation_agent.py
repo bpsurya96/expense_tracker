@@ -147,8 +147,10 @@ class CategorisationAgent(BaseAgent):
         res = self.model_adapter.chat_structured(
             messages=[{"role": "user", "content": prompt}],
             schema=CategorisationSchema,
-            role="chat",
+            role="fast_classifier",
             temperature=0.0,
+            agent_name=self.metadata.agent_id,
+            task_type="sms_categorisation",
         )
         if res.get("ok") and res.get("structured") is not None:
             structured = res["structured"]

@@ -38,9 +38,9 @@ class FinancialInsightsAgent(BaseAgent):
         answer = result.get("feedback", {}).get("message") or f"Executed query ({result.get('result_count', 0)} matches)"
         ok = bool(result.get("ok", False))
         error = None if ok else (result.get("error") or answer)
-        model_used = self.model_adapter.resolve_model("chat") if self.model_adapter else settings.OLLAMA_CHAT_MODEL
-        if result.get("safe_sql"):
-            model_used = "readonly_sql"
+        model_used = result.get("model_used") or (
+            self.model_adapter.resolve_model("main_chat") if self.model_adapter else settings.OLLAMA_CHAT_MODEL
+        )
         data = {
             "question": question,
             "answer": answer,
@@ -49,6 +49,8 @@ class FinancialInsightsAgent(BaseAgent):
             "rows": rows,
             "chart_rec": result.get("chart_rec", {}),
             "execution_time_ms": result.get("execution_time_ms", 0),
+            "model_role": result.get("model_role"),
+            "tool_used": "readonly_sql" if result.get("safe_sql") else None,
         }
 
         return build_agent_response(
@@ -64,4 +66,5 @@ class FinancialInsightsAgent(BaseAgent):
             rows=rows,
             chart_rec=result.get("chart_rec", {}),
             execution_time_ms=result.get("execution_time_ms", 0),
+            model_role=result.get("model_role"),
         )
