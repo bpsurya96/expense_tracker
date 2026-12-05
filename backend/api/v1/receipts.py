@@ -37,6 +37,7 @@ class ReceiptItemInput(BaseModel):
     tax: Optional[float] = None
     price: float
     item_type: str = Field(default="PRODUCT")
+    verified_by_user: Optional[bool] = None
     match_confidence: Optional[float] = None
     match_reason: Optional[str] = None
 
@@ -62,7 +63,7 @@ class ReceiptConfirmRequest(BaseModel):
     gstin: Optional[str] = None
     payment_method: Optional[str] = "UPI"
     linked_account_or_card: Optional[str] = None
-    category: str = Field(default="Misc")
+    category: Optional[str] = Field(default=None)
     summary: Optional[str] = None
     subtotal: Optional[float] = None
     total_discount: Optional[float] = None
@@ -88,7 +89,9 @@ class ReceiptConfirmRequest(BaseModel):
 
     @field_validator("category")
     @classmethod
-    def check_category(cls, v: str) -> str:
+    def check_category(cls, v: Optional[str]) -> Optional[str]:
+        if v is None or not v.strip():
+            return None
         return validate_transaction_category_strict(v)
 
 

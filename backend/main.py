@@ -78,7 +78,10 @@ async def enforce_api_auth_when_required(request: Request, call_next):
                     status_code=401,
                     content={"detail": "Authentication required."}
                 )
-    return await call_next(request)
+    response = await call_next(request)
+    if path == "/" or path.endswith(".html"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    return response
 
 # Mount API Routers under /api/v1
 app.include_router(dashboard_router, prefix="/api/v1")

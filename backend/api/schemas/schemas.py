@@ -74,7 +74,7 @@ class ApprovalRequest(BaseModel):
     @field_validator("category")
     @classmethod
     def check_category(cls, v: Optional[str]) -> Optional[str]:
-        if v is None:
+        if v is None or not v.strip():
             return None
         return validate_transaction_category_strict(v)
 

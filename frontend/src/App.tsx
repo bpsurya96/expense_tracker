@@ -149,6 +149,7 @@ const AppContent: React.FC = () => {
             <InboxScreen
               currency={currency}
               categories={categories}
+              microCategories={microCategories}
               onInspectReceipt={handleInspectReceipt}
               onRefreshNeeded={handleRefreshAll}
             />

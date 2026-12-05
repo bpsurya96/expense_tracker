@@ -485,7 +485,12 @@ class ReceiptService:
         if not rec:
             raise ValueError(f"Receipt '{receipt_id}' not found.")
 
-        validated_cat = validate_transaction_category_strict(payload.get("category") or "Misc")
+        raw_cat = payload.get("category")
+        validated_cat: Optional[str] = (
+            validate_transaction_category_strict(raw_cat)
+            if isinstance(raw_cat, str) and raw_cat.strip()
+            else None
+        )
         items_in = payload.get("items") or []
         validated_items: List[Dict[str, Any]] = []
         for itm in items_in:
@@ -496,6 +501,11 @@ class ReceiptService:
                 round(float(itm["original_price"]), 2)
                 if itm.get("original_price") is not None
                 else round(price_val + disc_val, 2)
+            )
+            item_verified = (
+                bool(itm.get("verified_by_user"))
+                if itm.get("verified_by_user") is not None
+                else True
             )
             validated_items.append({
                 "name": str(itm.get("original_description") or itm.get("name") or "Item").strip(),
@@ -513,9 +523,9 @@ class ReceiptService:
                 "tax": float(itm["tax"]) if itm.get("tax") is not None else None,
                 "price": price_val,
                 "item_type": str(itm.get("item_type") or "PRODUCT").upper(),
-                "uncertain": False,
-                "verified_by_user": True,
-                "extraction_source": "user_confirmed",
+                "uncertain": False if item_verified else bool(itm.get("uncertain", False)),
+                "verified_by_user": item_verified,
+                "extraction_source": "user_confirmed" if item_verified else (itm.get("extraction_source") or "ai_receipt"),
                 "match_confidence": itm.get("match_confidence") or 1.0,
                 "match_reason": itm.get("match_reason") or "User confirmed during receipt review",
             })
@@ -539,7 +549,10 @@ class ReceiptService:
             if not txn:
                 raise ValueError(f"Target transaction '{target_txn_id}' not found.")
             txn.merchant = merchant_clean
-            txn.category = validated_cat
+            if validated_cat is not None:
+                txn.category = validated_cat
+            elif not txn.category:
+                txn.category = "Misc"
             txn.bill_amount = float(grand_total) if grand_total is not None else final_payable
             txn.receipt_id = receipt_id
             txn.receipt_number = payload.get("receipt_number") or txn.receipt_number
@@ -567,7 +580,7 @@ class ReceiptService:
                 final_amount=final_payable,
                 merchant=merchant_clean,
                 bill_amount=float(grand_total) if grand_total is not None else final_payable,
-                category=validated_cat,
+                category=validated_cat or "Misc",
                 description=payload.get("summary") or f"Receipt from {merchant_clean}",
                 user_note=payload.get("linked_account_or_card") or "",
                 is_spend=1,
@@ -650,7 +663,7 @@ class ReceiptService:
         rec.gstin = payload.get("gstin")
         rec.payment_method = payload.get("payment_method")
         rec.linked_account_or_card = payload.get("linked_account_or_card")
-        rec.transaction_category = validated_cat
+        rec.transaction_category = validated_cat or txn.category
         rec.subtotal = payload.get("subtotal")
         rec.total_discount = payload.get("total_discount")
         rec.taxable_amount = payload.get("taxable_amount")

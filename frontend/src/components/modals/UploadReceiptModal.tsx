@@ -4,6 +4,7 @@ import {
   Plus,
   Trash2,
   CheckCircle2,
+  Check,
   AlertTriangle,
   Split,
   GitMerge,
@@ -45,6 +46,7 @@ interface ReviewItem {
   price: number;
   item_type: string;
   uncertain: boolean;
+  verified?: boolean;
   user_corrected?: boolean;
   extraction_source?: string;
   match_confidence?: number | null;
@@ -238,7 +240,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
       setGstin(r.gstin || '');
       setPaymentMethod(r.payment_method || 'UPI');
       setLinkedAccount(r.linked_account_or_card || '');
-      setCategory(categories.includes(r.category) ? r.category : 'Misc');
+      setCategory((r.items || []).length > 0 ? '__ignore__' : (categories.includes(r.category) ? r.category : 'Misc'));
 
       setItems(
         (r.items || []).map((itm: any, idx: number) => ({
@@ -259,6 +261,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
           price: Number(itm.price ?? 0),
           item_type: itm.item_type || 'PRODUCT',
           uncertain: Boolean(itm.uncertain),
+          verified: false,
           user_corrected: false,
           extraction_source: itm.extraction_source || 'ai_vision',
           match_confidence: itm.match_confidence ?? null,
@@ -469,7 +472,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
           gstin: gstin.trim() || null,
           payment_method: paymentMethod || 'UPI',
           linked_account_or_card: linkedAccount.trim() || null,
-          category,
+          category: category === '__ignore__' ? null : category,
           summary: summary.trim() || `Receipt from ${merchantName.trim()}`,
           subtotal: numOrNull(subtotal),
           total_discount: Number((itemDiscountsSum + unallocatedReceiptDiscounts).toFixed(2)),
@@ -503,6 +506,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
             tax: i.tax,
             price: i.price,
             item_type: i.item_type,
+            verified_by_user: Boolean(i.verified),
             match_confidence: i.match_confidence ?? null,
             match_reason: i.match_reason ?? null,
           })),
@@ -520,7 +524,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
         // Fallback manual entry path
         const res = await api.ingestReceipt({
           merchant: merchantName.trim(),
-          category,
+          category: category === '__ignore__' ? 'Misc' : category,
           bill_total: grandTotalNum ?? Number(expectedTotal.toFixed(2)),
           receipt_date: invoiceDate || undefined,
           user_note: summary.trim() || undefined,
@@ -800,9 +804,22 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
           <div className="p-4 rounded-2xl border border-border bg-surface space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h4 className="text-xs font-bold uppercase tracking-wider text-slate">
-                B. Purchased Products ({items.length})
+                B. Purchased Products ({items.filter((i) => i.verified).length}/{items.length} approved)
               </h4>
               <div className="flex flex-wrap gap-2">
+                {items.some((i) => !i.verified) && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    icon={<Check className="w-3.5 h-3.5" />}
+                    onClick={() =>
+                      setItems((prev) => prev.map((itm) => ({ ...itm, verified: true, uncertain: false })))
+                    }
+                  >
+                    Approve All Items
+                  </Button>
+                )}
                 {selectedForMerge.length >= 2 && (
                   <Button
                     type="button"
@@ -872,7 +889,9 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                   </div>
                   <div className="col-span-11 sm:col-span-5 space-y-1">
                     <div className="flex items-center gap-1 flex-wrap">
-                      {itm.user_corrected ? (
+                      {itm.verified ? (
+                        <Badge tone="success">Item Approved</Badge>
+                      ) : itm.user_corrected ? (
                         <Badge tone="teal">User Corrected</Badge>
                       ) : itm.uncertain ? (
                         <Badge tone="warning">Uncertain</Badge>
@@ -1045,6 +1064,26 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                     </label>
                   </div>
                   <div className="col-span-12 sm:col-span-1 flex justify-end gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setItems((prev) =>
+                          prev.map((x) =>
+                            x.temp_id === itm.temp_id
+                              ? { ...x, verified: !x.verified, uncertain: false }
+                              : x
+                          )
+                        )
+                      }
+                      title={itm.verified ? 'Item approved (click to unapprove)' : 'Approve item'}
+                      className={`p-1 rounded-lg transition-colors ${
+                        itm.verified
+                          ? 'text-success bg-success/10'
+                          : 'text-slate hover:text-brand hover:bg-brand-subtle'
+                      }`}
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => handleSplitItem(itm.temp_id)}
@@ -1257,7 +1296,14 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
 
             <div className="p-4 rounded-2xl border border-border bg-surface space-y-3 text-xs">
               <h4 className="font-bold uppercase tracking-wider text-slate">E. Transaction Classification</h4>
-              <Select label="Transaction Category" value={category} onChange={(e) => setCategory(e.target.value)}>
+              <Select
+                label={items.length > 0 ? 'Overall Bill Category (Optional — using item categories)' : 'Transaction Category'}
+                value={category}
+                onChange={(e) => setCategory(e.target.value)}
+              >
+                {items.length > 0 && (
+                  <option value="__ignore__">Ignore (use item micro-categories)</option>
+                )}
                 {categories.map((c) => (
                   <option key={c} value={c}>
                     {c}

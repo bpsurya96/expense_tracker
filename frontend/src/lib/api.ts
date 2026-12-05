@@ -143,6 +143,18 @@ export const api = {
       body: JSON.stringify(data || {}),
     }),
 
+  approveAllBillItems: (txnId: string) =>
+    fetchJson<{ ok: boolean; txn_id: string; approved_items_count: number }>(
+      `${API_BASE}/inbox/${encodeURIComponent(txnId)}/items/approve-all`,
+      { method: 'POST' }
+    ),
+
+  parseNoteItems: (txnId: string) =>
+    fetchJson<{ ok: boolean; txn_id: string; created_count: number; already_had_items: boolean }>(
+      `${API_BASE}/inbox/${encodeURIComponent(txnId)}/items/parse-note`,
+      { method: 'POST' }
+    ),
+
   rejectTransaction: (txnId: string, reason?: string) =>
     fetchJson<{ ok: boolean; transaction: any }>(`${API_BASE}/inbox/${encodeURIComponent(txnId)}/reject`, {
       method: 'POST',

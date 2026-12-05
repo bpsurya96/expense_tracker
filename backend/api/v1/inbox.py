@@ -39,6 +39,30 @@ def approve_transaction(
         raise HTTPException(status_code=404, detail="Transaction not found")
     return {"ok": True, "transaction": result}
 
+@router.post("/{txn_id}/items/approve-all")
+def approve_all_bill_items(
+    txn_id: str,
+    db: Session = Depends(get_db)
+):
+    service = ApprovalService(db)
+    result = service.approve_all_items(txn_id=txn_id)
+    if not result:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    return result
+
+
+@router.post("/{txn_id}/items/parse-note")
+def parse_inbox_note_items(
+    txn_id: str,
+    db: Session = Depends(get_db)
+):
+    service = ApprovalService(db)
+    result = service.parse_note_items(txn_id=txn_id)
+    if not result:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    return result
+
+
 @router.post("/{txn_id}/reject")
 def reject_transaction(
     txn_id: str,

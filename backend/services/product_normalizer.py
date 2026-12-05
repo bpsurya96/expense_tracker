@@ -5,7 +5,7 @@ strictly preserving meaningful distinctions (variants) and audit trails.
 """
 
 import re
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 
 from backend.core.categories import resolve_ai_micro_category
 
@@ -297,6 +297,22 @@ _PRODUCT_MICRO_CATEGORY_HINTS = {
     "tomato": "Fruits & Veg",
     "onion": "Fruits & Veg",
     "potato": "Fruits & Veg",
+    "brinjal": "Fruits & Veg",
+    "eggplant": "Fruits & Veg",
+    "cauliflower": "Fruits & Veg",
+    "radish": "Fruits & Veg",
+    "bottle gourd": "Fruits & Veg",
+    "bottle guard": "Fruits & Veg",
+    "gourd": "Fruits & Veg",
+    "okra": "Fruits & Veg",
+    "bhindi": "Fruits & Veg",
+    "cabbage": "Fruits & Veg",
+    "peas": "Fruits & Veg",
+    "beans": "Fruits & Veg",
+    "beetroot": "Fruits & Veg",
+    "pumpkin": "Fruits & Veg",
+    "palak": "Fruits & Veg",
+    "drumstick": "Fruits & Veg",
     "apple": "Fruits & Veg",
     "banana": "Fruits & Veg",
     "orange": "Fruits & Veg",
@@ -309,6 +325,7 @@ _PRODUCT_MICRO_CATEGORY_HINTS = {
     "lemon": "Fruits & Veg",
     "garlic": "Fruits & Veg",
     "ginger": "Fruits & Veg",
+    "batter": "Pantry",
     "potato chips": "Snacks",
     "chips": "Snacks",
     "biscuits": "Snacks",
@@ -582,8 +599,14 @@ def normalize_product_item(
         else:
             mapped_tokens.append(tok)
 
-    # Remove generic noise words ONLY (never remove variant tokens)
-    filtered_tokens = [t for t in mapped_tokens if t not in _NOISE_WORDS]
+    # Remove generic noise words ONLY (never remove variant tokens or vegetable compound 'bottle gourd')
+    filtered_tokens = []
+    for idx_t, t in enumerate(mapped_tokens):
+        next_t = mapped_tokens[idx_t + 1] if idx_t + 1 < len(mapped_tokens) else ""
+        if t == "bottle" and next_t in ("gourd", "guard"):
+            filtered_tokens.append(t)
+        elif t not in _NOISE_WORDS:
+            filtered_tokens.append(t)
     if not filtered_tokens:
         filtered_tokens = mapped_tokens or original.lower().split()
 
@@ -645,3 +668,75 @@ def normalize_product_item(
         "line_price": round(float(line_price), 2),
         "item_type": item_type,
     }
+
+
+_NOTE_PRICE_SUFFIX_RE = re.compile(
+    r"(?:\s*(?:[-–—:@=]|₹|rs\.?|inr)\s*|\s+(?:₹|rs\.?|inr)\s*)(\d+(?:\.\d+)?)\s*$",
+    re.IGNORECASE,
+)
+_NON_ITEM_NOTE_RE = re.compile(
+    r"^(?:ignore|skip|self\s*transfer|transfer|upi\s*transfer|cc\s*bill|credit\s*card\s*bill|refund|na|n/a|none)$",
+    re.IGNORECASE,
+)
+
+
+def parse_items_from_user_note(user_note: Optional[str], total_amount: float = 0.0) -> List[Dict[str, Any]]:
+    """
+    Parse item entries from a user-provided note (newline, semicolon, bullet, or comma list)
+    into line-item payloads compatible with ProductService.save_transaction_items.
+    """
+    raw = str(user_note or "").strip()
+    if not raw or _NON_ITEM_NOTE_RE.match(raw):
+        return []
+
+    # Split on newlines/semicolons first; split on commas when commas aren't thousands separators
+    chunks: List[str] = []
+    for line in re.split(r"[\r\n;]+", raw):
+        for sub in re.split(r",\s*(?=\D)", line):
+            cleaned = re.sub(r"^\s*(?:\d+[\.\)]\s*|[-*•]+\s*)", "", sub).strip()
+            if not cleaned or _NON_ITEM_NOTE_RE.match(cleaned):
+                continue
+            # Skip pure URLs
+            if re.match(r"^https?://", cleaned, re.IGNORECASE):
+                continue
+            chunks.append(cleaned)
+
+    if not chunks:
+        return []
+
+    parsed: List[Dict[str, Any]] = []
+    for entry in chunks:
+        explicit_price: Optional[float] = None
+        m_price = _NOTE_PRICE_SUFFIX_RE.search(entry)
+        item_text = entry
+        if m_price:
+            explicit_price = float(m_price.group(1))
+            item_text = entry[: m_price.start()].strip() or entry
+
+        norm = normalize_product_item(
+            raw_description=item_text,
+            line_price=explicit_price if explicit_price is not None else 0.0,
+        )
+        parsed.append(
+            {
+                "name": item_text,
+                "original_description": item_text,
+                "normalized_name": norm["normalized_name"],
+                "category": norm["micro_category"],
+                "micro_category": norm["micro_category"],
+                "qty": norm["quantity"],
+                "unit": norm["unit"],
+                "price": explicit_price,
+                "extraction_source": "user_note",
+                "verified_by_user": False,
+            }
+        )
+
+    if len(parsed) == 1 and parsed[0]["price"] is None:
+        parsed[0]["price"] = round(float(total_amount or 0.0), 2)
+    else:
+        for row in parsed:
+            if row["price"] is None:
+                row["price"] = 0.0
+
+    return parsed

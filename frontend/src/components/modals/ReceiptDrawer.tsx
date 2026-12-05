@@ -147,6 +147,36 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
     }
   };
 
+  const handleQuickApproveItem = async (item: LineItem) => {
+    if (!item.item_id) return;
+    try {
+      setSaving(true);
+      await api.updateReceiptItem(item.item_id, {
+        verified_by_user: true,
+        save_alias: true,
+      });
+      showToast(`Approved "${item.normalized_name || item.item_name || item.name}".`, 'success');
+      await refreshDetail();
+    } catch (err) {
+      showToast(friendlyErrorMessage(err, 'Failed to approve item.'), 'danger');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleApproveAllDrawerItems = async () => {
+    try {
+      setSaving(true);
+      await api.approveAllBillItems(transaction.txn_id);
+      showToast('All line items approved.', 'success');
+      await refreshDetail();
+    } catch (err) {
+      showToast(friendlyErrorMessage(err, 'Failed to approve all items.'), 'danger');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleDeleteItem = async (itemId: string) => {
     try {
       setSaving(true);
@@ -417,14 +447,27 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
                   <h4 className="font-bold text-sm text-ink">Receipt Line Items</h4>
                   <Badge tone="neutral">{transaction.line_items.length}</Badge>
                 </div>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  icon={<Plus className="w-3.5 h-3.5" />}
-                  onClick={() => setAddingItem((v) => !v)}
-                >
-                  Add Item
-                </Button>
+                <div className="flex items-center gap-1.5">
+                  {transaction.line_items.some((li) => li.item_id && !li.verified_by_user) && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={saving}
+                      icon={<CheckCircle2 className="w-3.5 h-3.5" />}
+                      onClick={handleApproveAllDrawerItems}
+                    >
+                      Approve All
+                    </Button>
+                  )}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    icon={<Plus className="w-3.5 h-3.5" />}
+                    onClick={() => setAddingItem((v) => !v)}
+                  >
+                    Add Item
+                  </Button>
+                </div>
               </div>
 
               {addingItem && (
@@ -631,6 +674,18 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
                           </span>
                           {item.item_id && (
                             <>
+                              {!item.verified_by_user && (
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={() => handleQuickApproveItem(item)}
+                                  title="Approve item"
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-brand-subtle text-brand hover:bg-brand hover:text-white text-[11px] font-semibold transition-colors"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  <span>Approve</span>
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => startEditItem(item)}

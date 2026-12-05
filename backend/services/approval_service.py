@@ -62,8 +62,13 @@ class ApprovalService:
                         "quantity": itm.quantity,
                         "unit": itm.unit,
                         "unit_price": itm.unit_price,
+                        "line_price": itm.line_price,
                         "price": itm.line_price,
+                        "item_discount": itm.item_discount or 0.0,
+                        "pack_size": itm.pack_size,
                         "item_type": itm.item_type or "PRODUCT",
+                        "extraction_source": itm.extraction_source,
+                        "uncertain_flag": bool(itm.uncertain_flag),
                         "verified_by_user": bool(itm.verified_by_user),
                     }
                     for itm in line_items
@@ -142,6 +147,64 @@ class ApprovalService:
             "approved_at": txn.approved_at,
             "sync_status": sync_result["status"],
             "sync_error": sync_result.get("error"),
+        }
+
+    def approve_all_items(self, txn_id: str) -> Optional[Dict[str, Any]]:
+        """Mark all line items for a pending/active bill as individually verified by the user."""
+        txn = self.txn_repo.get_by_txn_id(txn_id)
+        if not txn:
+            return None
+        now_iso = datetime.now(timezone.utc).isoformat()
+        items = self.item_repo.get_by_txn_id(txn_id)
+        for itm in items:
+            itm.verified_by_user = 1
+            itm.updated_at = now_iso
+        self.db.commit()
+        return {
+            "ok": True,
+            "txn_id": txn_id,
+            "approved_items_count": len(items),
+        }
+
+    def parse_note_items(self, txn_id: str) -> Optional[Dict[str, Any]]:
+        """Parse itemized lines from a transaction's user_note into BillItem rows if none exist yet."""
+        txn = self.txn_repo.get_by_txn_id(txn_id)
+        if not txn:
+            return None
+        existing = self.item_repo.get_by_txn_id(txn_id)
+        if existing:
+            return {
+                "ok": True,
+                "txn_id": txn_id,
+                "created_count": 0,
+                "already_had_items": True,
+            }
+        from backend.services.product_normalizer import parse_items_from_user_note
+        from backend.services.product_service import ProductService
+
+        parsed = parse_items_from_user_note(
+            txn.user_note,
+            total_amount=float(txn.sms_amount or txn.final_amount or 0.0),
+        )
+        if not parsed:
+            return {
+                "ok": True,
+                "txn_id": txn_id,
+                "created_count": 0,
+                "already_had_items": False,
+            }
+        prod_svc = ProductService(self.db)
+        res = prod_svc.save_transaction_items(
+            txn_id=txn_id,
+            raw_items=parsed,
+            bill_link=txn.bill_link or "",
+            replace_existing=False,
+        )
+        return {
+            "ok": True,
+            "txn_id": txn_id,
+            "created_count": len(res.get("items", [])),
+            "already_had_items": False,
         }
 
     def reject_transaction(self, txn_id: str, reason: Optional[str] = None) -> Optional[Dict[str, Any]]:
