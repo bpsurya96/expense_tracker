@@ -344,6 +344,12 @@ class SyncWorker:
                         summary = data.get("summary") or user_note or raw_sms[:100]
                         is_spend = bool(data.get("is_spend", True))
                         line_items = data.get("items") or []
+                        if not bill_file_id and not line_items and user_note:
+                            from backend.services.product_normalizer import parse_items_from_user_note
+                            line_items = parse_items_from_user_note(
+                                user_note,
+                                total_amount=float(sms_amount or 0.0),
+                            )
                         fees_total = data.get("fees_total")
                         tax_total = data.get("tax_total")
                         discount_total = data.get("discount_total")

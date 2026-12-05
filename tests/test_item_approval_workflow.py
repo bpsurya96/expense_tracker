@@ -253,7 +253,6 @@ class TestItemLevelAndBillApproval(unittest.TestCase):
                 payment_mode="Card",
                 is_spend=1,
                 status="PENDING_APPROVAL",
-                approval_status="PENDING_APPROVAL",
                 parse_check="OK (From Note)",
             )
             db.add(txn)

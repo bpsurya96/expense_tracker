@@ -20,7 +20,6 @@ from backend.core.categories import (
     is_non_spend_category_marker,
 )
 from backend.services.sms_parser import parse_bank_sms
-from backend.services.product_normalizer import parse_items_from_user_note
 from analytics.merchant_normalizer import clean_merchant_name
 
 
@@ -185,7 +184,7 @@ class CategorisationAgent(BaseAgent):
                 category=resolved_category,
                 summary=structured.summary or normalized_in.user_note or "Bank expense",
                 is_spend=is_spend_val,
-                items=parse_items_from_user_note(normalized_in.user_note, normalized_in.sms_amount),
+                items=[],
             ).model_dump()
             data["sms_metadata"] = sms_meta
             return build_agent_response(
@@ -209,7 +208,7 @@ class CategorisationAgent(BaseAgent):
                 category=parsed_sms["category_hint"],
                 summary=normalized_in.user_note or f"{det_merchant} ({parsed_sms['transaction_type']})",
                 is_spend=parsed_sms["is_spend"],
-                items=parse_items_from_user_note(normalized_in.user_note, normalized_in.sms_amount),
+                items=[],
             ).model_dump()
             data["sms_metadata"] = sms_meta
             return build_agent_response(
