@@ -32,7 +32,7 @@ from database.connection import get_db_connection, init_db
 from database.repositories.transaction_repository import TransactionRepository as LegacyTxnRepo
 from backend.core.database import Base, engine, SessionLocal
 from backend.core.config import settings
-from backend.models.models import Transaction, BillItem, Budget, AppSetting, SyncLog
+from backend.models.models import Transaction, BillItem, MonthlyBudget, AppSetting, SyncLog
 from backend.ai.supervisor import AgentSupervisor
 from backend.ai.agents.categorisation_agent import CategorisationSchema
 from backend.ai.agents.receipt_agent import ReceiptSchema, ParsedItem

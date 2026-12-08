@@ -142,7 +142,7 @@ Before invoking an LLM, the Supervisor checks if the query can be resolved deter
 
 ### Agent 1: Expense Categorisation Agent
 - **Identifier**: `agent_categorisation`
-- **Purpose**: Normalizes payee/merchant names, classifies transactions into standardized categories, suggests micro-categories, and detects duplicate expenses.
+- **Purpose**: Normalizes payee/merchant names, classifies transactions strictly into active user-managed categories, and detects duplicate expenses.
 - **Recommended Model**: Fast, lightweight 3B parameter model (e.g. `qwen2.5:3b`, `llama3.2:3b`).
 - **Input Schema**:
   ```python

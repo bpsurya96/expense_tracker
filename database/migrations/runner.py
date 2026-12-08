@@ -640,10 +640,13 @@ def migration_009_unified_categories_and_overall_budget(conn: sqlite3.Connection
     if _table_exists("bill_items"):
         bi_cols = _table_cols("bill_items")
         has_bi_micro = "micro_category" in bi_cols
+        item_type_expr = "item_type" if "item_type" in bi_cols else "'PRODUCT'"
+        verified_expr = "verified_by_user" if "verified_by_user" in bi_cols else "0"
+        uncertain_expr = "uncertain_flag" if "uncertain_flag" in bi_cols else "0"
         select_sql = (
             "SELECT item_id, txn_id, category, "
             + ("micro_category" if has_bi_micro else "NULL")
-            + ", item_type, verified_by_user, uncertain_flag FROM bill_items;"
+            + f", {item_type_expr}, {verified_expr}, {uncertain_expr} FROM bill_items;"
         )
         for item_id, txn_id, cur_cat, micro_cat, item_type, verified, uncertain in cur.execute(select_sql).fetchall():
             cur_norm = normalize_category_name(cur_cat)
@@ -663,10 +666,16 @@ def migration_009_unified_categories_and_overall_budget(conn: sqlite3.Connection
                 cid, cname = norm_to_cat["misc"]
                 new_uncertain = int(uncertain or 0)
 
-            cur.execute(
-                "UPDATE bill_items SET category = ?, category_id = ?, uncertain_flag = ? WHERE item_id = ?;",
-                (cname, cid, new_uncertain, item_id),
-            )
+            if "uncertain_flag" in bi_cols:
+                cur.execute(
+                    "UPDATE bill_items SET category = ?, category_id = ?, uncertain_flag = ? WHERE item_id = ?;",
+                    (cname, cid, new_uncertain, item_id),
+                )
+            else:
+                cur.execute(
+                    "UPDATE bill_items SET category = ?, category_id = ? WHERE item_id = ?;",
+                    (cname, cid, item_id),
+                )
 
     # 5. Migrate products and product_aliases micro_category -> category + category_id
     if _table_exists("products"):

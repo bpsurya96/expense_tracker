@@ -174,11 +174,15 @@ def upsert_category_rule_endpoint(payload: CategoryRuleRequest, db: Session = De
     kw = payload.keyword_or_vpa.strip().lower()
     if not kw:
         raise HTTPException(status_code=400, detail="keyword_or_vpa cannot be empty")
-    crec = resolve_category_record(payload.default_category, db_or_conn=db)
+    try:
+        validated_cat = validate_category_strict(payload.default_category, db_or_conn=db)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    crec = resolve_category_record(validated_cat, db_or_conn=db)
     cat_id = crec["category_id"] if crec else "cat_misc"
     existing = db.query(CategoryRule).filter(CategoryRule.keyword_or_vpa == kw).first()
     if existing:
-        existing.default_category = payload.default_category
+        existing.default_category = validated_cat
         existing.category_id = cat_id
         existing.auto_ignore = 1 if payload.auto_ignore else 0
         existing.enabled = 1 if payload.enabled else 0
@@ -189,7 +193,7 @@ def upsert_category_rule_endpoint(payload: CategoryRuleRequest, db: Session = De
     else:
         rule = CategoryRule(
             keyword_or_vpa=kw,
-            default_category=payload.default_category,
+            default_category=validated_cat,
             category_id=cat_id,
             auto_ignore=1 if payload.auto_ignore else 0,
             enabled=1 if payload.enabled else 0,

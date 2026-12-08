@@ -44,6 +44,7 @@ SYSTEM_CATEGORY_SPECS: Tuple[Tuple[str, str], ...] = (
 
 _NON_SPEND_MARKERS = frozenset({
     "ignore", "ignored", "non-spend", "non spend", "non_spend",
+    "not a spend", "not a spend / transfer",
     "transfer", "self transfer", "self-transfer", "internal transfer",
     "own account transfer", "cc payment", "cc bill payment",
     "credit card payment", "credit card bill payment", "bill payment",

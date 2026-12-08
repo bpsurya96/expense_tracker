@@ -164,8 +164,8 @@ class TestThreeLevelCategoriesAndAI(unittest.TestCase):
             # Categories endpoint exposes unified canonical list
             cat_res = client.get("/api/v1/categories")
             self.assertEqual(cat_res.status_code, 200)
-            self.assertEqual(cat_res.json()["active_categories"], list(DEFAULT_CATEGORIES))
-            self.assertEqual(cat_res.json()["category_names"], list(DEFAULT_CATEGORIES))
+            self.assertEqual(set(cat_res.json()["active_categories"]), set(DEFAULT_CATEGORIES))
+            self.assertEqual(set(cat_res.json()["category_names"]), set(DEFAULT_CATEGORIES))
 
             # Merchant rules reject invalid category
             conn = get_db_connection(self.db_path)

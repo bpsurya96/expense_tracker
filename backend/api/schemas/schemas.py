@@ -7,7 +7,7 @@ from typing import Optional
 from urllib.parse import urlparse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from backend.core.categories import validate_category_strict
+from backend.core.categories import clean_category_display_name
 
 
 def _validate_safe_http_url(v: Optional[str]) -> Optional[str]:
@@ -35,7 +35,10 @@ class TransactionCreate(BaseModel):
     @field_validator("category")
     @classmethod
     def check_category(cls, v: str) -> str:
-        return validate_category_strict(v)
+        cleaned = clean_category_display_name(v)
+        if not cleaned:
+            raise ValueError("category cannot be empty")
+        return cleaned
 
     @field_validator("bill_link")
     @classmethod
@@ -57,7 +60,10 @@ class TransactionUpdate(BaseModel):
     def check_category(cls, v: Optional[str]) -> Optional[str]:
         if v is None:
             return None
-        return validate_category_strict(v)
+        cleaned = clean_category_display_name(v)
+        if not cleaned:
+            raise ValueError("category cannot be empty")
+        return cleaned
 
     @field_validator("bill_link")
     @classmethod
@@ -76,7 +82,7 @@ class ApprovalRequest(BaseModel):
     def check_category(cls, v: Optional[str]) -> Optional[str]:
         if v is None or not v.strip():
             return None
-        return validate_category_strict(v)
+        return clean_category_display_name(v)
 
 
 class RejectRequest(BaseModel):
@@ -128,7 +134,10 @@ class CategoryRuleRequest(BaseModel):
     @field_validator("default_category")
     @classmethod
     def check_category(cls, v: str) -> str:
-        return validate_category_strict(v)
+        cleaned = clean_category_display_name(v)
+        if not cleaned:
+            raise ValueError("default_category cannot be empty")
+        return cleaned
 
 
 class SettingUpdateRequest(BaseModel):

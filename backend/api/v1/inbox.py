@@ -28,13 +28,16 @@ def approve_transaction(
     db: Session = Depends(get_db)
 ):
     service = ApprovalService(db)
-    result = service.approve_transaction(
-        txn_id=txn_id,
-        category=payload.category,
-        merchant=payload.merchant,
-        final_amount=payload.final_amount,
-        description=payload.description
-    )
+    try:
+        result = service.approve_transaction(
+            txn_id=txn_id,
+            category=payload.category,
+            merchant=payload.merchant,
+            final_amount=payload.final_amount,
+            description=payload.description
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     if not result:
         raise HTTPException(status_code=404, detail="Transaction not found")
     return {"ok": True, "transaction": result}

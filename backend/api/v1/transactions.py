@@ -82,12 +82,18 @@ def get_transaction(txn_id: str, db: Session = Depends(get_db)):
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_transaction(payload: TransactionCreate, db: Session = Depends(get_db)):
     service = TransactionService(db)
-    return service.create_manual_transaction(payload.model_dump())
+    try:
+        return service.create_manual_transaction(payload.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
 @router.put("/{txn_id}")
 def update_transaction(txn_id: str, payload: TransactionUpdate, db: Session = Depends(get_db)):
     service = TransactionService(db)
-    updated = service.update_transaction(txn_id, payload.model_dump(exclude_unset=True))
+    try:
+        updated = service.update_transaction(txn_id, payload.model_dump(exclude_unset=True))
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     if not updated:
         raise HTTPException(status_code=404, detail="Transaction not found")
     return updated

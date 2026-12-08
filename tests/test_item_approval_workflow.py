@@ -1,5 +1,5 @@
 """
-Tests for per-item approval, micro-category correction, and optional/ignored
+Tests for per-item approval, item category correction, and optional/ignored
 overall bill category during Inbox and Receipt approval workflows.
 """
 
