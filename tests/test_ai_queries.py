@@ -11,8 +11,11 @@ from pathlib import Path
 repo_root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(repo_root))
 
+from unittest.mock import MagicMock
+
 from database.connection import get_db_connection, init_db
 from database.repositories.transaction_repository import TransactionRepository
+from database.repositories.bill_item_repository import BillItemRepository
 from services.ai_query_service import AIQueryService
 
 class TestAIQueryService(unittest.TestCase):
@@ -100,6 +103,90 @@ class TestAIQueryService(unittest.TestCase):
         # Ollama or fallback might generate a safe query or dangerous query; test validator rejection
         is_v, _, _ = self.service.validate_sql("DROP TABLE transactions")
         self.assertFalse(is_v)
+
+    def test_top_category_and_product_fastpath_and_sql_repair(self):
+        # Seed products + bill_items for tx_q2
+        self.conn.execute(
+            "INSERT INTO products (product_id, canonical_name, variant, brand, category, category_id, default_unit, created_at, updated_at) "
+            "VALUES ('prod_milk', 'Toned Milk', 'Toned', 'Amul', 'Groceries', 'cat_groceries', 'L', '2026-11-21T10:00:00Z', '2026-11-21T10:00:00Z')"
+        )
+        BillItemRepository(self.conn).insert_batch([
+            {
+                "item_id": "item_q2_1",
+                "txn_id": "tx_q2",
+                "item_name": "Amul Taaza Milk",
+                "original_description": "Amul Taaza Milk",
+                "normalized_name": "Toned Milk",
+                "product_id": "prod_milk",
+                "category": "Groceries",
+                "quantity": 2.0,
+                "unit": "L",
+                "line_price": 600.0,
+                "item_type": "PRODUCT",
+            }
+        ])
+        self.conn.commit()
+
+        res = self.service.execute_natural_language_query("Which category i sped more and which product")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["status"], "SUCCESS")
+        rows = res["df"].to_dict(orient="records")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["metric"], "Top Category")
+        self.assertEqual(rows[0]["name"], "Groceries")
+        self.assertEqual(rows[0]["total_spent"], 800.0)
+        self.assertEqual(rows[1]["metric"], "Top Product")
+        self.assertEqual(rows[1]["name"], "Toned Milk")
+        self.assertEqual(rows[1]["total_spent"], 600.0)
+
+        res_top5 = self.service.execute_natural_language_query("Sort the top 5 product/iterms i spent most")
+        self.assertTrue(res_top5["ok"])
+        self.assertIn("LIMIT 5", res_top5["safe_sql"])
+        self.assertIn("bi.line_price", res_top5["safe_sql"])
+        self.assertNotIn("BETWEEN", res_top5["safe_sql"])
+        self.assertEqual(res_top5["df"].iloc[0]["product_name"], "Toned Milk")
+        self.assertEqual(res_top5["df"].iloc[0]["total_spent"], 600.0)
+
+        from services.ai_query_service import build_schema_context
+        ctx_no_time = build_schema_context(None)
+        self.assertNotIn("Current Week", ctx_no_time)
+        self.assertNotIn("BETWEEN", ctx_no_time)
+
+        # Verify SQL self-repair when AI returns invalid column `p.normalized_name`
+        mock_adapter = MagicMock()
+        mock_adapter.resolve_model.return_value = "qwen2.5:7b"
+        mock_adapter.chat_completion.side_effect = [
+            {
+                "ok": True,
+                "model": "qwen2.5:7b",
+                "role": "main_chat",
+                "content": (
+                    "SELECT p.normalized_name, SUM(bi.line_price) AS spent "
+                    "FROM bill_items bi JOIN products p ON bi.product_id = p.product_id "
+                    "GROUP BY p.normalized_name LIMIT 10"
+                ),
+            },
+            {
+                "ok": True,
+                "model": "qwen2.5:7b",
+                "role": "main_chat",
+                "content": (
+                    "SELECT p.canonical_name, SUM(bi.line_price) AS spent "
+                    "FROM bill_items bi JOIN transactions t ON bi.txn_id = t.txn_id "
+                    "JOIN products p ON bi.product_id = p.product_id "
+                    "WHERE t.status = 'APPROVED' AND t.is_spend = 1 "
+                    "GROUP BY p.canonical_name LIMIT 10"
+                ),
+            },
+        ]
+        svc2 = AIQueryService(self.db_path, model_adapter=mock_adapter)
+        try:
+            rep = svc2.execute_natural_language_query("Show product totals using master")
+            self.assertTrue(rep["ok"])
+            self.assertEqual(rep["df"].iloc[0]["canonical_name"], "Toned Milk")
+            self.assertEqual(rep["df"].iloc[0]["spent"], 600.0)
+        finally:
+            svc2.close()
 
 if __name__ == "__main__":
     unittest.main()

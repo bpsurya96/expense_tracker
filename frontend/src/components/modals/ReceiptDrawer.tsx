@@ -507,7 +507,7 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
                     />
                     <input
                       type="number"
-                      step="0.01"
+                      step="any"
                       placeholder="Qty"
                       value={newItem.qty}
                       onChange={(e) => setNewItem({ ...newItem, qty: e.target.value })}
@@ -581,7 +581,7 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
                             />
                             <input
                               type="number"
-                              step="0.01"
+                              step="any"
                               value={editDraft.quantity}
                               onChange={(e) => setEditDraft({ ...editDraft, quantity: e.target.value })}
                               placeholder="Qty"

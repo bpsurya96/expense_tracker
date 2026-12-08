@@ -487,6 +487,122 @@ class TestReceiptPipelineAndSettingsAPI(unittest.TestCase):
         self.assertTrue(veg_rec["reconciliation_ok"])
         self.assertEqual(veg_rec["item_math_warnings"], [])
 
+    def test_04_rate_before_qty_rounding_and_orientation_recovery(self):
+        # 1. POS bill with Price before Qty, explicit kg unit, Tax%, and Rounding -0.05
+        pos_ocr = (
+            "Dry Fruit House.\n"
+            "Bi11 No.: 0R27-106692-17807\n"
+            "Bill Time: 08-12-2026 10:17:38\n"
+            "# Item  Price  Qty Tax%  Amount\n"
+            "1. Pumpkin  Seed  1070.00 0.105 kg  5  112.35\n"
+            "2.Flax Seed  380.00 0.115 kg 5  112.35  43.70\n"
+            "Rounding  -0.05\n"
+            "Total Amount  156.00\n"
+        )
+        pos_schema = ReceiptSchema(
+            merchant="Dry Fruit House",
+            bill_total=156.0,
+            category="Misc",
+            items=[
+                ParsedItem(name="Pumpkin Seed", category="Groceries", qty=1.0, unit="pcs", unit_price=1070.0, tax=112.35, price=1070.0),
+                ParsedItem(name="Flax Seed", category="Misc", qty=1.0, unit="pcs", unit_price=380.0, tax=43.70, price=380.0),
+            ],
+            discounts=[ParsedDiscount(type="invoice", label="Discount", amount=0.05)],
+            discount_total=0.05,
+        )
+        _merge_ocr_and_vision(pos_schema, pos_ocr)
+        self.assertEqual(pos_schema.receipt_number, "0R27-106692-17807")
+        self.assertEqual(pos_schema.invoice_date, "2026-12-08")
+        self.assertEqual(pos_schema.round_off, -0.05)
+        self.assertEqual(pos_schema.discounts, [])
+        self.assertIsNone(pos_schema.discount_total)
+
+        self.assertEqual(pos_schema.items[0].qty, 0.105)
+        self.assertEqual(pos_schema.items[0].unit, "kg")
+        self.assertEqual(pos_schema.items[0].unit_price, 1070.0)
+        self.assertEqual(pos_schema.items[0].price, 112.35)
+        self.assertIsNone(pos_schema.items[0].tax)
+
+        self.assertEqual(pos_schema.items[1].qty, 0.115)
+        self.assertEqual(pos_schema.items[1].unit, "kg")
+        self.assertEqual(pos_schema.items[1].unit_price, 380.0)
+        self.assertEqual(pos_schema.items[1].price, 43.7)
+        self.assertIsNone(pos_schema.items[1].tax)
+
+        norm_flax = normalize_product_item(
+            raw_description="Flax Seed Plain",
+            ai_category="Misc",
+            quantity=0.115,
+            unit="kg",
+            unit_price=380.0,
+            line_price=43.7,
+        )
+        self.assertEqual(norm_flax["category"], "Groceries")
+
+        pos_rec = reconcile_receipt_financials({
+            "bill_total": 156.0,
+            "cgst": 3.72,
+            "sgst": 3.72,
+            "round_off": -0.05,
+            "items": [
+                {"name": "Pumpkin Seed", "qty": 0.105, "unit": "kg", "unit_price": 1070.0, "price": 112.35},
+                {"name": "Flax Seed", "qty": 0.115, "unit": "kg", "unit_price": 380.0, "price": 43.7},
+            ],
+        })
+        self.assertTrue(pos_rec["tax_inclusive"])
+        self.assertTrue(pos_rec["reconciliation_ok"])
+        self.assertEqual(pos_rec["computed_expected_total"], 156.0)
+
+        # 2. Orientation detection chooses 90 CCW when raw boxes are vertical and 90 CCW yields higher confidence
+        with tempfile.TemporaryDirectory() as tmp:
+            sideways_img = Path(tmp) / "sideways.jpg"
+            Image.new("RGB", (200, 80), color=(255, 255, 255)).save(sideways_img, format="JPEG")
+
+            def _fake_predict(path_str):
+                if "rot_90" in path_str:
+                    return [{
+                        "res": {
+                            "rec_texts": ["Dry Fruit House", "Pumpkin Seed", "Total 156.00"],
+                            "rec_scores": [0.99, 0.98, 0.99],
+                            "rec_polys": [
+                                [[10, 10], [150, 10], [150, 30], [10, 30]],
+                                [[10, 40], [150, 40], [150, 60], [10, 60]],
+                                [[10, 70], [150, 70], [150, 90], [10, 90]],
+                            ],
+                        }
+                    }]
+                if "rot_270" in path_str:
+                    return [{
+                        "res": {
+                            "rec_texts": ["xx", "yy", "zz"],
+                            "rec_scores": [0.72, 0.74, 0.70],
+                            "rec_polys": [
+                                [[10, 10], [150, 10], [150, 30], [10, 30]],
+                                [[10, 40], [150, 40], [150, 60], [10, 60]],
+                                [[10, 70], [150, 70], [150, 90], [10, 90]],
+                            ],
+                        }
+                    }]
+                return [{
+                    "res": {
+                        "rec_texts": ["Total", "Seed", "House"],
+                        "rec_scores": [0.95, 0.95, 0.95],
+                        "rec_polys": [
+                            [[10, 10], [30, 10], [30, 150], [10, 150]],
+                            [[40, 10], [60, 10], [60, 150], [40, 150]],
+                            [[70, 10], [90, 10], [90, 150], [70, 150]],
+                        ],
+                    }
+                }]
+
+            mock_ocr = MagicMock()
+            mock_ocr.predict.side_effect = _fake_predict
+            with patch("backend.ocr.worker_cli._init_paddle_ocr", return_value=(mock_ocr, "PP-OCRv6_small", "cpu")):
+                out = run_ocr([str(sideways_img)], "cpu", "PP-OCRv6_small")
+                self.assertTrue(out["ok"])
+                self.assertEqual(out["pages"][0]["rotation_ccw"], 90)
+                self.assertIn("Dry Fruit House", out["full_text"])
+
 
 if __name__ == "__main__":
     unittest.main()

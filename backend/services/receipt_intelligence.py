@@ -18,6 +18,7 @@ from backend.ocr.pdf_processor import (
     detect_media_format,
     normalize_image_for_processing,
     render_pdf_bytes_to_pages,
+    rotate_image_in_place,
 )
 
 ALLOWED_RECEIPT_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".pdf"}
@@ -123,6 +124,12 @@ def prepare_receipt_media(
         ocr_res = shared_ocr_service.extract_text_from_images(vision_image_paths)
         ocr_result_dict = ocr_res.model_dump()
         ocr_status = ocr_res.status
+        if ocr_res.ok:
+            for page in getattr(ocr_res, "pages", None) or []:
+                rot = int(getattr(page, "rotation_ccw", 0) or 0)
+                src = getattr(page, "source_path", None)
+                if rot in (90, 180, 270) and src:
+                    rotate_image_in_place(Path(src), rot)
         if ocr_res.ok and ocr_res.full_text:
             # Keep embedded digital PDF text first if present; otherwise use OCR text
             if not extracted_texts:

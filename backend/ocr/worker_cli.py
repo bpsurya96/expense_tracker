@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -260,6 +261,85 @@ def run_health_check(device: str, model_name: str) -> Dict[str, Any]:
     }
 
 
+def _measure_box_orientation(lines: List[Dict[str, Any]]) -> Tuple[int, int, float]:
+    """Return (vertical_boxes, horizontal_boxes, avg_confidence) from extracted OCR lines."""
+    vert = 0
+    horiz = 0
+    confs: List[float] = []
+    for ln in lines:
+        c = float(ln.get("confidence") or 0.0)
+        if c > 0:
+            confs.append(c)
+        if len(str(ln.get("text") or "").strip()) < 2:
+            continue
+        x_min, y_min = ln.get("x_min"), ln.get("y_min")
+        x_max, y_max = ln.get("x_max"), ln.get("y_max")
+        if None in (x_min, y_min, x_max, y_max):
+            continue
+        dx = float(x_max) - float(x_min)
+        dy = float(y_max) - float(y_min)
+        if dy > 1.3 * max(1.0, dx):
+            vert += 1
+        elif dx > 1.3 * max(1.0, dy):
+            horiz += 1
+    avg_conf = round(sum(confs) / len(confs), 4) if confs else 0.0
+    return vert, horiz, avg_conf
+
+
+def _run_paddle_single(ocr: Any, img_path: str) -> Tuple[List[Dict[str, Any]], int, int, float]:
+    if hasattr(ocr, "predict"):
+        raw = ocr.predict(img_path)
+    else:
+        raw = ocr.ocr(img_path)
+    lines = _extract_lines_from_paddle_output(raw)
+    vert, horiz, avg_conf = _measure_box_orientation(lines)
+    return lines, vert, horiz, avg_conf
+
+
+def _detect_and_orient_page(
+    ocr: Any,
+    img_path: str,
+) -> Tuple[List[Dict[str, Any]], float, int]:
+    """
+    Run OCR on a receipt image and automatically recover 90/180/270 rotation
+    when bounding boxes are vertical or upside-down confidence is low.
+    """
+    lines, vert, horiz, avg_conf = _run_paddle_single(ocr, img_path)
+    best_lines = lines
+    best_conf = avg_conf
+    best_rot = 0
+
+    candidate_angles: List[int] = []
+    if vert > horiz and vert >= 3:
+        candidate_angles = [90, 270]
+    elif horiz >= vert and len(lines) >= 4 and 0.0 < avg_conf < 0.85:
+        candidate_angles = [180]
+
+    if candidate_angles:
+        try:
+            from PIL import Image
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                with Image.open(img_path) as src_img:
+                    for deg in candidate_angles:
+                        rot_path = os.path.join(tmp_dir, f"rot_{deg}.jpg")
+                        src_img.rotate(deg, expand=True).convert("RGB").save(rot_path, format="JPEG", quality=90)
+                        c_lines, c_vert, c_horiz, c_conf = _run_paddle_single(ocr, rot_path)
+                        if deg in (90, 270):
+                            better_upright = c_horiz >= c_vert and len(c_lines) >= max(2, int(len(lines) * 0.6))
+                            if better_upright and (
+                                best_rot == 0 or c_conf > best_conf or (abs(c_conf - best_conf) < 0.02 and len(c_lines) > len(best_lines))
+                            ):
+                                best_lines, best_conf, best_rot = c_lines, c_conf, deg
+                        elif deg == 180:
+                            if c_conf > best_conf + 0.05 and len(c_lines) >= int(len(lines) * 0.7):
+                                best_lines, best_conf, best_rot = c_lines, c_conf, deg
+        except Exception:
+            pass
+
+    return best_lines, best_conf, best_rot
+
+
 def run_ocr(image_paths: List[str], device: str, model_name: str) -> Dict[str, Any]:
     t0 = time.time()
     try:
@@ -290,18 +370,14 @@ def run_ocr(image_paths: List[str], device: str, model_name: str) -> Dict[str, A
                 "text": "",
                 "avg_confidence": 0.0,
                 "lines": [],
+                "rotation_ccw": 0,
                 "error": f"Image file not found: {img_path}",
             })
             continue
         try:
-            if hasattr(ocr, "predict"):
-                raw = ocr.predict(img_path)
-            else:
-                raw = ocr.ocr(img_path)
-            lines = _extract_lines_from_paddle_output(raw)
+            lines, avg_conf, rotation_ccw = _detect_and_orient_page(ocr, img_path)
             page_text = _format_lines_preserving_layout(lines)
             page_confs = [l["confidence"] for l in lines if l["confidence"] > 0]
-            avg_conf = round(sum(page_confs) / len(page_confs), 4) if page_confs else 0.0
             confidences.extend(page_confs)
             if page_text:
                 all_texts.append(f"[Page {page_num}]\n{page_text}" if len(image_paths) > 1 else page_text)
@@ -311,6 +387,7 @@ def run_ocr(image_paths: List[str], device: str, model_name: str) -> Dict[str, A
                 "text": page_text,
                 "avg_confidence": avg_conf,
                 "lines": lines,
+                "rotation_ccw": rotation_ccw,
                 "error": None,
             })
         except Exception as exc:
@@ -320,6 +397,7 @@ def run_ocr(image_paths: List[str], device: str, model_name: str) -> Dict[str, A
                 "text": "",
                 "avg_confidence": 0.0,
                 "lines": [],
+                "rotation_ccw": 0,
                 "error": str(exc),
             })
 

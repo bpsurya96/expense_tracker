@@ -23,7 +23,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import gspread
 import requests
-from PIL import Image
+from PIL import Image, ImageOps
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
@@ -36,7 +36,7 @@ from config import (
     POLL_INTERVAL_SECONDS,
     DB_PATH
 )
-from backend.core.config import sync_settings_from_db
+from backend.core.config import settings, sync_settings_from_db
 from database.connection import get_db_connection, init_db
 from database.repositories.transaction_repository import TransactionRepository
 from database.repositories.bill_item_repository import BillItemRepository
@@ -46,6 +46,9 @@ from services.google_sheets_service import GoogleSheetsService, APPROVED_HEADERS
 from services.sync_service import SyncService, parse_iso
 from backend.ai.supervisor import agent_supervisor
 from backend.core.categories import resolve_ai_category
+from backend.ocr.ocr_service import shared_ocr_service
+from backend.ocr.pdf_processor import rotate_image_in_place
+from backend.services.receipt_intelligence import reconcile_receipt_financials
 from backend.services.sms_parser import parse_bank_sms
 
 SCOPES = [
@@ -107,7 +110,7 @@ class SyncWorker:
         buf.seek(0)
 
         with Image.open(buf) as raw_img:
-            img = raw_img.convert("RGB")
+            img = ImageOps.exif_transpose(raw_img).convert("RGB")
             img.thumbnail((1280, 1280))
             tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
             try:
@@ -294,9 +297,26 @@ class SyncWorker:
                 else:
                     if bill_file_id:
                         tmp_img = self.download_and_resize_bill(drive, bill_file_id)
+                        ocr_text_hint = None
+                        ocr_result_dict = None
+                        if settings.ENABLE_PADDLEOCR:
+                            try:
+                                ocr_res = shared_ocr_service.extract_text_from_images([tmp_img])
+                                ocr_result_dict = ocr_res.model_dump()
+                                if ocr_res.ok:
+                                    for page in getattr(ocr_res, "pages", None) or []:
+                                        rot = int(getattr(page, "rotation_ccw", 0) or 0)
+                                        if rot in (90, 180, 270):
+                                            rotate_image_in_place(Path(tmp_img), rot)
+                                            break
+                                    ocr_text_hint = ocr_res.full_text or None
+                            except Exception as ocr_err:
+                                print(f"[{datetime.now().strftime('%H:%M:%S')}] OCR note for {txn_id}: {ocr_err}")
                         ai_res = self.supervisor.process_receipt(
                             image_path=tmp_img,
-                            user_note=user_note or raw_sms,
+                            raw_text_hint=ocr_text_hint,
+                            ocr_result=ocr_result_dict,
+                            user_note=user_note,
                             sms_amount=sms_amount,
                             filename="receipt.jpg"
                         )
@@ -350,9 +370,17 @@ class SyncWorker:
                                 user_note,
                                 total_amount=float(sms_amount or 0.0),
                             )
-                        fees_total = data.get("fees_total")
-                        tax_total = data.get("tax_total")
-                        discount_total = data.get("discount_total")
+                        if bill_file_id:
+                            rec_fin = reconcile_receipt_financials(data)
+                            fees_total = rec_fin["charges_total"]
+                            tax_total = 0.0 if rec_fin["tax_inclusive"] else rec_fin["taxes_total"]
+                            discount_total = rec_fin["receipt_discounts_total"]
+                            round_off = rec_fin["round_off"]
+                        else:
+                            fees_total = data.get("fees_total")
+                            tax_total = data.get("tax_total")
+                            discount_total = data.get("discount_total")
+                            round_off = data.get("round_off")
                         sms_meta = data.get("sms_metadata") or {}
                         raw_response = str(ai_res)
                     else:
@@ -365,6 +393,7 @@ class SyncWorker:
                         fees_total = None
                         tax_total = None
                         discount_total = None
+                        round_off = None
                         sms_meta = {}
                         raw_response = ai_res.get("error") or "AI Extraction failed"
 
@@ -446,6 +475,7 @@ class SyncWorker:
                                 fees_total=locals().get("fees_total"),
                                 tax_total=locals().get("tax_total"),
                                 discount_total=locals().get("discount_total"),
+                                round_off=locals().get("round_off"),
                                 replace_existing=True,
                             )
                             saved_items_count = len(res_items.get("items", []))

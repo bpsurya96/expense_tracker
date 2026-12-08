@@ -32,6 +32,7 @@ def compute_receipt_reconciliation(
     fees_total: Optional[float] = None,
     tax_total: Optional[float] = None,
     discount_total: Optional[float] = None,
+    round_off: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Calculate receipt item totals, fees, discounts, and detect any discrepancy
@@ -67,8 +68,9 @@ def compute_receipt_reconciliation(
         fees_sum += float(tax_total)
     if discount_total is not None and not has_discount_lines:
         discounts_sum += abs(float(discount_total))
+    round_off_val = float(round_off) if round_off is not None else 0.0
 
-    computed_total = round(products_sum + fees_sum - discounts_sum, 2)
+    computed_total = round(products_sum + fees_sum + round_off_val - discounts_sum, 2)
     mismatch_amount = 0.0
     mismatch_flag = False
     if printed_bill_total is not None:
@@ -538,6 +540,7 @@ class ProductService:
         fees_total: Optional[float] = None,
         tax_total: Optional[float] = None,
         discount_total: Optional[float] = None,
+        round_off: Optional[float] = None,
         receipt_id: Optional[str] = None,
         replace_existing: bool = True,
     ) -> Dict[str, Any]:
@@ -603,6 +606,7 @@ class ProductService:
             fees_total=fees_total,
             tax_total=tax_total,
             discount_total=discount_total,
+            round_off=round_off,
         )
         self.db.commit()
         return {"items": resolved_items, "reconciliation": reconcile}
@@ -614,6 +618,7 @@ class ProductService:
         fees_total: Optional[float] = None,
         tax_total: Optional[float] = None,
         discount_total: Optional[float] = None,
+        round_off: Optional[float] = None,
     ) -> Dict[str, Any]:
         txn = self.db.query(Transaction).filter(Transaction.txn_id == txn_id).first()
         if not txn:
@@ -637,6 +642,7 @@ class ProductService:
             fees_total=fees_total,
             tax_total=tax_total,
             discount_total=discount_total,
+            round_off=round_off,
         )
         txn.receipt_items_total = reconcile["items_total"]
         txn.receipt_fees_total = reconcile["fees_total"]

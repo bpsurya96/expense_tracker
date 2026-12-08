@@ -9,7 +9,7 @@ import re
 import tempfile
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from backend.core.config import settings
 from backend.ai.base_agent import BaseAgent, AgentMetadata, AgentRegistry
@@ -25,8 +25,20 @@ from backend.core.categories import (
     get_active_categories,
     resolve_ai_category,
 )
-from backend.services.product_normalizer import normalize_product_item
+from backend.services.product_normalizer import normalize_product_item, normalize_unit
 from analytics.merchant_normalizer import clean_merchant_name
+
+
+def _normalize_confidence_value(val: Any) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if num > 1.0 and num <= 100.0:
+        num = num / 100.0
+    return max(0.0, min(1.0, round(num, 4)))
 
 
 class ParsedItem(BaseModel):
@@ -41,16 +53,24 @@ class ParsedItem(BaseModel):
         default="Misc",
         description="Strictly ONE active user category (e.g. " + ", ".join(DEFAULT_CATEGORIES) + "). Never invent new categories; use Misc if uncertain."
     )
-    qty: float = Field(default=1.0)
-    unit: str = Field(default="pcs", description="Unit: kg, g, L, ml, pcs, pack")
-    unit_price: Optional[float] = Field(default=None, description="Price per unit in INR if shown")
+    qty: float = Field(
+        default=1.0,
+        description="Exact quantity or weight purchased (e.g. 0.105 for 0.105 kg, 2 for 2 pcs). Do NOT default to 1 if a weight/quantity is printed."
+    )
+    unit: str = Field(default="pcs", description="Unit printed on receipt: kg, g, L, ml, pcs, pack")
+    unit_price: Optional[float] = Field(default=None, description="Per-unit or per-kg Price/Rate in INR if shown (NOT the final line total)")
     original_price: Optional[float] = Field(default=None, description="Line amount before item-level discount, or null if not shown")
     discount: float = Field(default=0.0, description="Item-level discount in INR if printed on this item line, else 0")
     tax: Optional[float] = Field(default=None, description="Item-level tax in INR if printed, else null")
-    price: float = Field(description="Final line amount in INR after item-level discount")
-    item_type: str = Field(default="PRODUCT", description="PRODUCT, FEE, TAX, DISCOUNT, or ADJUSTMENT")
+    price: float = Field(description="Final line total amount (Amount / Item Total) paid for this item in INR after item-level discount — NOT the per-unit or per-kg Price/Rate")
+    item_type: str = Field(default="PRODUCT", description="Strictly one of: PRODUCT, FEE, TAX, DISCOUNT, or ADJUSTMENT (NOT a spend category)")
     confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     uncertain: bool = Field(default=False, description="True if item name, qty, or price was blurry or ambiguous")
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _norm_item_confidence(cls, v: Any) -> Optional[float]:
+        return _normalize_confidence_value(v)
 
 
 class ParsedDiscount(BaseModel):
@@ -89,7 +109,7 @@ class ReceiptSchema(BaseModel):
     packaging_charge: Optional[float] = Field(default=None)
     platform_fee: Optional[float] = Field(default=None)
     other_charges: Optional[float] = Field(default=None)
-    round_off: Optional[float] = Field(default=None, description="Signed round-off adjustment if printed")
+    round_off: Optional[float] = Field(default=None, description="Signed round-off / rounding adjustment printed near total (e.g. -0.05). Do NOT put Rounding into discounts.")
     amount_paid: Optional[float] = Field(default=None, description="Actual amount paid if printed")
     balance_due: Optional[float] = Field(default=None, description="Balance due if printed")
     category: str = Field(
@@ -106,6 +126,12 @@ class ReceiptSchema(BaseModel):
     is_spend: bool = Field(default=True)
     summary: str = Field(default="", description="Brief 1-line summary")
     confidence: float = Field(default=0.9, ge=0.0, le=1.0)
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _norm_receipt_confidence(cls, v: Any) -> float:
+        norm = _normalize_confidence_value(v)
+        return norm if norm is not None else 0.9
 
 
 def assess_ocr_for_vision_escalation(
@@ -156,15 +182,27 @@ _DATE_PATTERNS = (
 )
 _GSTIN_RE = re.compile(r"\b(\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z])\b")
 _BILL_NO_RE = re.compile(
-    r"(?:bill\s*no|inv(?:oice)?\s*no|receipt\s*no|order\s*no)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-/]{3,28})",
+    r"(?:bi[1l]{2}\s*no|inv(?:oice)?\s*no|receipt\s*no|order\s*no)\s*[:#.\-]*\s*([A-Z0-9][A-Z0-9\-/]{3,28})",
     re.IGNORECASE,
 )
 _OCR_ROW_NUMS_RE = re.compile(
     r"^(?P<desc>.+?)\s+(?P<qty>\d+(?:\.\d+)?)(?:\s+0)?\s+(?P<rate>\d+(?:\.\d{1,2})?)\s+(?P<amt>\d+(?:\.\d{1,2})?)$"
 )
+_OCR_NUM_UNIT_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*(kgs?|gms?|grams?|g|ltrs?|litres?|liters?|lt|l|ml|pcs?|pieces?|nos?|pack|packs|pkts?|dozen|dz)?\b",
+    re.IGNORECASE,
+)
+_OCR_SKIP_LINE_RE = re.compile(
+    r"^(?:#\s*item\b|item\s+price|hsn|sac|tax\s*@|tax\d|item\s+total|total\b|sub\s*total|cgst|sgst|igst|round|taxable|card\b|bill\b|invoice|phone|gst|customer|user|app\s*ver|\d+\s*items\b|t\s*:)",
+    re.IGNORECASE,
+)
 _GST_SUMMARY_ROW_RE = re.compile(
     r"^(?:T\s*:|Total\s*:?)\s+\d+(?:\.\d+)?\s+(\d+\.\d{2})\s+(\d+\.\d{2})\s+\d+(?:\.\d+)?",
     re.IGNORECASE | re.MULTILINE,
+)
+_ROUND_OFF_RE = re.compile(
+    r"(?:round\s*off|rounding)(?:\s*:\s*|\s+)([+-]?\s*\d+(?:\.\d{1,2})?)",
+    re.IGNORECASE,
 )
 
 
@@ -175,6 +213,68 @@ def _desc_token_similarity(a: str, b: str) -> float:
         return 0.0
     inter = len(ta & tb)
     return inter / max(1, min(len(ta), len(tb)))
+
+
+def _extract_ocr_item_row(
+    clean_ln: str,
+    rate_before_qty: bool = False,
+) -> Optional[Tuple[str, float, Optional[str], float, float]]:
+    """
+    Parse an OCR receipt item row into (description, qty, unit_or_none, unit_price, line_amount).
+    Supports both `desc qty [0] rate amt` and POS tables like `1. Pumpkin Seed 1070.00 0.105 kg 5 112.35`.
+    """
+    if not clean_ln or _OCR_SKIP_LINE_RE.match(clean_ln):
+        return None
+
+    # Strip leading serial numbers such as `1. ` or `2.`
+    line_work = re.sub(r"^\d+\.\s*", "", clean_ln).strip()
+    matches = list(_OCR_NUM_UNIT_TOKEN_RE.finditer(line_work))
+    if len(matches) >= 3:
+        tail = matches[-6:] if len(matches) >= 6 else matches
+        amt_m = tail[-1]
+        amt_val = float(amt_m.group(1))
+        if amt_val > 0 and not amt_m.group(2):
+            # Evaluate pairs (a, b) among preceding trailing tokens (closest to amt first) for qty * rate == amt
+            candidates = tail[:-1]
+            for j in range(len(candidates) - 1, 0, -1):
+                for i in range(j - 1, -1, -1):
+                    m_a, m_b = candidates[i], candidates[j]
+                    a_val = float(m_a.group(1))
+                    b_val = float(m_b.group(1))
+                    if a_val <= 0 or b_val <= 0:
+                        continue
+                    u_a = normalize_unit(m_a.group(2)) if m_a.group(2) else None
+                    u_b = normalize_unit(m_b.group(2)) if m_b.group(2) else None
+
+                    direct_match = abs((a_val * b_val) - amt_val) <= 0.15
+                    a_sub_match = u_a in ("g", "ml") and abs(((a_val / 1000.0) * b_val) - amt_val) <= 0.15
+                    b_sub_match = u_b in ("g", "ml") and abs(((b_val / 1000.0) * a_val) - amt_val) <= 0.15
+                    if not (direct_match or a_sub_match or b_sub_match):
+                        continue
+
+                    desc_part = line_work[: m_a.start()].strip(" -:")
+                    if not desc_part or re.match(r"^(?:\d+|T)\s*[:.]?$", desc_part, re.IGNORECASE):
+                        continue
+
+                    if a_sub_match or (u_a and not u_b):
+                        return desc_part, a_val, u_a, b_val, amt_val
+                    if b_sub_match or (u_b and not u_a):
+                        return desc_part, b_val, u_b, a_val, amt_val
+                    if rate_before_qty or (abs(b_val - round(b_val)) > 1e-4 and abs(a_val - round(a_val)) <= 1e-4):
+                        return desc_part, b_val, u_b, a_val, amt_val
+                    return desc_part, a_val, u_a, b_val, amt_val
+
+    mrow = _OCR_ROW_NUMS_RE.match(line_work)
+    if mrow:
+        desc_part = mrow.group("desc").strip()
+        if re.match(r"^(?:\d+|T)\s*[:.]?$", desc_part, re.IGNORECASE):
+            return None
+        q_val = float(mrow.group("qty"))
+        r_val = float(mrow.group("rate"))
+        a_val = float(mrow.group("amt"))
+        if q_val > 0 and r_val > 0 and a_val > 0:
+            return desc_part, q_val, None, r_val, a_val
+    return None
 
 
 def _merge_ocr_and_vision(structured: ReceiptSchema, ocr_text: str) -> None:
@@ -228,10 +328,30 @@ def _merge_ocr_and_vision(structured: ReceiptSchema, ocr_text: str) -> None:
         low_ocr = ocr_text.lower()
         if "upi" in low_ocr or "gpay" in low_ocr or "phonepe" in low_ocr or "paytm" in low_ocr:
             structured.payment_method = "UPI"
-        elif "credit card" in low_ocr or "debit card" in low_ocr or "visa" in low_ocr or "mastercard" in low_ocr:
+        elif "credit card" in low_ocr or "debit card" in low_ocr or "visa" in low_ocr or "mastercard" in low_ocr or "diners" in low_ocr:
             structured.payment_method = "Card"
         elif re.search(r"\bcash\b", low_ocr):
             structured.payment_method = "Cash"
+
+    # 2b. Rounding / Round-off recovery (do not confuse Rounding with Discount)
+    m_round = _ROUND_OFF_RE.search(ocr_text)
+    if m_round:
+        try:
+            r_val = float(m_round.group(1).replace(" ", ""))
+            if abs(r_val) <= 5.0:
+                if structured.round_off is None:
+                    structured.round_off = r_val
+                has_discount_word = bool(re.search(r"\b(?:discount|coupon|promo|savings)\b", ocr_text, re.IGNORECASE))
+                if not has_discount_word:
+                    if structured.discounts:
+                        structured.discounts = [
+                            d for d in structured.discounts
+                            if abs(float(d.amount or 0.0) - abs(r_val)) > 0.02
+                        ]
+                    if structured.discount_total is not None and abs(float(structured.discount_total) - abs(r_val)) <= 0.02:
+                        structured.discount_total = None
+        except ValueError:
+            pass
 
     # 3. GST breakup summary fallback (e.g. Indian retail `T: taxable cgst sgst total`)
     if structured.cgst is None and structured.sgst is None and not (structured.tax_total and structured.tax_total > 0):
@@ -240,21 +360,14 @@ def _merge_ocr_and_vision(structured: ReceiptSchema, ocr_text: str) -> None:
             structured.cgst = float(mgst.group(1))
             structured.sgst = float(mgst.group(2))
 
-    # 4. Line-item qty / unit_price / self-consistent qty*rate verification
-    ocr_rows: List[Tuple[str, float, float, float]] = []
+    # 4. Line-item qty / unit / unit_price / self-consistent qty*rate verification
+    rate_before_qty = bool(re.search(r"\b(?:price|rate)\b.*\bqty\b", ocr_text, re.IGNORECASE))
+    ocr_rows: List[Tuple[str, float, Optional[str], float, float]] = []
     for raw_line in ocr_text.splitlines():
         clean_ln = re.sub(r"\s+", " ", raw_line).strip()
-        mrow = _OCR_ROW_NUMS_RE.match(clean_ln)
-        if mrow:
-            desc_part = mrow.group("desc").strip()
-            # Skip GST breakup summary rows (usually just numeric tax index + taxable)
-            if re.match(r"^(?:\d+|T)\s*[:.]?$", desc_part, re.IGNORECASE):
-                continue
-            q_val = float(mrow.group("qty"))
-            r_val = float(mrow.group("rate"))
-            a_val = float(mrow.group("amt"))
-            if q_val > 0 and r_val > 0 and a_val > 0:
-                ocr_rows.append((desc_part, q_val, r_val, a_val))
+        parsed_row = _extract_ocr_item_row(clean_ln, rate_before_qty=rate_before_qty)
+        if parsed_row:
+            ocr_rows.append(parsed_row)
 
     for itm in structured.items or []:
         best_row = None
@@ -266,9 +379,19 @@ def _merge_ocr_and_vision(structured: ReceiptSchema, ocr_text: str) -> None:
                 best_row = row
         if not best_row or best_score < 0.4:
             continue
-        _, q_ocr, r_ocr, a_ocr = best_row
-        ocr_math_ok = abs((q_ocr * r_ocr) - a_ocr) <= 0.1
-        vision_matches_qr = abs((q_ocr * r_ocr) - float(itm.price)) <= 0.1
+        _, q_ocr, u_ocr, r_ocr, a_ocr = best_row
+        if u_ocr in ("g", "ml") and abs(((q_ocr / 1000.0) * r_ocr) - a_ocr) <= 0.15:
+            expected_amt = round((q_ocr / 1000.0) * r_ocr, 2)
+        else:
+            expected_amt = round(q_ocr * r_ocr, 2)
+        ocr_math_ok = abs(expected_amt - a_ocr) <= 0.15
+        vision_matches_qr = abs(expected_amt - float(itm.price)) <= 0.15
+        vision_swapped_rate = (
+            ocr_math_ok
+            and abs(float(itm.price) - r_ocr) <= 0.15
+            and abs(float(itm.qty) - 1.0) <= 1e-4
+            and abs(q_ocr - 1.0) > 1e-4
+        )
 
         if vision_matches_qr:
             # Vision price is confirmed by OCR's qty * rate (even if OCR misread `a_ocr` like 82 vs 62)
@@ -276,16 +399,24 @@ def _merge_ocr_and_vision(structured: ReceiptSchema, ocr_text: str) -> None:
                 itm.qty = q_ocr
             if itm.unit_price is None:
                 itm.unit_price = r_ocr
-        elif ocr_math_ok and (
-            abs(float(itm.price) - a_ocr) <= 5.0
-            or (abs(itm.qty - 1.0) <= 1e-4 and abs(q_ocr - 1.0) > 1e-4 and abs(float(itm.price) - a_ocr) <= 0.15)
+        elif vision_swapped_rate or (
+            ocr_math_ok
+            and (
+                abs(float(itm.price) - a_ocr) <= 5.0
+                or (abs(itm.qty - 1.0) <= 1e-4 and abs(q_ocr - 1.0) > 1e-4 and abs(float(itm.price) - a_ocr) <= 0.15)
+            )
         ):
-            # OCR row passes qty * rate == amt while Vision drifted by a digit (e.g. 58 vs 56) or defaulted qty=1.0
+            # OCR row passes qty * rate == amt while Vision swapped rate into price, drifted by a digit, or defaulted qty=1.0
             itm.price = a_ocr
             if abs(itm.qty - 1.0) <= 1e-4 or abs(q_ocr - 1.0) > 1e-4:
                 itm.qty = q_ocr
-            if itm.unit_price is None or abs(float(itm.unit_price) - a_ocr) <= 0.15:
+            if itm.unit_price is None or abs(float(itm.unit_price) - a_ocr) <= 0.15 or vision_swapped_rate:
                 itm.unit_price = r_ocr
+            if itm.tax is not None and abs(float(itm.tax) - a_ocr) <= 0.15:
+                itm.tax = None
+
+        if u_ocr and (itm.unit or "pcs").strip().lower() == "pcs" and abs(float(itm.qty) - q_ocr) <= 1e-4:
+            itm.unit = u_ocr
 
         # Fractional scale weights (e.g. 0.645, 1.980, 0.445) are weight in kg when unit defaulted to 'pcs'
         if (itm.unit or "pcs").strip().lower() == "pcs" and abs(float(itm.qty) - round(float(itm.qty))) > 1e-4:
@@ -365,9 +496,15 @@ class ReceiptProcessingAgent(BaseAgent):
             cats_str = ", ".join(active_cats)
             note_line = f"\nUser note: {req.user_note}" if req.user_note else ""
             prompt = (
-                "Extract merchant, invoice_date, bill_total, all line items, discounts, taxes, charges, and payment_method from this receipt."
+                "Extract merchant, invoice_date, bill_total, all line items, discounts, taxes, charges, round_off, and payment_method from this receipt."
+                "\nIMPORTANT line-item rules:"
+                "\n- `price` MUST be the final line Amount / Item Total paid for that item (qty * unit_price after item discount), NEVER the per-kg or per-unit Price/Rate."
+                "\n- Put the per-kg or per-unit rate (e.g. 1070.00/kg) in `unit_price`, and put the actual line Amount (e.g. 112.35) in `price`."
+                "\n- Always extract exact `qty` and `unit` as printed (e.g. qty=0.105, unit='kg'; or qty=500, unit='g')."
+                "\n- Put `Rounding` / `Round Off` (e.g. -0.05) in `round_off`, NOT in `discounts` or `discount_total`."
+                "\n- Put actual GST/tax value (`Tax Val` or CGST+SGST, e.g. 7.43) in `cgst`/`sgst`/`tax_total`, NOT `Taxable Amt`."
                 f"\nAssign ONE unified category to the overall bill AND to EVERY extracted item strictly from this active list: {cats_str}."
-                "\nNever invent new categories; use 'Misc' (and set uncertain=true if ambiguous)."
+                "\nUse 'Groceries' for food staples, dry fruits, seeds, nuts, dairy, produce, and household provisions; 'Food' for restaurant/cafe/ready meals; never invent new categories, and use 'Misc' only if genuinely ambiguous."
                 f"{note_line}"
             )
 
@@ -383,6 +520,18 @@ class ReceiptProcessingAgent(BaseAgent):
                     agent_name=self.metadata.agent_id,
                     task_type="receipt_vision_extraction",
                 )
+                if (not res.get("ok") or res.get("structured") is None) and len(ocr_text) >= 40:
+                    text_prompt = f"{prompt}\n\nOCR text:\n{ocr_text[:4500]}"
+                    res = self.model_adapter.chat_structured(
+                        messages=[{"role": "user", "content": text_prompt}],
+                        schema=ReceiptSchema,
+                        role="fast_classifier",
+                        images=None,
+                        temperature=0.0,
+                        agent_name=self.metadata.agent_id,
+                        task_type="receipt_text_extraction_fallback",
+                    )
+                    use_vision = False
             else:
                 if ocr_text:
                     prompt = f"{prompt}\n\nOCR text:\n{ocr_text[:4500]}"
@@ -408,6 +557,19 @@ class ReceiptProcessingAgent(BaseAgent):
             structured: ReceiptSchema = res["structured"]
             if ocr_text:
                 _merge_ocr_and_vision(structured, ocr_text)
+            # If tax_total was confused with taxable_amount (>40% of bill_total while item taxes are printed & smaller), recover from item taxes
+            if (
+                structured.bill_total is not None
+                and structured.tax_total is not None
+                and float(structured.tax_total) > float(structured.bill_total) * 0.4
+            ):
+                item_taxes = [float(i.tax) for i in (structured.items or []) if i.tax is not None and float(i.tax) >= 0]
+                if item_taxes and sum(item_taxes) <= float(structured.bill_total) * 0.35:
+                    structured.tax_total = round(sum(item_taxes), 2)
+                elif structured.cgst is not None or structured.sgst is not None or structured.igst is not None:
+                    hdr_tax = round(float(structured.cgst or 0.0) + float(structured.sgst or 0.0) + float(structured.igst or 0.0), 2)
+                    if hdr_tax <= float(structured.bill_total) * 0.35:
+                        structured.tax_total = hdr_tax
             # Validate extracted date and non-negative monetary totals / quantities
             if structured.invoice_date:
                 cleaned_dt = str(structured.invoice_date).strip()
@@ -440,6 +602,13 @@ class ReceiptProcessingAgent(BaseAgent):
 
             items_payload = []
             for itm in structured.items:
+                raw_itype = str(itm.item_type or "PRODUCT").strip()
+                valid_itypes = ("PRODUCT", "FEE", "TAX", "DISCOUNT", "ADJUSTMENT")
+                if raw_itype.upper() not in valid_itypes and (not itm.category or itm.category == "Misc"):
+                    rescued_cat, used_fb = resolve_ai_category(raw_itype)
+                    if not used_fb:
+                        itm.category = rescued_cat
+                    itm.item_type = "PRODUCT"
                 norm = normalize_product_item(
                     raw_description=itm.name,
                     ai_category=itm.category,
@@ -449,7 +618,7 @@ class ReceiptProcessingAgent(BaseAgent):
                     unit_price=itm.unit_price,
                     explicit_brand=itm.brand,
                     explicit_variant=itm.variant,
-                    explicit_item_type=itm.item_type if itm.item_type in ("PRODUCT", "FEE", "TAX", "DISCOUNT", "ADJUSTMENT") else None,
+                    explicit_item_type=itm.item_type if itm.item_type in valid_itypes else None,
                     ai_normalized_name=itm.normalized_name,
                 )
                 item_cat, item_cat_uncertain = resolve_ai_category(norm["category"])
@@ -487,6 +656,15 @@ class ReceiptProcessingAgent(BaseAgent):
                         extraction_source="ocr" if (in_ocr and not use_vision) else item_source,
                     ).model_dump()
                 )
+
+            if resolved_txn_category == "Misc" and items_payload:
+                cat_spend: Dict[str, float] = {}
+                for ip in items_payload:
+                    if ip.get("item_type") == "PRODUCT" and ip.get("category") and ip.get("category") != "Misc":
+                        c_name = str(ip["category"])
+                        cat_spend[c_name] = cat_spend.get(c_name, 0.0) + float(ip.get("price") or 0.0)
+                if cat_spend:
+                    resolved_txn_category = max(cat_spend.items(), key=lambda kv: kv[1])[0]
 
             discounts_payload = [
                 ExtractionDiscountData(

@@ -55,7 +55,7 @@ def _extract_sql_from_llm_output(raw_text: str) -> str:
         return stmt.group(1).strip()
     return txt
 
-def build_schema_context() -> str:
+def build_schema_context(temporal_spec: Optional[Dict[str, Any]] = None) -> str:
     today_str = get_ist_today()
     yesterday_str = get_ist_yesterday()
     month_str = get_ist_this_month()
@@ -63,14 +63,39 @@ def build_schema_context() -> str:
     active_cats = get_active_categories()
     all_cats = get_all_categories()
 
+    if temporal_spec is None:
+        date_context_block = (
+            f"Current Timezone: Asia/Kolkata (Indian Standard Time)\n"
+            f"- Today's Date (Current Date): '{today_str}'\n"
+            f"- Current Month: '{month_str}'"
+        )
+        date_rules_block = (
+            "4. DATE FILTERING RULES:\n"
+            "   - NO time period was specified in the user's question. DO NOT add any date-range or month_key filter — query ALL approved records.\n"
+            "   - NEVER generate `sms_timestamp LIKE '%T%'`. That is strictly forbidden."
+        )
+    else:
+        date_context_block = (
+            f"Current Timezone: Asia/Kolkata (Indian Standard Time)\n"
+            f"- Today's Date (Current Date): '{today_str}'\n"
+            f"- Yesterday's Date: '{yesterday_str}'\n"
+            f"- Current Month: '{month_str}'\n"
+            f"- Current Week (Monday to Sunday): '{week_start}' to '{week_end}'"
+        )
+        date_rules_block = (
+            "4. DATE FILTERING RULES:\n"
+            f"   - Requested period: {temporal_spec.get('label', 'explicit')}.\n"
+            f"   - For 'today', filter by `COALESCE(transaction_date, SUBSTR(sms_timestamp, 1, 10)) = '{today_str}'`.\n"
+            f"   - For 'yesterday', filter by `COALESCE(transaction_date, SUBSTR(sms_timestamp, 1, 10)) = '{yesterday_str}'`.\n"
+            f"   - For a month (e.g. 'this month' or 'December'), filter by `COALESCE(transaction_date, SUBSTR(sms_timestamp, 1, 10)) LIKE '{temporal_spec.get('month_key', month_str)}%'` (or `month_key = '{temporal_spec.get('month_key', month_str)}'`).\n"
+            f"   - For 'this week', filter by `COALESCE(transaction_date, SUBSTR(sms_timestamp, 1, 10)) BETWEEN '{week_start}' AND '{week_end}'`.\n"
+            "   - NEVER generate `sms_timestamp LIKE '%T%'`. That is strictly forbidden."
+        )
+
     return f"""
 SQLite Schema for Personal Expense Tracker:
 
-Current Timezone: Asia/Kolkata (Indian Standard Time)
-- Today's Date (Current Date): '{today_str}'
-- Yesterday's Date: '{yesterday_str}'
-- Current Month: '{month_str}'
-- Current Week (Monday to Sunday): '{week_start}' to '{week_end}'
+{date_context_block}
 
 Table 1: categories (Authoritative User-Managed Categories)
 Columns:
@@ -116,11 +141,12 @@ Columns:
 - unit_price REAL
 - line_price REAL (price in INR for this line item)
 - item_type TEXT ('PRODUCT', 'FEE', 'TAX', 'DISCOUNT', 'ADJUSTMENT')
+NOTE: bill_items does NOT have `status`, `is_spend`, `transaction_date`, or `sms_timestamp` columns. ALWAYS `JOIN transactions t ON bi.txn_id = t.txn_id` to filter `t.status = 'APPROVED' AND t.is_spend = 1` and to filter by date.
 
 Table 4: products (Product Master)
 Columns:
 - product_id TEXT PRIMARY KEY
-- canonical_name TEXT
+- canonical_name TEXT (NOTE: products uses `canonical_name`, NOT `normalized_name`, and has NO `status` or date columns)
 - variant TEXT
 - brand TEXT
 - category TEXT (Product default category; bill_items.category may override per purchase)
@@ -135,22 +161,19 @@ Columns:
 - notes TEXT
 
 CRITICAL RULES FOR SQL GENERATION:
-1. ONLY return a valid SQLite SELECT query. Do NOT include markdown code blocks, explanations, or comments.
+1. ONLY return a valid SQLite SELECT or WITH query. Do NOT include markdown code blocks, explanations, or comments.
 2. Only query allowed read-only tables: categories, transactions, bill_items, products, product_aliases, receipts, category_rules, monthly_budgets.
-3. For spending calculations, ALWAYS include: `status = 'APPROVED' AND is_spend = 1`.
-4. DATE FILTERING RULES:
-   - For 'today', filter by `COALESCE(transaction_date, SUBSTR(sms_timestamp, 1, 10)) = '{today_str}'`.
-   - For 'yesterday', filter by `COALESCE(transaction_date, SUBSTR(sms_timestamp, 1, 10)) = '{yesterday_str}'`.
-   - For 'this month', filter by `month_key = '{month_str}'`.
-   - For 'this week', filter by `COALESCE(transaction_date, SUBSTR(sms_timestamp, 1, 10)) BETWEEN '{week_start}' AND '{week_end}'`.
-   - NEVER generate `sms_timestamp LIKE '%T%'`. That is strictly forbidden.
+3. For spending calculations, ALWAYS filter transactions with `status = 'APPROVED' AND is_spend = 1`. When querying `bill_items` or `products`, ALWAYS `JOIN transactions t ON bi.txn_id = t.txn_id`, filter `t.status = 'APPROVED' AND t.is_spend = 1` (and `COALESCE(bi.item_type, 'PRODUCT') = 'PRODUCT'` for products), and ALWAYS sum `bi.line_price` (NEVER `t.final_amount`, which is the full bill total).
+{date_rules_block}
 5. MERCHANT FILTERING RULES:
    - Always perform case-insensitive matching using `(merchant COLLATE NOCASE = '<name>' OR merchant LIKE '%<name>%')`.
    - Example for Blinkit: `(merchant COLLATE NOCASE = 'Blinkit' OR merchant LIKE '%Blinkit%')`.
 6. AGGREGATE SPENDING QUERIES:
    - When calculating total spent, use:
      `SELECT COUNT(*) as match_count, COALESCE(SUM(final_amount), 0) as total_spent, COUNT(final_amount) as non_null_count ...`
-7. Always append `LIMIT 100` if no explicit limit is present.
+7. MULTI-METRIC QUERIES:
+   - Never Cartesian-join two independent rankings with `ON 1=1`. Use `UNION ALL` with a label column or scalar `LIMIT 1` subqueries.
+8. Always append `LIMIT 100` if no explicit limit is present.
 """
 
 class AIQueryService:
@@ -190,7 +213,9 @@ class AIQueryService:
 
         # Reject if it asks about categories, items, averages, comparisons, or extra qualifiers
         disqualifiers = (
-            "category", "categories", "item", "items", "grocery", "groceries",
+            "category", "categories", "item", "items", "iterm", "iterms",
+            "product", "products", "top", "most", "highest", "lowest", "sort",
+            "grocery", "groceries",
             "food", "dining", "travel", "shopping", "utilities", "bills",
             "health", "entertainment", "merchant", "average", "avg", "compare",
             "versus", " vs ", "unusual", "anomaly", "spike", "list", "show me all",
@@ -302,7 +327,48 @@ LIMIT 100
                 self.last_generation_status = "deterministic"
                 return sql, date_params, {"type": "top_merchants"}
 
-            if "category" in q_lower and ("spend" in q_lower or "breakdown" in q_lower):
+            if "category" in q_lower and ("product" in q_lower or "item" in q_lower) and any(
+                k in q_lower for k in ("most", "more", "highest", "top", "max", "spend", "spent", "sped")
+            ):
+                date_clause_t, date_params = build_sql_date_filter(
+                    temporal_spec,
+                    date_col="COALESCE(t.transaction_date, SUBSTR(t.sms_timestamp, 1, 10))",
+                )
+                sql = (
+                    "WITH top_cat AS ("
+                    " SELECT 'Top Category' AS metric,"
+                    " COALESCE(c.category_name, t.category, 'Misc') AS name,"
+                    " ROUND(COALESCE(SUM(t.final_amount), 0), 2) AS total_spent,"
+                    " COUNT(*) AS item_or_txn_count"
+                    " FROM transactions t"
+                    " LEFT JOIN categories c ON t.category_id = c.category_id"
+                    f" WHERE {date_clause_t} AND t.status = 'APPROVED' AND t.is_spend = 1"
+                    " GROUP BY COALESCE(c.category_name, t.category, 'Misc')"
+                    " ORDER BY total_spent DESC LIMIT 1"
+                    "), top_prod AS ("
+                    " SELECT 'Top Product' AS metric,"
+                    " COALESCE(p.canonical_name, bi.normalized_name, bi.item_name) AS name,"
+                    " ROUND(COALESCE(SUM(bi.line_price), 0), 2) AS total_spent,"
+                    " COUNT(*) AS item_or_txn_count"
+                    " FROM bill_items bi"
+                    " JOIN transactions t ON bi.txn_id = t.txn_id"
+                    " LEFT JOIN products p ON bi.product_id = p.product_id"
+                    f" WHERE {date_clause_t} AND t.status = 'APPROVED' AND t.is_spend = 1"
+                    " AND COALESCE(bi.item_type, 'PRODUCT') = 'PRODUCT'"
+                    " GROUP BY COALESCE(p.canonical_name, bi.normalized_name, bi.item_name)"
+                    " ORDER BY total_spent DESC LIMIT 1"
+                    ")"
+                    " SELECT metric, name, total_spent, item_or_txn_count FROM top_cat"
+                    " UNION ALL"
+                    " SELECT metric, name, total_spent, item_or_txn_count FROM top_prod"
+                    " LIMIT 100"
+                )
+                self.last_model_used = "deterministic_sql_fastpath"
+                self.last_role_used = "deterministic"
+                self.last_generation_status = "deterministic"
+                return sql, date_params, {"type": "top_category_and_product"}
+
+            if "category" in q_lower and any(k in q_lower for k in ("spend", "spent", "sped", "breakdown", "most", "more", "top", "highest")):
                 date_clause, date_params = build_sql_date_filter(temporal_spec)
                 sql = f"SELECT category, SUM(final_amount) as total_spent, COUNT(*) as txn_count FROM transactions WHERE {date_clause} AND status = 'APPROVED' AND is_spend = 1 GROUP BY category ORDER BY total_spent DESC LIMIT 15"
                 self.last_model_used = "deterministic_sql_fastpath"
@@ -326,8 +392,34 @@ LIMIT 100
                 self.last_generation_status = "deterministic"
                 return sql, {}, {"type": "grocery_items"}
 
+            if any(w in q_lower for w in ("product", "products", "item", "items", "iterm", "iterms")) and any(
+                k in q_lower for k in ("top", "most", "more", "highest", "spent", "spend", "sped", "sort", "best", "max")
+            ):
+                m_top = re.search(r"\btop\s+(\d+)\b", q_lower)
+                top_n = max(1, min(50, int(m_top.group(1)))) if m_top else 10
+                date_clause_t, date_params = build_sql_date_filter(
+                    temporal_spec,
+                    date_col="COALESCE(t.transaction_date, SUBSTR(t.sms_timestamp, 1, 10))",
+                )
+                sql = (
+                    "SELECT COALESCE(p.canonical_name, bi.normalized_name, bi.item_name) AS product_name, "
+                    "ROUND(COALESCE(SUM(bi.line_price), 0), 2) AS total_spent, "
+                    "COUNT(*) AS times_bought "
+                    "FROM bill_items bi "
+                    "JOIN transactions t ON bi.txn_id = t.txn_id "
+                    "LEFT JOIN products p ON bi.product_id = p.product_id "
+                    f"WHERE {date_clause_t} AND t.status = 'APPROVED' AND t.is_spend = 1 "
+                    "AND COALESCE(bi.item_type, 'PRODUCT') = 'PRODUCT' "
+                    "GROUP BY COALESCE(p.canonical_name, bi.normalized_name, bi.item_name) "
+                    f"ORDER BY total_spent DESC LIMIT {top_n}"
+                )
+                self.last_model_used = "deterministic_sql_fastpath"
+                self.last_role_used = "deterministic"
+                self.last_generation_status = "deterministic"
+                return sql, date_params, {"type": "top_products"}
+
         # 2. Ollama LLM Generation with explicit Asia/Kolkata date context
-        schema_ctx = build_schema_context()
+        schema_ctx = build_schema_context(temporal_spec=temporal_spec)
         prompt = (
             f"{schema_ctx}\n\n"
             f"User Question: {question}\n\n"
@@ -382,6 +474,43 @@ LIMIT 100
                 "No partial or unrelated results were returned."
             )
             return "", {}, {"type": "generation_failed", "error_type": "generation_failed"}
+
+    def _repair_sql_on_error(
+        self,
+        question: str,
+        failed_sql: str,
+        error_msg: str,
+    ) -> Optional[str]:
+        """Attempt one LLM SQL repair when SQLite rejects a column/table/syntax in AI-generated SQL."""
+        if not self.model_adapter:
+            return None
+        target_role = classify_query_model_role(question or "")
+        temporal_spec = parse_temporal_intent(question or "")
+        schema_ctx = build_schema_context(temporal_spec=temporal_spec)
+        repair_prompt = (
+            f"{schema_ctx}\n\n"
+            f"User Question: {question}\n\n"
+            f"Previous SQLite query failed:\n{failed_sql}\n\n"
+            f"SQLite error: {error_msg}\n\n"
+            "Fix the SQL query strictly following the schema above "
+            "(remember: `products` has `canonical_name` not `normalized_name`, and `bill_items` has NO `status` or `transaction_date` — join `transactions t ON bi.txn_id = t.txn_id`).\n"
+            "Return ONLY the corrected SQLite SELECT or WITH query:"
+        )
+        try:
+            res = self.model_adapter.chat_completion(
+                messages=[{"role": "user", "content": repair_prompt}],
+                role=target_role,
+                temperature=0.0,
+                think=False if target_role == "main_chat" else None,
+                agent_name="agent_financial_insights",
+                task_type="sql_error_repair",
+            )
+            if not res.get("ok"):
+                return None
+            repaired = _extract_sql_from_llm_output(str(res.get("content") or ""))
+            return repaired.strip() or None
+        except Exception:
+            return None
 
     def _synthesize_reasoning_insight(
         self,
@@ -507,7 +636,25 @@ LIMIT 100
             }
 
         try:
-            cols, rows = self.query_repo.execute_read_only_query(safe_sql, query_params)
+            try:
+                cols, rows = self.query_repo.execute_read_only_query(safe_sql, query_params)
+            except Exception as first_err:
+                err_low = str(first_err).lower()
+                can_repair = (
+                    gen_status == "ai_generated"
+                    and any(k in err_low for k in ("no such column", "no such table", "ambiguous column", "syntax error"))
+                )
+                if not can_repair:
+                    raise
+                repaired_sql = self._repair_sql_on_error(question, safe_sql, str(first_err))
+                if not repaired_sql:
+                    raise
+                rep_valid, rep_safe_sql, _ = self.validate_sql(repaired_sql)
+                if not rep_valid:
+                    raise
+                safe_sql = rep_safe_sql
+                cols, rows = self.query_repo.execute_read_only_query(safe_sql, query_params)
+
             elapsed_ms = int((time.time() - t0) * 1000)
             df = pd.DataFrame(rows, columns=cols) if rows else pd.DataFrame(columns=cols)
 
@@ -674,6 +821,17 @@ LIMIT 100
                 "message": f"Total: ₹{float(val):,.2f}"
             }
 
+        if intent_meta and intent_meta.get("type") == "top_category_and_product" and not df.empty:
+            parts = []
+            for _, r in df.iterrows():
+                parts.append(f"{r.get('metric', 'Result')}: {r.get('name', 'Unknown')} (₹{float(r.get('total_spent') or 0):,.2f})")
+            return {
+                "case": "GENERAL_RESULTS",
+                "match_count": len(df),
+                "total_spent": None,
+                "message": " | ".join(parts),
+            }
+
         return {
             "case": "GENERAL_RESULTS",
             "match_count": len(df),
@@ -737,6 +895,8 @@ LIMIT 100
             return {"type": "none"}
 
         cols = list(df.columns)
+        if "metric" in cols and "name" in cols:
+            return {"type": "table"}
         n_rows = len(df)
 
         if n_rows == 1 and len(cols) == 1:

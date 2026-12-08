@@ -606,6 +606,26 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
                   </div>
                 )}
 
+                {item.receipt_mismatch_flag && Math.abs(item.receipt_mismatch_amount || 0) > 1.0 && (
+                  <div className="p-3.5 rounded-xl bg-warning-bg border border-warning-border text-xs text-warning flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="font-bold">Itemized Sum Mismatch</p>
+                      <p>
+                        Parsed line items total{' '}
+                        <span className="font-bold">
+                          {formatCurrency(item.receipt_items_total || 0, currency)}
+                        </span>
+                        , which differs from the bill total by{' '}
+                        <span className="font-bold">
+                          {formatCurrency(Math.abs(item.receipt_mismatch_amount || 0), currency)}
+                        </span>
+                        . Please verify item quantities and line prices below.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
                 {/* Editable Bill-Level Fields */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-border-subtle">
                   <div>
@@ -745,7 +765,7 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
                         <label className="block text-[10px] font-semibold text-slate mb-0.5">Qty</label>
                         <input
                           type="number"
-                          step="0.01"
+                          step="any"
                           value={newItemDraft.qty}
                           onChange={(e) => setNewItemDraft({ ...newItemDraft, qty: e.target.value })}
                           className="w-full px-2 py-1.5 rounded-lg border border-border bg-surface text-ink tabular-nums"
@@ -891,7 +911,7 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
                                 <label className="block text-[10px] font-semibold text-slate mb-0.5">Qty</label>
                                 <input
                                   type="number"
-                                  step="0.01"
+                                  step="any"
                                   value={iDraft.quantity}
                                   disabled={!li.item_id}
                                   onChange={(e) =>

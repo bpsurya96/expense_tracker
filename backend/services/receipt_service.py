@@ -622,6 +622,7 @@ class ReceiptService:
             fees_total=reconcile["charges_total"],
             tax_total=0.0 if reconcile["tax_inclusive"] else reconcile["taxes_total"],
             discount_total=reconcile["receipt_discounts_total"],
+            round_off=reconcile.get("round_off"),
             receipt_id=receipt_id,
             replace_existing=True,
         )

@@ -22,6 +22,7 @@ class OCRPageResult(BaseModel):
     text: str = ""
     avg_confidence: float = 0.0
     lines: List[OCRLine] = Field(default_factory=list)
+    rotation_ccw: int = 0
     error: Optional[str] = None
 
 

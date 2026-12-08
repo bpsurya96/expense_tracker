@@ -134,3 +134,13 @@ def normalize_image_for_processing(
         return out_path
     except Exception as exc:
         raise ValueError(f"Unreadable or corrupted image file: {exc}")
+
+
+def rotate_image_in_place(image_path: Path, rotation_ccw: int) -> None:
+    """Rotate a working receipt JPEG in-place by 90/180/270 degrees counter-clockwise."""
+    deg = int(rotation_ccw or 0) % 360
+    if deg not in (90, 180, 270) or not image_path.is_file():
+        return
+    with Image.open(image_path) as raw_img:
+        rotated = raw_img.rotate(deg, expand=True).convert("RGB")
+        rotated.save(str(image_path), format="JPEG", quality=90)
