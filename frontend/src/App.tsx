@@ -10,6 +10,7 @@ import { InboxScreen } from './components/screens/InboxScreen';
 import { AssistantScreen } from './components/screens/AssistantScreen';
 import { ReportsScreen } from './components/screens/ReportsScreen';
 import { BudgetsScreen } from './components/screens/BudgetsScreen';
+import { CategoriesScreen } from './components/screens/CategoriesScreen';
 import { ProductsScreen } from './components/screens/ProductsScreen';
 import { BackupScreen } from './components/screens/BackupScreen';
 import { DatabaseScreen } from './components/screens/DatabaseScreen';
@@ -23,7 +24,7 @@ import { UploadReceiptModal } from './components/modals/UploadReceiptModal';
 import { ToastProvider, useToast } from './components/ui';
 
 import { api } from './lib/api';
-import { DEFAULT_TRANSACTION_CATEGORIES, DEFAULT_MICRO_CATEGORIES } from './lib/categories';
+import { DEFAULT_CATEGORIES } from './lib/categories';
 import { friendlyErrorMessage } from './lib/format';
 import { DashboardSummary, TransactionDetail, TransactionItem } from './types';
 
@@ -35,8 +36,8 @@ const AppContent: React.FC = () => {
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [currency, setCurrency] = useState<string>('₹');
-  const [categories, setCategories] = useState<string[]>(DEFAULT_TRANSACTION_CATEGORIES);
-  const [microCategories, setMicroCategories] = useState<string[]>(DEFAULT_MICRO_CATEGORIES);
+  const [activeCategories, setActiveCategories] = useState<string[]>(DEFAULT_CATEGORIES);
+  const [allCategories, setAllCategories] = useState<string[]>(DEFAULT_CATEGORIES);
   const [refreshTick, setRefreshTick] = useState<number>(0);
 
   // Modals
@@ -59,12 +60,14 @@ const AppContent: React.FC = () => {
 
   const loadSettingsPreference = useCallback(async () => {
     try {
-      const s = await api.getSettings();
+      const [s, catRes] = await Promise.all([api.getSettings(), api.getCategories(true)]);
       if (s?.currency) setCurrency(s.currency);
-      if (s?.categories?.length) setCategories(s.categories);
-      if (s?.micro_categories?.length) setMicroCategories(s.micro_categories);
+      if (catRes?.active_categories?.length) setActiveCategories(catRes.active_categories);
+      else if (s?.categories?.length) setActiveCategories(s.categories);
+      if (catRes?.category_names?.length) setAllCategories(catRes.category_names);
+      else if (s?.categories?.length) setAllCategories(s.categories);
     } catch (err) {
-      console.error('Failed to load currency preference:', err);
+      console.error('Failed to load preferences:', err);
     }
   }, []);
 
@@ -79,7 +82,8 @@ const AppContent: React.FC = () => {
   const handleRefreshAll = useCallback(() => {
     setRefreshTick((t) => t + 1);
     void loadDashboard();
-  }, [loadDashboard]);
+    void loadSettingsPreference();
+  }, [loadDashboard, loadSettingsPreference]);
 
   const handleInspectReceipt = async (txnId: string) => {
     try {
@@ -134,7 +138,7 @@ const AppContent: React.FC = () => {
           {currentTab === 'expenses' && (
             <ExpensesScreen
               currency={currency}
-              categories={categories}
+              categories={allCategories}
               currentMonth={selectedMonth}
               refreshTrigger={refreshTick}
               onOpenAddModal={() => setIsAddModalOpen(true)}
@@ -148,8 +152,7 @@ const AppContent: React.FC = () => {
           {currentTab === 'inbox' && (
             <InboxScreen
               currency={currency}
-              categories={categories}
-              microCategories={microCategories}
+              categories={activeCategories}
               onInspectReceipt={handleInspectReceipt}
               onRefreshNeeded={handleRefreshAll}
             />
@@ -159,11 +162,15 @@ const AppContent: React.FC = () => {
             <ProductsScreen
               currency={currency}
               currentMonth={selectedMonth}
-              categories={categories}
-              microCategories={microCategories}
+              categories={activeCategories}
+              filterCategories={allCategories}
               onInspectReceipt={handleInspectReceipt}
               onOpenReceiptModal={() => setIsReceiptModalOpen(true)}
             />
+          )}
+
+          {currentTab === 'categories' && (
+            <CategoriesScreen currency={currency} onCategoriesChanged={handleRefreshAll} />
           )}
 
           {currentTab === 'assistant' && <AssistantScreen currency={currency} />}
@@ -173,7 +180,7 @@ const AppContent: React.FC = () => {
           )}
 
           {currentTab === 'budgets' && (
-            <BudgetsScreen currentMonth={selectedMonth} currency={currency} categories={categories} />
+            <BudgetsScreen currentMonth={selectedMonth} currency={currency} onBudgetSaved={handleRefreshAll} />
           )}
 
           {currentTab === 'backup' && (
@@ -199,7 +206,7 @@ const AppContent: React.FC = () => {
       <AddExpenseModal
         isOpen={isAddModalOpen}
         currency={currency}
-        categories={categories}
+        categories={activeCategories}
         onClose={() => setIsAddModalOpen(false)}
         onCreated={handleRefreshAll}
       />
@@ -208,7 +215,7 @@ const AppContent: React.FC = () => {
         key={editingTxn?.txn_id || 'edit-modal'}
         isOpen={!!editingTxn}
         currency={currency}
-        categories={categories}
+        categories={activeCategories}
         transaction={editingTxn}
         onClose={() => setEditingTxn(null)}
         onUpdated={handleRefreshAll}
@@ -217,8 +224,7 @@ const AppContent: React.FC = () => {
       <UploadReceiptModal
         isOpen={isReceiptModalOpen}
         currency={currency}
-        categories={categories}
-        microCategories={microCategories}
+        categories={activeCategories}
         onClose={() => setIsReceiptModalOpen(false)}
         onCompleted={handleRefreshAll}
       />
@@ -227,7 +233,7 @@ const AppContent: React.FC = () => {
       <ReceiptDrawer
         transaction={activeReceiptTxn}
         currency={currency}
-        microCategories={microCategories}
+        categories={activeCategories}
         onClose={() => setActiveReceiptTxn(null)}
         onUpdated={(updated) => {
           setActiveReceiptTxn(updated);

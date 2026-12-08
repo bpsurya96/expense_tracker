@@ -71,7 +71,7 @@ class TransactionRepository(BaseRepository[Transaction]):
                 (BillItem.txn_id == Transaction.txn_id)
                 & or_(
                     BillItem.item_name.ilike(term),
-                    BillItem.micro_category.ilike(term),
+                    BillItem.category.ilike(term),
                 )
             )
             query = query.filter(
@@ -207,6 +207,9 @@ class TransactionRepository(BaseRepository[Transaction]):
 
         existing = self.get_by_txn_id(txn_id)
         if existing is None:
+            from backend.core.categories import resolve_category_record
+            cat_val = data.get("category") or "Misc"
+            crec = resolve_category_record(cat_val, db_or_conn=self.db)
             # Create new
             txn = Transaction(
                 txn_id=txn_id,
@@ -218,7 +221,8 @@ class TransactionRepository(BaseRepository[Transaction]):
                 final_amount=data.get("final_amount") or data.get("sms_amount"),
                 merchant=data.get("merchant"),
                 bill_amount=data.get("bill_amount"),
-                category=data.get("category") or "Misc",
+                category=cat_val,
+                category_id=data.get("category_id") or (crec["category_id"] if crec else None),
                 description=data.get("description"),
                 user_note=data.get("user_note"),
                 bill_file_id=data.get("bill_file_id"),
@@ -256,6 +260,13 @@ class TransactionRepository(BaseRepository[Transaction]):
                 if key == "final_amount" and existing.status == "APPROVED" and existing.final_amount:
                     continue
                 setattr(existing, key, val)
+                if key == "category" and "category_id" not in data:
+                    from backend.core.categories import resolve_category_record, is_non_spend_category_marker
+                    if val and not is_non_spend_category_marker(val):
+                        crec = resolve_category_record(val, db_or_conn=self.db)
+                        existing.category_id = crec["category_id"] if crec else None
+                    else:
+                        existing.category_id = None
 
             existing.updated_at = now_iso
             self.db.commit()

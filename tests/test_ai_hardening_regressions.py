@@ -260,8 +260,8 @@ class TestSQLTableAllowlistAdversarial(unittest.TestCase):
             "month_key": "2026-11",
         })
         self.conn.execute(
-            "INSERT INTO budgets (month_key, category, amount_limit, created_at, updated_at) "
-            "VALUES ('2026-11', 'Groceries', 5000.0, '2026-11-01', '2026-11-01')"
+            "INSERT INTO monthly_budgets (month_key, budget_amount, created_at, updated_at) "
+            "VALUES ('2026-11', 5000.0, '2026-11-01', '2026-11-01')"
         )
         self.conn.commit()
         self.repo = QueryRepository(self.conn, db_path=self.db_path)
@@ -272,7 +272,7 @@ class TestSQLTableAllowlistAdversarial(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_allowed_tables_and_valid_joins_succeed(self):
-        for tbl in ("transactions", "bill_items", "category_rules", "products", "product_aliases", "receipts"):
+        for tbl in ("categories", "transactions", "bill_items", "category_rules", "products", "product_aliases", "receipts", "monthly_budgets"):
             res = self.tool.execute(f"SELECT COUNT(*) AS c FROM {tbl}")
             self.assertTrue(res["ok"], res.get("error"))
 
@@ -288,19 +288,19 @@ class TestSQLTableAllowlistAdversarial(unittest.TestCase):
 
     def test_disallowed_tables_blocked_at_authorizer_and_validator(self):
         disallowed = [
-            "SELECT * FROM budgets",
+            "SELECT * FROM sync_logs",
             "SELECT * FROM ai_extraction_logs",
             "SELECT * FROM approval_history",
             "SELECT * FROM ai_model_usage_logs",
             "SELECT * FROM app_settings",
             "SELECT * FROM sqlite_master",
             "SELECT * FROM sqlite_schema",
-            'SELECT * FROM "budgets"',
+            'SELECT * FROM "monthly_sheet_history"',
             "SELECT * FROM `app_settings`",
             "SELECT * FROM [ai_extraction_logs]",
-            "WITH x AS (SELECT * FROM budgets) SELECT * FROM x",
+            "WITH x AS (SELECT * FROM sync_logs) SELECT * FROM x",
             "SELECT * FROM transactions WHERE txn_id IN (SELECT txn_id FROM approval_history)",
-            "SELECT t.* FROM (SELECT txn_id FROM transactions) t, budgets b",
+            "SELECT t.* FROM (SELECT txn_id FROM transactions) t, app_settings b",
         ]
         for sql in disallowed:
             ok, _, _ = self.tool.validate_sql(sql)
@@ -398,7 +398,7 @@ class TestSQLFallbackCorrectness(unittest.TestCase):
 
     def test_sql_validation_failure_never_executes_query(self):
         self.mock_client.list.return_value = {"models": [{"model": "qwen2.5:7b"}]}
-        self.mock_client.chat.return_value = _make_chat_resp("SELECT * FROM budgets")
+        self.mock_client.chat.return_value = _make_chat_resp("SELECT * FROM app_settings")
 
         svc = AIQueryService(db_path=self.db_path, model_adapter=self.adapter)
         try:

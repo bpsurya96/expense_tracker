@@ -60,13 +60,13 @@ class TestProductMatchingAndEmbeddings(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_01_amul_taaza_normalization_and_size_variant_guards(self):
-        norm = normalize_product_item("AMUL TAAZA TONED MILK 1L", "Dairy", line_price=60.0)
+        norm = normalize_product_item("AMUL TAAZA TONED MILK 1L", "Groceries", line_price=60.0)
         self.assertEqual(norm["original_description"], "AMUL TAAZA TONED MILK 1L")
         self.assertEqual(norm["brand"], "Amul")
         self.assertEqual(norm["variant"], "Toned")
         self.assertEqual(norm["normalized_name"], "Toned Milk")
         self.assertEqual(norm["pack_size"], "1 L")
-        self.assertEqual(norm["micro_category"], "Dairy")
+        self.assertEqual(norm["category"], "Groceries")
 
         # 500ml vs 1L are incompatible sizes; 1000ml vs 1L are compatible
         self.assertFalse(sizes_compatible("500 ml", "1 L"))
@@ -76,7 +76,7 @@ class TestProductMatchingAndEmbeddings(unittest.TestCase):
     def test_02_exact_alias_and_brand_variant_matching_skip_ai(self):
         db = self.Session()
         svc = ProductService(db)
-        svc.create_product("Toned Milk", "Dairy", variant="Toned", brand="Amul", default_unit="L")
+        svc.create_product("Toned Milk", "Groceries", variant="Toned", brand="Amul", default_unit="L")
         prod = svc.list_products()[0]
         # Update pack_size on created product
         from backend.models.models import Product, ProductAlias
@@ -88,7 +88,7 @@ class TestProductMatchingAndEmbeddings(unittest.TestCase):
             product_id=p_row.product_id,
             brand="Amul",
             variant="Toned",
-            micro_category="Dairy",
+            category="Groceries",
             source="user_correction",
             confidence=1.0,
             usage_count=1,
@@ -127,7 +127,7 @@ class TestProductMatchingAndEmbeddings(unittest.TestCase):
             canonical_name="Toned Milk",
             variant="Toned",
             brand="Amul",
-            micro_category="Dairy",
+            category="Groceries",
             default_unit="L",
             pack_size="1 L",
             embedding_json="[1.0, 0.0, 0.0]",
@@ -140,7 +140,7 @@ class TestProductMatchingAndEmbeddings(unittest.TestCase):
             canonical_name="Full Cream Milk",
             variant="Full Cream",
             brand="Mother Dairy",
-            micro_category="Dairy",
+            category="Groceries",
             default_unit="L",
             pack_size="1 L",
             embedding_json="[0.95, 0.31, 0.0]",

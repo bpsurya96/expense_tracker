@@ -21,12 +21,9 @@ if str(REPO_ROOT) not in sys.path:
 from database.connection import init_db, get_db_connection
 from database.repositories.audit_repository import AuditRepository
 from backend.core.categories import (
-    TRANSACTION_CATEGORIES,
-    MICRO_CATEGORIES,
-    validate_transaction_category_strict,
-    validate_micro_category_strict,
-    resolve_ai_transaction_category,
-    resolve_ai_micro_category,
+    DEFAULT_CATEGORIES,
+    validate_category_strict,
+    resolve_ai_category,
 )
 from backend.core.database import Base, get_db
 from backend.main import app
@@ -81,39 +78,39 @@ class TestThreeLevelCategoriesAndAI(unittest.TestCase):
         self.engine.dispose()
         self.temp_dir.cleanup()
 
-    def test_01_transaction_categories_strict_and_ai_fallback(self):
-        self.assertEqual(len(TRANSACTION_CATEGORIES), 10)
-        for cat in TRANSACTION_CATEGORIES:
-            self.assertEqual(validate_transaction_category_strict(cat), cat)
+    def test_01_unified_categories_strict_and_ai_fallback(self):
+        self.assertEqual(len(DEFAULT_CATEGORIES), 10)
+        for cat in DEFAULT_CATEGORIES:
+            self.assertEqual(validate_category_strict(cat), cat)
 
-        # Manual invalid & micro-category rejected
+        # Manual unknown / removed microcategories rejected
         with self.assertRaises(ValueError):
-            validate_transaction_category_strict("Food & Dining")
+            validate_category_strict("Food & Dining")
         with self.assertRaises(ValueError):
-            validate_transaction_category_strict("Dairy")
+            validate_category_strict("Dairy")
         with self.assertRaises(ValueError):
-            validate_transaction_category_strict("Meat & Seafood")
+            validate_category_strict("Meat & Seafood")
 
         # AI invalid falls back safely to Misc
-        self.assertEqual(resolve_ai_transaction_category("Groceries"), ("Groceries", False))
-        self.assertEqual(resolve_ai_transaction_category("Coffee Shops"), ("Misc", True))
-        self.assertEqual(resolve_ai_transaction_category("Dairy"), ("Misc", True))
-        self.assertEqual(resolve_ai_transaction_category("Not a Spend / Transfer"), ("Misc", True))
+        self.assertEqual(resolve_ai_category("Groceries"), ("Groceries", False))
+        self.assertEqual(resolve_ai_category("Coffee Shops"), ("Misc", True))
+        self.assertEqual(resolve_ai_category("Dairy"), ("Misc", True))
+        self.assertEqual(resolve_ai_category("Not a Spend / Transfer"), ("Misc", True))
 
-    def test_02_micro_categories_include_meat_and_seafood_and_never_confuse(self):
-        self.assertIn("Meat & Seafood", MICRO_CATEGORIES)
-        self.assertEqual(len(MICRO_CATEGORIES), 10)
-        for mc in MICRO_CATEGORIES:
-            self.assertEqual(validate_micro_category_strict(mc), mc)
-
-        with self.assertRaises(ValueError):
-            validate_micro_category_strict("Groceries")
-        with self.assertRaises(ValueError):
-            validate_micro_category_strict("UnknownMicro")
-
-        self.assertEqual(resolve_ai_micro_category("Meat & Seafood"), ("Meat & Seafood", False))
-        self.assertEqual(resolve_ai_micro_category("Groceries"), ("Misc", True))
-        self.assertEqual(resolve_ai_micro_category("RandomStuff"), ("Misc", True))
+    def test_02_unified_categories_accept_active_custom_category(self):
+        conn = get_db_connection(self.db_path)
+        audit = AuditRepository(conn)
+        conn.execute(
+            """
+            INSERT INTO categories (category_id, category_name, normalized_name, is_system, is_active, created_at, updated_at)
+            VALUES ('cat_pet_care', 'Pet Care', 'pet care', 0, 1, '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')
+            """
+        )
+        conn.commit()
+        self.assertEqual(validate_category_strict("  pet   care  ", db_or_conn=conn), "Pet Care")
+        self.assertEqual(resolve_ai_category("Pet Care", db_or_conn=conn), ("Pet Care", False))
+        self.assertEqual(resolve_ai_category("RandomStuff", db_or_conn=conn), ("Misc", True))
+        conn.close()
 
     def test_03_api_rejects_invalid_manual_category_and_preserves_legacy(self):
         def _override_db():
@@ -151,11 +148,10 @@ class TestThreeLevelCategoriesAndAI(unittest.TestCase):
             })
             self.assertEqual(bad_res.status_code, 422)
 
-            # Invalid budget category -> 422
+            # Invalid negative overall monthly budget -> 422
             bad_budget = client.post("/api/v1/budgets", json={
                 "month_key": "2026-11",
-                "category": "InvalidCategory",
-                "amount_limit": 5000.0,
+                "budget_amount": -100.0,
             })
             self.assertEqual(bad_budget.status_code, 422)
 
@@ -165,11 +161,11 @@ class TestThreeLevelCategoriesAndAI(unittest.TestCase):
             self.assertEqual(upd_res.json()["category"], "Food & Dining")
             self.assertEqual(upd_res.json()["amount"], 160.0)
 
-            # Categories endpoint exposes canonical lists
+            # Categories endpoint exposes unified canonical list
             cat_res = client.get("/api/v1/categories")
             self.assertEqual(cat_res.status_code, 200)
-            self.assertEqual(cat_res.json()["transaction_categories"], list(TRANSACTION_CATEGORIES))
-            self.assertEqual(cat_res.json()["micro_categories"], list(MICRO_CATEGORIES))
+            self.assertEqual(cat_res.json()["active_categories"], list(DEFAULT_CATEGORIES))
+            self.assertEqual(cat_res.json()["category_names"], list(DEFAULT_CATEGORIES))
 
             # Merchant rules reject invalid category
             conn = get_db_connection(self.db_path)
@@ -211,10 +207,10 @@ class TestThreeLevelCategoriesAndAI(unittest.TestCase):
                 is_spend=True,
                 confidence=0.95,
                 items=[
-                    ParsedItem(name="MILK 2 LTR", category="Dairy", qty=2, unit="L", price=120.0),
-                    ParsedItem(name="EGGS 12 PCS", category="Dairy", qty=12, unit="pcs", price=90.0),
-                    ParsedItem(name="FRESH CHICKEN 1KG", category="Meat & Seafood", qty=1, unit="kg", price=260.0),
-                    ParsedItem(name="RICE 5KG", category="Pantry", qty=5, unit="kg", price=300.0),
+                    ParsedItem(name="MILK 2 LTR", category="Groceries", qty=2, unit="L", price=120.0),
+                    ParsedItem(name="EGGS 12 PCS", category="Groceries", qty=12, unit="pcs", price=90.0),
+                    ParsedItem(name="FRESH CHICKEN 1KG", category="Groceries", qty=1, unit="kg", price=260.0),
+                    ParsedItem(name="RICE 5KG", category="Groceries", qty=5, unit="kg", price=300.0),
                 ],
             ),
             "model": "qwen3.5:4b",
@@ -227,14 +223,14 @@ class TestThreeLevelCategoriesAndAI(unittest.TestCase):
         self.assertEqual(items[0]["original_description"], "MILK 2 LTR")
         self.assertEqual(items[0]["normalized_name"], "Milk")
         self.assertEqual(items[2]["normalized_name"], "Chicken")
-        self.assertEqual(items[2]["category"], "Meat & Seafood")
+        self.assertEqual(items[2]["category"], "Groceries")
 
 
 class TestProductNormalisationAndReconciliation(unittest.TestCase):
     def test_01_normalisation_and_variant_preservation(self):
         # Standard Milk normalises cleanly
-        m1 = normalize_product_item("MILK 1 LTR", "Dairy", line_price=60.0)
-        m2 = normalize_product_item("Milk 500ML", "Dairy", line_price=30.0)
+        m1 = normalize_product_item("MILK 1 LTR", "Groceries", line_price=60.0)
+        m2 = normalize_product_item("Milk 500ML", "Groceries", line_price=30.0)
         self.assertEqual(m1["normalized_name"], "Milk")
         self.assertEqual(m2["normalized_name"], "Milk")
         self.assertEqual(m2["normalized_quantity"], 0.5)
@@ -242,22 +238,22 @@ class TestProductNormalisationAndReconciliation(unittest.TestCase):
         self.assertEqual(m1["original_description"], "MILK 1 LTR")
 
         # Variants are NEVER merged
-        toned = normalize_product_item("Toned Milk 1L", "Dairy", line_price=58.0)
-        full_cream = normalize_product_item("Full Cream Milk 1L", "Dairy", line_price=68.0)
-        cow = normalize_product_item("Cow Milk 1L", "Dairy", line_price=72.0)
-        buffalo = normalize_product_item("Buffalo Milk 1L", "Dairy", line_price=80.0)
+        toned = normalize_product_item("Toned Milk 1L", "Groceries", line_price=58.0)
+        full_cream = normalize_product_item("Full Cream Milk 1L", "Groceries", line_price=68.0)
+        cow = normalize_product_item("Cow Milk 1L", "Groceries", line_price=72.0)
+        buffalo = normalize_product_item("Buffalo Milk 1L", "Groceries", line_price=80.0)
         self.assertNotEqual(toned["normalized_name"], full_cream["normalized_name"])
         self.assertNotEqual(cow["normalized_name"], buffalo["normalized_name"])
 
-        eggs = normalize_product_item("EGGS 12 PCS", "Dairy", line_price=90.0)
-        brown_eggs = normalize_product_item("Brown Eggs 6 PCS", "Dairy", line_price=75.0)
+        eggs = normalize_product_item("EGGS 12 PCS", "Groceries", line_price=90.0)
+        brown_eggs = normalize_product_item("Brown Eggs 6 PCS", "Groceries", line_price=75.0)
         self.assertEqual(eggs["normalized_name"], "Eggs")
         self.assertEqual(brown_eggs["normalized_name"], "Brown Eggs")
 
-        chkn1 = normalize_product_item("FRESH CHICKEN 1KG", "Meat & Seafood", line_price=260.0)
-        chkn2 = normalize_product_item("CHKN 500 GM", "Meat & Seafood", line_price=135.0)
-        chkn_breast = normalize_product_item("Chicken Breast 500g", "Meat & Seafood", line_price=190.0)
-        whole_chkn = normalize_product_item("Whole Chicken 1KG", "Meat & Seafood", line_price=240.0)
+        chkn1 = normalize_product_item("FRESH CHICKEN 1KG", "Groceries", line_price=260.0)
+        chkn2 = normalize_product_item("CHKN 500 GM", "Groceries", line_price=135.0)
+        chkn_breast = normalize_product_item("Chicken Breast 500g", "Groceries", line_price=190.0)
+        whole_chkn = normalize_product_item("Whole Chicken 1KG", "Groceries", line_price=240.0)
         self.assertEqual(chkn1["normalized_name"], "Chicken")
         self.assertEqual(chkn2["normalized_name"], "Chicken")
         self.assertEqual(chkn2["normalized_quantity"], 0.5)
@@ -265,15 +261,15 @@ class TestProductNormalisationAndReconciliation(unittest.TestCase):
         self.assertEqual(chkn_breast["normalized_name"], "Chicken Breast")
         self.assertEqual(whole_chkn["normalized_name"], "Whole Chicken")
 
-        basmati = normalize_product_item("India Gate Basmati Rice 5KG", "Pantry", line_price=550.0)
-        reg_rice = normalize_product_item("Rice 5KG", "Pantry", line_price=300.0)
+        basmati = normalize_product_item("India Gate Basmati Rice 5KG", "Groceries", line_price=550.0)
+        reg_rice = normalize_product_item("Rice 5KG", "Groceries", line_price=300.0)
         self.assertEqual(basmati["normalized_name"], "Basmati Rice")
         self.assertEqual(basmati["brand"], "India Gate")
         self.assertEqual(reg_rice["normalized_name"], "Rice")
 
-        tom = normalize_product_item("TOMATO 1 KG", "Fruits & Veg", line_price=40.0)
+        tom = normalize_product_item("TOMATO 1 KG", "Groceries", line_price=40.0)
         self.assertEqual(tom["normalized_name"], "Tomato")
-        self.assertEqual(tom["micro_category"], "Fruits & Veg")
+        self.assertEqual(tom["category"], "Groceries")
 
     def test_02_receipt_reconciliation_fees_discounts_and_mismatch(self):
         rec_ok = compute_receipt_reconciliation(
@@ -345,9 +341,9 @@ class TestProductAnalyticsAndIntegration(unittest.TestCase):
             receipt_date="2026-11-15",
             auto_link=True,
             items=[
-                {"name": "MILK 2L", "category": "Dairy", "qty": 2, "unit": "L", "price": 120.0},
-                {"name": "EGGS 12 PCS", "category": "Dairy", "qty": 12, "unit": "pcs", "price": 90.0},
-                {"name": "Delivery Fee", "category": "Fees", "qty": 1, "unit": "pcs", "price": 7.0},
+                {"name": "MILK 2L", "category": "Groceries", "qty": 2, "unit": "L", "price": 120.0},
+                {"name": "EGGS 12 PCS", "category": "Groceries", "qty": 12, "unit": "pcs", "price": 90.0},
+                {"name": "Delivery Fee", "category": "Misc", "qty": 1, "unit": "pcs", "price": 7.0},
             ],
         )
         self.assertEqual(res["action"], "LINKED_TO_EXISTING")
@@ -366,7 +362,7 @@ class TestProductAnalyticsAndIntegration(unittest.TestCase):
             receipt_date="2026-11-15",
             auto_link=True,
             create_if_unmatched=False,
-            items=[{"name": "Milk 1L", "category": "Dairy", "qty": 1, "unit": "L", "price": 60.0}],
+            items=[{"name": "Milk 1L", "category": "Groceries", "qty": 1, "unit": "L", "price": 60.0}],
         )
         self.assertEqual(uncertain["action"], "NEEDS_CONFIRMATION")
         self.assertGreaterEqual(len(uncertain["candidates"]), 1)
@@ -398,15 +394,15 @@ class TestProductAnalyticsAndIntegration(unittest.TestCase):
         db.commit()
 
         prod_svc.save_transaction_items("t_sep", [
-            {"name": "MILK 2 LTR", "category": "Dairy", "qty": 2, "unit": "L", "price": 110.0},
+            {"name": "MILK 2 LTR", "category": "Groceries", "qty": 2, "unit": "L", "price": 110.0},
         ])
         prod_svc.save_transaction_items("t_oct", [
-            {"name": "Milk 2L", "category": "Dairy", "qty": 2, "unit": "L", "price": 110.0},
+            {"name": "Milk 2L", "category": "Groceries", "qty": 2, "unit": "L", "price": 110.0},
         ])
         prod_svc.save_transaction_items("t_nov", [
-            {"name": "MILK 1 LTR", "category": "Dairy", "qty": 1, "unit": "L", "price": 58.0},
-            {"name": "Toned Milk 1L", "category": "Dairy", "qty": 1, "unit": "L", "price": 56.0},
-            {"name": "FRESH CHICKEN 1KG", "category": "Meat & Seafood", "qty": 1, "unit": "kg", "price": 260.0},
+            {"name": "MILK 1 LTR", "category": "Groceries", "qty": 1, "unit": "L", "price": 58.0},
+            {"name": "Toned Milk 1L", "category": "Groceries", "qty": 1, "unit": "L", "price": 56.0},
+            {"name": "FRESH CHICKEN 1KG", "category": "Food", "qty": 1, "unit": "kg", "price": 260.0},
             {"name": "MYSORE PAK SPECIAL", "category": "Misc", "qty": 1, "unit": "pcs", "price": 62.0},
         ])
 
@@ -441,12 +437,12 @@ class TestProductAnalyticsAndIntegration(unittest.TestCase):
         self.assertEqual(len(hist["purchases"]), 3)
         self.assertEqual(hist["stats"]["latest_unit_price"], 58.0)
 
-        # User correction on 'MYSORE PAK SPECIAL' -> Snacks / 'Mysore Pak' is learned for future receipts!
+        # User correction on 'MYSORE PAK SPECIAL' -> Food / 'Mysore Pak' is learned for future receipts!
         mysore_item = db.query(BillItem).filter(BillItem.original_description == "MYSORE PAK SPECIAL").first()
         self.assertIsNotNone(mysore_item)
         prod_svc.update_receipt_item(mysore_item.item_id, {
             "normalized_name": "Mysore Pak",
-            "micro_category": "Snacks",
+            "category": "Food",
             "verified_by_user": True,
         }, save_alias=True)
 
@@ -469,12 +465,13 @@ class TestProductAnalyticsAndIntegration(unittest.TestCase):
         ])
         new_item = db.query(BillItem).filter(BillItem.txn_id == "t_nov2").first()
         self.assertEqual(new_item.normalized_name, "Mysore Pak")
-        self.assertEqual(new_item.micro_category, "Snacks")
+        self.assertEqual(new_item.category, "Food")
 
-        # Filtering by micro_category='Meat & Seafood' returns only Chicken
-        meat_only = ProductAnalyticsService(db).get_analytics(micro_category="Meat & Seafood")
-        self.assertEqual(len(meat_only["products"]), 1)
-        self.assertEqual(meat_only["products"][0]["product_name"], "Chicken")
+        # Filtering by category='Food' returns Chicken and Mysore Pak (not Groceries Milk)
+        food_only = ProductAnalyticsService(db).get_analytics(category="Food")
+        food_names = {p["product_name"] for p in food_only["products"]}
+        self.assertIn("Chicken", food_names)
+        self.assertNotIn("Milk", food_names)
 
         db.close()
 
@@ -495,8 +492,8 @@ class TestProductAnalyticsAndIntegration(unittest.TestCase):
         ))
         db.commit()
         prod_svc.save_transaction_items("tx_sheet_1", [
-            {"name": "Farm Milk A", "category": "Dairy", "qty": 1, "unit": "L", "price": 60.0},
-            {"name": "Milk", "category": "Dairy", "qty": 2, "unit": "L", "price": 120.0},
+            {"name": "Farm Milk A", "category": "Groceries", "qty": 1, "unit": "L", "price": 60.0},
+            {"name": "Milk", "category": "Groceries", "qty": 2, "unit": "L", "price": 120.0},
         ])
 
         p_a = db.query(Product).filter(Product.canonical_name == "A").first() or db.query(Product).filter(Product.canonical_name.ilike("%Milk A%")).first()

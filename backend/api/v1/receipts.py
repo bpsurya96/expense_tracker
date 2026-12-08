@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
-from backend.core.categories import validate_micro_category_strict, validate_transaction_category_strict
+from backend.core.categories import validate_category_strict
 from backend.core.database import get_db
 from backend.services.product_service import ProductService
 from backend.services.receipt_service import ReceiptService
@@ -28,7 +28,7 @@ class ReceiptItemInput(BaseModel):
     brand: Optional[str] = None
     variant: Optional[str] = None
     pack_size: Optional[str] = None
-    micro_category: str = Field(default="Misc")
+    category: str = Field(default="Misc")
     qty: float = Field(default=1.0, gt=0)
     unit: str = Field(default="pcs")
     unit_price: Optional[float] = None
@@ -41,10 +41,10 @@ class ReceiptItemInput(BaseModel):
     match_confidence: Optional[float] = None
     match_reason: Optional[str] = None
 
-    @field_validator("micro_category")
+    @field_validator("category")
     @classmethod
-    def check_micro_category(cls, v: str) -> str:
-        return validate_micro_category_strict(v)
+    def check_category(cls, v: str) -> str:
+        return validate_category_strict(v)
 
 
 class ReceiptDiscountInput(BaseModel):
@@ -90,9 +90,9 @@ class ReceiptConfirmRequest(BaseModel):
     @field_validator("category")
     @classmethod
     def check_category(cls, v: Optional[str]) -> Optional[str]:
-        if v is None or not v.strip():
+        if v is None or not v.strip() or v.strip() == "__ignore__":
             return None
-        return validate_transaction_category_strict(v)
+        return validate_category_strict(v)
 
 
 class ReceiptPayloadRequest(BaseModel):
@@ -113,13 +113,13 @@ class ReceiptPayloadRequest(BaseModel):
     @field_validator("category")
     @classmethod
     def check_category(cls, v: str) -> str:
-        return validate_transaction_category_strict(v)
+        return validate_category_strict(v)
 
 
 class ReceiptItemUpdateRequest(BaseModel):
     item_name: Optional[str] = None
     normalized_name: Optional[str] = None
-    micro_category: Optional[str] = None
+    category: Optional[str] = None
     brand: Optional[str] = None
     variant: Optional[str] = None
     quantity: Optional[float] = Field(default=None, gt=0)
@@ -129,12 +129,12 @@ class ReceiptItemUpdateRequest(BaseModel):
     verified_by_user: Optional[bool] = True
     save_alias: bool = True
 
-    @field_validator("micro_category")
+    @field_validator("category")
     @classmethod
-    def check_micro_category(cls, v: Optional[str]) -> Optional[str]:
+    def check_category(cls, v: Optional[str]) -> Optional[str]:
         if v is None:
             return None
-        return validate_micro_category_strict(v)
+        return validate_category_strict(v)
 
 
 @router.get("/match-candidates")
@@ -234,7 +234,7 @@ def ingest_structured_receipt(payload: ReceiptPayloadRequest, db: Session = Depe
                 "normalized_name": i.normalized_name,
                 "brand": i.brand,
                 "variant": i.variant,
-                "category": i.micro_category,
+                "category": i.category,
                 "qty": i.qty,
                 "unit": i.unit,
                 "unit_price": i.unit_price,
@@ -306,7 +306,7 @@ def add_transaction_item(txn_id: str, payload: ReceiptItemInput, db: Session = D
                 "normalized_name": payload.normalized_name,
                 "brand": payload.brand,
                 "variant": payload.variant,
-                "category": payload.micro_category,
+                "category": payload.category,
                 "qty": payload.qty,
                 "unit": payload.unit,
                 "unit_price": payload.unit_price,

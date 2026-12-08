@@ -19,7 +19,8 @@ The application is structured into **8 dedicated screens**, accessible via the l
 │ 📥 Inbox         │ ── Screen C: Incoming transaction triage, mismatch detection, 1-click approvals
 │ 🤖 AI Assistant  │ ── Screen D: Natural-language conversational finance chat with charts
 │ 📈 Reports       │ ── Screen E: Monthly spending trends, category breakdown tables, CSV export
-│ 🎯 Budgets       │ ── Screen F: Monthly and category limit tracking with pacing gauge
+│ 🎯 Monthly Budget │ ── Single overall monthly budget tracker & historical comparison
+│ 🏷️ Categories     │ ── Add, rename, activate/deactivate, and safely delete/reassign categories
 │ 🛡️ Backup        │ ── Screen G: Data health audit, 1-click safe backups, recovery pipeline
 │ ⚙️ Settings      │ ── Screen H: Currency preferences, local AI model status, integration checks
 └──────────────────┘
@@ -114,18 +115,18 @@ Comprehensive periodic reporting and export capabilities:
 
 ---
 
-### Screen F: Budget Management
-Proactive budget planning to keep spending under control:
-- **Monthly Budget Target**:
-  - Set an overall monthly limit with an easy-to-use editor.
-- **Category-Wise Spending Limits**:
-  - Assign specific budget caps to individual categories (e.g. ₹10,000 for Groceries, ₹5,000 for Dining Out).
-- **Month Pacing Tracker**:
-  - Compares the percentage of days elapsed in the month against the percentage of budget consumed.
+### Screen F: Overall Monthly Budget Management
+Simple single-cap monthly budget planning and historical comparison:
+- **Overall Monthly Budget Target**:
+  - Set or update one overall spending budget per `YYYY-MM` month (e.g. ₹50,000).
+- **Deterministic Tracking**:
+  - Displays Total Spent, Remaining Budget, Utilization %, progress bar, and actual category spend breakdown (computed exclusively from approved spend transactions excluding transfers, refunds, pending/ignored entries, and credit card bill payments).
 - **Visual Health Tags**:
-  - `Healthy` (Green): Spending is well within projected limits.
-  - `Warning` (Amber): Spending has exceeded 80% of the category limit.
-  - `Over Budget` (Red): Category limit has been breached, alerting you immediately.
+  - `ON_TRACK` (Green): Spending is safely below the monthly budget.
+  - `WARNING` (Amber): Spending has reached 85%+ of the monthly budget.
+  - `EXCEEDED` (Red): Monthly budget has been breached, showing an immediate over-budget alert.
+- **Historical Budget vs. Actual Trend**:
+  - Month-by-month comparison chart and table tracking budget adherence over time.
 
 ---
 
@@ -169,7 +170,7 @@ BPS Expense uses an extensible multi-agent architecture located in `backend/ai/`
 | **Agent 1: Categorisation** | `agents/categorisation_agent.py` | Assigns standard categories, applies SQLite keyword rules, and flags duplicate transactions. |
 | **Agent 2: Receipt Vision** | `agents/receipt_agent.py` | Reads receipt photos, extracts merchant, printed grand total, and itemized grocery breakdowns. |
 | **Agent 3: Financial Insights** | `agents/insights_agent.py` | Computes period-over-period comparisons, spending velocity, and unusual spend anomalies. |
-| **Agent 4: Budget Planner** | `agents/budget_agent.py` | Monitors spending pacing and suggests realistic budget allocations. |
+| **Agent 4: Budget Planner** | `agents/budget_agent.py` | Computes deterministic overall monthly budget status, remaining headroom, and multi-month comparisons. |
 | **Agent 5: Conversational Assistant**| `agents/conversational_agent.py` | Translates natural-language queries into safe SQL, executes queries, and formats answers with charts. |
 | **Agent 6: Data Health & Backup** | `agents/data_health_agent.py` | Audits database integrity, checks backup timestamps, and assists with disaster recovery explanations. |
 

@@ -21,7 +21,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 from config import DB_PATH
-from backend.core.categories import TRANSACTION_CATEGORIES, MICRO_CATEGORIES
+from backend.core.categories import DEFAULT_CATEGORIES, get_active_categories
 from backend.workers.sync_worker import SyncWorker
 
 # ── Column indices (1-based, matching Inbox Queue headers) ──────────────────
@@ -55,7 +55,7 @@ CATEGORIES = Literal[
 
 class BillItem(BaseModel):
     name: str = Field(description="Exact or clean item name, e.g. 'Amul Taaza Milk 500ml', 'Zepto Delivery Fee'")
-    category: str = Field(description="Micro category: " + ", ".join(MICRO_CATEGORIES))
+    category: str = Field(description="Active category name, e.g.: " + ", ".join(DEFAULT_CATEGORIES))
     qty: float = Field(default=1.0, description="Quantity or count purchased")
     unit: str = Field(default="pcs", description="Unit if mentioned: kg, g, L, ml, pcs, pack, etc.")
     price: float = Field(description="Total price in INR for this line item")

@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from sqlalchemy.orm import Session
 
-from backend.core.categories import validate_transaction_category_strict
+from backend.core.categories import validate_category_strict, resolve_category_record
 from backend.models.models import Transaction
 from backend.repositories.transaction_repository import TransactionRepository
 from backend.repositories.bill_item_repository import BillItemRepository
@@ -189,7 +189,7 @@ class TransactionService:
                     "product_id": itm.product_id,
                     "brand": itm.brand,
                     "variant": itm.variant,
-                    "micro_category": itm.micro_category,
+                    "category": itm.category or "Misc",
                     "quantity": itm.quantity,
                     "unit": itm.unit,
                     "normalized_quantity": itm.normalized_quantity,
@@ -217,7 +217,8 @@ class TransactionService:
         date_str = data.get("date") or datetime.now().strftime("%Y-%m-%d")
         month_key = date_str[:7]
         amount = float(data.get("amount") or 0.0)
-        validated_category = validate_transaction_category_strict(data.get("category", "Misc"))
+        validated_category = validate_category_strict(data.get("category", "Misc"), db_or_conn=self.db)
+        crec = resolve_category_record(validated_category, db_or_conn=self.db)
 
         txn = Transaction(
             txn_id=txn_id,
@@ -230,6 +231,7 @@ class TransactionService:
             merchant=data.get("merchant", "Custom Spend"),
             bill_amount=amount if data.get("bill_link") else None,
             category=validated_category,
+            category_id=crec["category_id"] if crec else None,
             description=data.get("description", data.get("note", "")),
             user_note=data.get("note", ""),
             bill_link=data.get("bill_link", ""),
@@ -256,7 +258,9 @@ class TransactionService:
         if "merchant" in data and data["merchant"]:
             txn.merchant = data["merchant"]
         if "category" in data and data["category"] is not None:
-            txn.category = validate_transaction_category_strict(data["category"])
+            txn.category = validate_category_strict(data["category"], db_or_conn=self.db)
+            crec = resolve_category_record(txn.category, db_or_conn=self.db)
+            txn.category_id = crec["category_id"] if crec else None
         if "amount" in data and data["amount"] is not None:
             txn.final_amount = float(data["amount"])
         if "payment_mode" in data and data["payment_mode"]:

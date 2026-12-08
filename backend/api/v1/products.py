@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from backend.core.config import settings
-from backend.core.categories import validate_micro_category_strict, MICRO_CATEGORIES
+from backend.core.categories import validate_category_strict, get_all_categories, get_active_categories
 from backend.core.database import get_db
 from backend.services.product_service import ProductService
 from backend.services.product_analytics_service import ProductAnalyticsService
@@ -21,31 +21,31 @@ router = APIRouter(prefix="/products", tags=["Products & Analytics"])
 
 class ProductCreateRequest(BaseModel):
     canonical_name: str = Field(min_length=1)
-    micro_category: str = Field(default="Misc")
+    category: str = Field(default="Misc")
     variant: str = ""
     brand: str = ""
     default_unit: str = "pcs"
 
-    @field_validator("micro_category")
+    @field_validator("category")
     @classmethod
-    def check_micro_category(cls, v: str) -> str:
-        return validate_micro_category_strict(v)
+    def check_category(cls, v: str) -> str:
+        return validate_category_strict(v)
 
 
 class ProductUpdateRequest(BaseModel):
     canonical_name: Optional[str] = None
-    micro_category: Optional[str] = None
+    category: Optional[str] = None
     variant: Optional[str] = None
     brand: Optional[str] = None
     default_unit: Optional[str] = None
     needs_review: Optional[bool] = None
 
-    @field_validator("micro_category")
+    @field_validator("category")
     @classmethod
-    def check_micro_category(cls, v: Optional[str]) -> Optional[str]:
+    def check_category(cls, v: Optional[str]) -> Optional[str]:
         if v is None:
             return None
-        return validate_micro_category_strict(v)
+        return validate_category_strict(v)
 
 
 class ProductMergeRequest(BaseModel):
@@ -59,7 +59,6 @@ def get_product_analytics(
     end_date: Optional[str] = Query(None),
     month: Optional[str] = Query(None),
     category: Optional[str] = Query(None),
-    micro_category: Optional[str] = Query(None),
     product: Optional[str] = Query(None),
     merchant: Optional[str] = Query(None),
     brand: Optional[str] = Query(None),
@@ -73,7 +72,6 @@ def get_product_analytics(
         end_date=end_date,
         month=month,
         category=category,
-        micro_category=micro_category,
         product=product,
         merchant=merchant,
         brand=brand,
@@ -85,13 +83,18 @@ def get_product_analytics(
 @router.get("")
 def list_products(
     search: Optional[str] = Query(None),
-    micro_category: Optional[str] = Query(None),
+    category: Optional[str] = Query(None),
     needs_review: Optional[bool] = Query(None),
     db: Session = Depends(get_db),
 ):
     svc = ProductService(db)
-    items = svc.list_products(search=search, micro_category=micro_category, needs_review=needs_review)
-    return {"products": items, "count": len(items), "micro_categories": list(MICRO_CATEGORIES)}
+    items = svc.list_products(search=search, category=category, needs_review=needs_review)
+    return {
+        "products": items,
+        "count": len(items),
+        "categories": get_all_categories(db),
+        "active_categories": get_active_categories(db),
+    }
 
 
 @router.post("")
@@ -100,7 +103,7 @@ def create_product(payload: ProductCreateRequest, db: Session = Depends(get_db))
     try:
         prod = svc.create_product(
             canonical_name=payload.canonical_name,
-            micro_category=payload.micro_category,
+            category=payload.category,
             variant=payload.variant,
             brand=payload.brand,
             default_unit=payload.default_unit,

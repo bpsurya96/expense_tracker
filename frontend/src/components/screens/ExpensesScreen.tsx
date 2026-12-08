@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../../lib/api';
-import { DEFAULT_TRANSACTION_CATEGORIES } from '../../lib/categories';
+import { DEFAULT_CATEGORIES } from '../../lib/categories';
 import { formatCurrency, formatDate, friendlyErrorMessage } from '../../lib/format';
 import { TransactionItem } from '../../types';
 import {
@@ -38,7 +38,7 @@ interface ExpensesScreenProps {
 
 export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
   currency,
-  categories = DEFAULT_TRANSACTION_CATEGORIES,
+  categories = DEFAULT_CATEGORIES,
   currentMonth,
   refreshTrigger,
   onOpenAddModal,

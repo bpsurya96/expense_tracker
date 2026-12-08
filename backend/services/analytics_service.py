@@ -8,7 +8,8 @@ from typing import Dict, Any, Optional
 from sqlalchemy.orm import Session
 from sqlalchemy import func, desc
 
-from backend.models.models import Transaction, Budget
+from backend.models.models import Transaction, MonthlyBudget
+from backend.services.budget_service import BudgetService
 from backend.services.backup_service import BackupDomainService
 from backend.services.product_analytics_service import ProductAnalyticsService
 
@@ -49,13 +50,11 @@ class AnalyticsService:
         delta_amt = round(float(this_month_spent) - float(last_month_spent), 2)
         delta_pct = round((delta_amt / float(last_month_spent) * 100), 1) if float(last_month_spent) > 0 else 0.0
 
-        # 3. Total Monthly Budget & Remaining
-        total_budget = self.db.query(
-            func.coalesce(func.sum(Budget.amount_limit), 0.0)
-        ).filter(Budget.month_key == month_key).scalar() or 0.0
-
-        remaining_budget = max(0.0, float(total_budget) - float(this_month_spent))
-        budget_utilization = round((float(this_month_spent) / float(total_budget) * 100), 1) if float(total_budget) > 0 else 0.0
+        # 3. Overall Monthly Budget & Remaining (single monthly budget with authoritative spend rules)
+        budget_overview = BudgetService(self.db).get_budget_overview(month_key=month_key)
+        total_budget = float(budget_overview["budget_amount"])
+        remaining_budget = float(budget_overview["remaining_budget"])
+        budget_utilization = float(budget_overview["utilization_pct"])
 
         # 4. Pending Approval Count in Inbox
         pending_count = self.db.query(Transaction).filter(
@@ -137,13 +136,13 @@ class AnalyticsService:
         except Exception:
             backup_health = None
 
-        # 10. Product & Micro-Category Summary Preview (no double counting)
+        # 10. Product & Item Category Summary Preview (no double counting)
         try:
             prod_analytics = ProductAnalyticsService(self.db).get_analytics(month=month_key)
             product_summary_preview = {
                 "total_product_spend": prod_analytics["summary"]["total_product_spend"],
                 "distinct_products": prod_analytics["summary"]["distinct_products"],
-                "micro_categories": prod_analytics["micro_categories"][:6],
+                "categories": prod_analytics["categories"][:6],
                 "top_products": prod_analytics["products"][:5],
             }
         except Exception:
@@ -156,6 +155,9 @@ class AnalyticsService:
             "delta_amount": delta_amt,
             "delta_percentage": delta_pct,
             "total_budget": float(total_budget),
+            "is_budget_configured": bool(budget_overview["is_configured"]),
+            "is_over_budget": bool(budget_overview["is_exceeded"]),
+            "budget_status": budget_overview["status"],
             "remaining_budget": remaining_budget,
             "budget_utilization_pct": budget_utilization,
             "pending_count": pending_count,

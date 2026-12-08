@@ -14,12 +14,19 @@ __pycache__/
 *.lock
 data/*.lock
 
-# Database
+# Database & User Media
+expenses.db
 data/*.db
 data/*.db-shm
 data/*.db-wal
 data/*.db-journal
 data/backups/
+data/receipts/
+data/restored_bills/
+
+# Build & Cache
+frontend/dist/
+.pytest_cache/
 
 # OS
 .DS_Store

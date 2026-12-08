@@ -32,8 +32,8 @@ export interface LineItem {
   product_id?: string | null;
   brand?: string | null;
   variant?: string | null;
-  micro_category?: string;
   category?: string;
+  category_id?: string | null;
   quantity?: number;
   unit?: string;
   normalized_quantity?: number | null;
@@ -130,11 +130,33 @@ export interface BackupStatus {
   validation_errors: string[];
 }
 
+export interface CategoryItem {
+  category_id: string;
+  category_name: string;
+  normalized_name: string;
+  is_system: boolean;
+  is_active: boolean;
+  transaction_count: number;
+  item_count: number;
+  product_count: number;
+  total_spent: number;
+  item_spent: number;
+  can_delete: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CategoriesResponse {
+  categories: CategoryItem[];
+  active_categories: string[];
+  category_names: string[];
+}
+
 export interface DashboardProductOverview {
   total_product_spend: number;
   distinct_products: number;
-  micro_categories: {
-    micro_category: string;
+  categories: {
+    category: string;
     spent: number;
     percentage: number;
     item_count: number;
@@ -143,7 +165,7 @@ export interface DashboardProductOverview {
   top_products: {
     product_id: string;
     display_name: string;
-    micro_category: string;
+    category: string;
     total_spent: number;
     purchase_count: number;
     formatted_quantity: string;
@@ -157,6 +179,9 @@ export interface DashboardSummary {
   delta_amount: number;
   delta_percentage: number;
   total_budget: number;
+  is_budget_configured?: boolean;
+  is_over_budget?: boolean;
+  budget_status?: string;
   remaining_budget: number;
   budget_utilization_pct: number;
   pending_count: number;
@@ -168,29 +193,42 @@ export interface DashboardSummary {
   product_overview?: DashboardProductOverview | null;
 }
 
-export interface CategoryBudget {
-  category: string;
-  limit: number;
-  spent: number;
-  remaining: number;
+export interface BudgetHistoryPoint {
+  month_key: string;
+  budget_amount: number;
+  actual_spent: number;
+  remaining_budget: number;
   utilization_pct: number;
-  exact_utilization: number;
-  status: string;
-  color: string;
+  is_exceeded: boolean;
+  is_configured: boolean;
+  transaction_count: number;
+  notes?: string | null;
+}
+
+export interface BudgetCategoryBreakdownItem {
+  category: string;
+  spent: number;
+  count: number;
+  share_pct: number;
 }
 
 export interface BudgetOverview {
   month_key: string;
+  currency: string;
+  budget_amount: number;
   total_budget: number;
+  is_configured: boolean;
   total_spent: number;
+  remaining_budget: number;
   remaining: number;
-  overall_utilization_pct: number;
-  days_elapsed: number;
-  days_remaining: number;
-  total_days: number;
-  month_progress_pct: number;
-  pace_status: string;
-  categories: CategoryBudget[];
+  utilization_pct: number;
+  is_exceeded: boolean;
+  exceeded_by: number;
+  status: string;
+  transaction_count: number;
+  notes?: string | null;
+  category_breakdown: BudgetCategoryBreakdownItem[];
+  history: BudgetHistoryPoint[];
 }
 
 export interface CurrencyOption {
@@ -219,7 +257,6 @@ export interface SettingsData {
   ollama_model: string;
   timezone: string;
   categories: string[];
-  micro_categories?: string[];
   ai_config?: {
     ollama_host: string;
     ollama_model: string;
@@ -419,7 +456,8 @@ export interface ProductMasterItem {
   canonical_name: string;
   variant: string;
   brand: string;
-  micro_category: string;
+  category: string;
+  category_id?: string | null;
   default_unit: string;
   needs_review: boolean;
   total_spent: number;
@@ -435,7 +473,7 @@ export interface ProductAnalyticsSummaryRow {
   product_name: string;
   display_name: string;
   variant: string;
-  micro_category: string;
+  category: string;
   total_spent: number;
   item_discount_saved?: number;
   purchase_count: number;
@@ -466,8 +504,8 @@ export interface ProductAnalyticsResponse {
   };
   products: ProductAnalyticsSummaryRow[];
   most_frequent: ProductAnalyticsSummaryRow[];
-  micro_categories: {
-    micro_category: string;
+  categories: {
+    category: string;
     spent: number;
     percentage: number;
     item_count: number;
@@ -478,7 +516,7 @@ export interface ProductAnalyticsResponse {
     products: {
       product_id: string;
       product_name: string;
-      micro_category: string;
+      category: string;
       total_spent: number;
       monthly_spend: Record<string, number>;
       monthly_qty: Record<string, number>;
@@ -487,16 +525,12 @@ export interface ProductAnalyticsResponse {
   drilldown: {
     category: string;
     spent: number;
-    micro_categories: {
-      micro_category: string;
+    products: {
+      product_id: string;
+      product_name: string;
       spent: number;
-      products: {
-        product_id: string;
-        product_name: string;
-        spent: number;
-        purchases: number;
-        formatted_quantity: string;
-      }[];
+      purchases: number;
+      formatted_quantity: string;
     }[];
   }[];
   merchant_comparison: {
@@ -515,7 +549,6 @@ export interface ProductAnalyticsResponse {
   }[];
   filter_options: {
     categories: string[];
-    micro_categories: string[];
     merchants: string[];
     brands: string[];
     sources: string[];
@@ -528,7 +561,8 @@ export interface ProductHistoryResponse {
     canonical_name: string;
     variant: string;
     brand: string;
-    micro_category: string;
+    category: string;
+    category_id?: string | null;
     default_unit: string;
     needs_review: boolean;
   };

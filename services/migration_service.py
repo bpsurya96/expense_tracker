@@ -296,7 +296,7 @@ class MigrationService:
                         "item_id": item_id,
                         "txn_id": txn_id,
                         "item_name": item_name,
-                        "micro_category": row_dict.get("micro_category", "Misc"),
+                        "category": row_dict.get("category") or row_dict.get("micro_category") or "Misc",
                         "quantity": qty,
                         "unit": row_dict.get("unit", "pcs"),
                         "line_price": line_price,

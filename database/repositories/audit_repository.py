@@ -8,7 +8,8 @@ from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 
 from backend.core.categories import (
-    validate_transaction_category_strict,
+    validate_category_strict,
+    resolve_category_record,
     is_non_spend_category_marker,
 )
 
@@ -85,16 +86,19 @@ class AuditRepository:
         if auto_ignore and is_non_spend_category_marker(default_category):
             validated_category = "Misc"
         else:
-            validated_category = validate_transaction_category_strict(default_category)
+            validated_category = validate_category_strict(default_category, db_or_conn=self.conn)
+        crec = resolve_category_record(validated_category, db_or_conn=self.conn)
+        cat_id = crec["category_id"] if crec else "cat_misc"
         cur.execute("""
-            INSERT INTO category_rules (keyword_or_vpa, default_category, auto_ignore, enabled, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO category_rules (keyword_or_vpa, default_category, category_id, auto_ignore, enabled, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(keyword_or_vpa) DO UPDATE SET
                 default_category=excluded.default_category,
+                category_id=excluded.category_id,
                 auto_ignore=excluded.auto_ignore,
                 enabled=excluded.enabled,
                 updated_at=excluded.updated_at
-        """, (kw, validated_category, 1 if auto_ignore else 0, 1 if enabled else 0, now_iso, now_iso))
+        """, (kw, validated_category, cat_id, 1 if auto_ignore else 0, 1 if enabled else 0, now_iso, now_iso))
         self.conn.commit()
         return cur.lastrowid
 

@@ -27,12 +27,16 @@ const TAB_META: Record<string, { title: string; subtitle: string }> = {
     subtitle: 'Review bank alerts and receipts before adding them to your ledger',
   },
   budgets: {
-    title: 'Budgets & Pacing',
-    subtitle: 'Plan monthly category limits and monitor your spending pace',
+    title: 'Overall Monthly Budget',
+    subtitle: 'Set your monthly spending cap, track remaining balance, and compare historical months',
+  },
+  categories: {
+    title: 'Expense Categories',
+    subtitle: 'Manage active categories, track category usage, rename custom labels, and safely reassign records',
   },
   products: {
     title: 'Products & Item Analytics',
-    subtitle: 'Track individual products, micro-categories, price trends, and merchant comparisons',
+    subtitle: 'Track individual products, item categories, price trends, and merchant comparisons',
   },
   reports: {
     title: 'Reports & Exports',

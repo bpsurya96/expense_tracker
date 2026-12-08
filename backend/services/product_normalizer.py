@@ -7,7 +7,7 @@ strictly preserving meaningful distinctions (variants) and audit trails.
 import re
 from typing import Dict, Any, List, Optional, Tuple
 
-from backend.core.categories import resolve_ai_micro_category
+from backend.core.categories import resolve_ai_category
 
 # Known brands stripped into the `brand` field when present in receipt descriptions
 KNOWN_BRANDS = [
@@ -256,99 +256,113 @@ _QTY_UNIT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Product keyword -> micro-category fallback table
-_PRODUCT_MICRO_CATEGORY_HINTS = {
-    "milk": "Dairy",
-    "curd": "Dairy",
-    "butter": "Dairy",
-    "cheese": "Dairy",
-    "eggs": "Dairy",
-    "paneer": "Dairy",
-    "ghee": "Dairy",
-    "yogurt": "Dairy",
-    "lassi": "Dairy",
-    "buttermilk": "Dairy",
-    "cream": "Dairy",
-    "chicken": "Meat & Seafood",
-    "mutton": "Meat & Seafood",
-    "fish": "Meat & Seafood",
-    "prawns": "Meat & Seafood",
-    "crab": "Meat & Seafood",
-    "lamb": "Meat & Seafood",
-    "rice": "Pantry",
-    "wheat flour": "Pantry",
-    "flour": "Pantry",
-    "cooking oil": "Pantry",
-    "olive oil": "Pantry",
-    "mustard oil": "Pantry",
-    "sunflower oil": "Pantry",
-    "coconut oil": "Pantry",
-    "oil": "Pantry",
-    "sugar": "Pantry",
-    "salt": "Pantry",
-    "dal": "Pantry",
-    "masala": "Pantry",
-    "spice": "Pantry",
-    "tea": "Pantry",
-    "coffee": "Pantry",
-    "pasta": "Pantry",
-    "noodles": "Pantry",
-    "oats": "Pantry",
-    "tomato": "Fruits & Veg",
-    "onion": "Fruits & Veg",
-    "potato": "Fruits & Veg",
-    "brinjal": "Fruits & Veg",
-    "eggplant": "Fruits & Veg",
-    "cauliflower": "Fruits & Veg",
-    "radish": "Fruits & Veg",
-    "bottle gourd": "Fruits & Veg",
-    "bottle guard": "Fruits & Veg",
-    "gourd": "Fruits & Veg",
-    "okra": "Fruits & Veg",
-    "bhindi": "Fruits & Veg",
-    "cabbage": "Fruits & Veg",
-    "peas": "Fruits & Veg",
-    "beans": "Fruits & Veg",
-    "beetroot": "Fruits & Veg",
-    "pumpkin": "Fruits & Veg",
-    "palak": "Fruits & Veg",
-    "drumstick": "Fruits & Veg",
-    "apple": "Fruits & Veg",
-    "banana": "Fruits & Veg",
-    "orange": "Fruits & Veg",
-    "mango": "Fruits & Veg",
-    "carrot": "Fruits & Veg",
-    "spinach": "Fruits & Veg",
-    "coriander": "Fruits & Veg",
-    "cucumber": "Fruits & Veg",
-    "capsicum": "Fruits & Veg",
-    "lemon": "Fruits & Veg",
-    "garlic": "Fruits & Veg",
-    "ginger": "Fruits & Veg",
-    "batter": "Pantry",
-    "potato chips": "Snacks",
-    "chips": "Snacks",
-    "biscuits": "Snacks",
-    "cookies": "Snacks",
-    "namkeen": "Snacks",
-    "chocolate": "Snacks",
-    "popcorn": "Snacks",
-    "nuts": "Snacks",
-    "bread": "Bakery",
-    "bun": "Bakery",
-    "cake": "Bakery",
-    "croissant": "Bakery",
-    "muffin": "Bakery",
-    "pav": "Bakery",
-    "soap": "Personal Care",
-    "shampoo": "Personal Care",
-    "toothpaste": "Personal Care",
-    "toothbrush": "Personal Care",
-    "face wash": "Personal Care",
-    "deodorant": "Personal Care",
-    "lotion": "Personal Care",
-    "sanitizer": "Personal Care",
+# Product keyword -> unified category fallback table
+_PRODUCT_CATEGORY_HINTS = {
+    "milk": "Groceries",
+    "curd": "Groceries",
+    "butter": "Groceries",
+    "cheese": "Groceries",
+    "eggs": "Groceries",
+    "paneer": "Groceries",
+    "ghee": "Groceries",
+    "yogurt": "Groceries",
+    "lassi": "Groceries",
+    "buttermilk": "Groceries",
+    "cream": "Groceries",
+    "chicken": "Groceries",
+    "mutton": "Groceries",
+    "fish": "Groceries",
+    "prawns": "Groceries",
+    "crab": "Groceries",
+    "lamb": "Groceries",
+    "rice": "Groceries",
+    "wheat flour": "Groceries",
+    "flour": "Groceries",
+    "cooking oil": "Groceries",
+    "olive oil": "Groceries",
+    "mustard oil": "Groceries",
+    "sunflower oil": "Groceries",
+    "coconut oil": "Groceries",
+    "oil": "Groceries",
+    "sugar": "Groceries",
+    "salt": "Groceries",
+    "dal": "Groceries",
+    "masala": "Groceries",
+    "spice": "Groceries",
+    "tea": "Groceries",
+    "coffee": "Groceries",
+    "pasta": "Groceries",
+    "noodles": "Groceries",
+    "oats": "Groceries",
+    "tomato": "Groceries",
+    "onion": "Groceries",
+    "potato": "Groceries",
+    "brinjal": "Groceries",
+    "eggplant": "Groceries",
+    "cauliflower": "Groceries",
+    "radish": "Groceries",
+    "bottle gourd": "Groceries",
+    "bottle guard": "Groceries",
+    "gourd": "Groceries",
+    "okra": "Groceries",
+    "bhindi": "Groceries",
+    "cabbage": "Groceries",
+    "peas": "Groceries",
+    "beans": "Groceries",
+    "beetroot": "Groceries",
+    "pumpkin": "Groceries",
+    "palak": "Groceries",
+    "drumstick": "Groceries",
+    "apple": "Groceries",
+    "banana": "Groceries",
+    "orange": "Groceries",
+    "mango": "Groceries",
+    "carrot": "Groceries",
+    "spinach": "Groceries",
+    "coriander": "Groceries",
+    "cucumber": "Groceries",
+    "capsicum": "Groceries",
+    "lemon": "Groceries",
+    "garlic": "Groceries",
+    "ginger": "Groceries",
+    "batter": "Groceries",
+    "potato chips": "Food",
+    "chips": "Food",
+    "biscuits": "Groceries",
+    "cookies": "Groceries",
+    "namkeen": "Food",
+    "chocolate": "Food",
+    "popcorn": "Food",
+    "nuts": "Groceries",
+    "bread": "Groceries",
+    "bun": "Groceries",
+    "cake": "Food",
+    "croissant": "Food",
+    "muffin": "Food",
+    "pav": "Groceries",
+    "biryani": "Food",
+    "pizza": "Food",
+    "burger": "Food",
+    "dosa": "Food",
+    "idli": "Food",
+    "juice": "Food",
+    "soap": "Personal / Family",
+    "shampoo": "Personal / Family",
+    "toothpaste": "Personal / Family",
+    "toothbrush": "Personal / Family",
+    "face wash": "Personal / Family",
+    "deodorant": "Personal / Family",
+    "lotion": "Personal / Family",
+    "sanitizer": "Personal / Family",
 }
+
+_LOOSE_WEIGHT_KEYWORDS = frozenset({
+    "tomato", "onion", "potato", "brinjal", "eggplant", "cauliflower", "radish",
+    "bottle gourd", "bottle guard", "gourd", "okra", "bhindi", "cabbage", "peas",
+    "beans", "beetroot", "pumpkin", "palak", "drumstick", "apple", "banana",
+    "orange", "mango", "carrot", "spinach", "coriander", "cucumber", "capsicum",
+    "lemon", "garlic", "ginger", "chicken", "mutton", "fish", "prawns", "crab", "lamb",
+})
 
 _FEE_KEYWORDS = (
     "delivery fee",
@@ -490,26 +504,31 @@ def _extract_embedded_qty_unit(text: str) -> Tuple[Optional[float], Optional[str
     return qty_val, unit_val, stripped
 
 
-def infer_micro_category(product_name: str, item_type: str = "PRODUCT", ai_micro_category: Optional[str] = None) -> str:
-    """Resolve canonical micro-category using AI suggestion + product keyword hints."""
+def infer_category(
+    product_name: str,
+    item_type: str = "PRODUCT",
+    ai_category: Optional[str] = None,
+    db_or_conn: Optional[Any] = None,
+) -> str:
+    """Resolve unified category using active DB category list + product keyword hints."""
+    resolved, fell_back = resolve_ai_category(ai_category, db_or_conn=db_or_conn)
     if item_type in ("FEE", "TAX", "DISCOUNT", "ADJUSTMENT"):
-        return "Fees"
+        return resolved if not fell_back else "Misc"
 
-    resolved, fell_back = resolve_ai_micro_category(ai_micro_category)
     if not fell_back and resolved != "Misc":
         return resolved
 
     low = product_name.lower()
-    # Check longest hint phrase first
-    for phrase in sorted(_PRODUCT_MICRO_CATEGORY_HINTS.keys(), key=lambda x: -len(x)):
+    for phrase in sorted(_PRODUCT_CATEGORY_HINTS.keys(), key=lambda x: -len(x)):
         if re.search(rf"\b{re.escape(phrase)}\b", low):
-            return _PRODUCT_MICRO_CATEGORY_HINTS[phrase]
+            hinted, _ = resolve_ai_category(_PRODUCT_CATEGORY_HINTS[phrase], db_or_conn=db_or_conn)
+            return hinted
     return resolved
 
 
 def normalize_product_item(
     raw_description: str,
-    ai_micro_category: Optional[str] = None,
+    ai_category: Optional[str] = None,
     quantity: Optional[float] = None,
     unit: Optional[str] = None,
     line_price: float = 0.0,
@@ -518,6 +537,7 @@ def normalize_product_item(
     explicit_variant: Optional[str] = None,
     explicit_item_type: Optional[str] = None,
     ai_normalized_name: Optional[str] = None,
+    db_or_conn: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Normalize a raw receipt line item into structured product & quantity fields
@@ -563,14 +583,14 @@ def normalize_product_item(
     # 2. Fees / Taxes / Discounts keep clean descriptive names
     if item_type != "PRODUCT":
         clean_fee_name = re.sub(r"\s+", " ", original).strip()
-        micro = "Fees"
+        resolved_fee_cat, _ = resolve_ai_category(ai_category, db_or_conn=db_or_conn)
         calc_unit_price = round(float(unit_price), 2) if unit_price is not None else round(float(line_price) / final_qty, 2)
         return {
             "original_description": original,
             "normalized_name": clean_fee_name,
             "brand": "",
             "variant": "",
-            "micro_category": micro,
+            "category": resolved_fee_cat,
             "quantity": final_qty,
             "unit": final_unit,
             "normalized_quantity": norm_qty,
@@ -637,13 +657,20 @@ def normalize_product_item(
     if not canonical_name:
         canonical_name = original.title()
 
-    micro_category = infer_micro_category(canonical_name, item_type=item_type, ai_micro_category=ai_micro_category)
+    category = infer_category(
+        canonical_name,
+        item_type=item_type,
+        ai_category=ai_category,
+        db_or_conn=db_or_conn,
+    )
 
     # Preserve fixed pack sizes (e.g. '72.5 g', '1 L'); leave variable scale weights empty
     # so 0.645 kg Carrot and 1.200 kg Carrot merge under one loose-weight product.
+    low_name = canonical_name.lower()
+    is_loose_weight_item = any(re.search(rf"\b{re.escape(k)}\b", low_name) for k in _LOOSE_WEIGHT_KEYWORDS)
     if not pack_size and not (
         final_unit in ("kg", "g", "L", "ml")
-        and (abs(final_qty - round(final_qty)) > 1e-4 or micro_category in ("Fruits & Veg", "Meat & Seafood"))
+        and (abs(final_qty - round(final_qty)) > 1e-4 or is_loose_weight_item)
     ):
         pack_size = format_pack_size(final_qty, final_unit) if emb_qty is None and final_unit in ("L", "ml", "kg", "g") else ""
 
@@ -658,7 +685,7 @@ def normalize_product_item(
         "normalized_name": canonical_name,
         "brand": brand,
         "variant": detected_variant,
-        "micro_category": micro_category,
+        "category": category,
         "quantity": final_qty,
         "unit": final_unit,
         "normalized_quantity": norm_qty,
@@ -722,8 +749,7 @@ def parse_items_from_user_note(user_note: Optional[str], total_amount: float = 0
                 "name": item_text,
                 "original_description": item_text,
                 "normalized_name": norm["normalized_name"],
-                "category": norm["micro_category"],
-                "micro_category": norm["micro_category"],
+                "category": norm["category"],
                 "qty": norm["quantity"],
                 "unit": norm["unit"],
                 "price": explicit_price,

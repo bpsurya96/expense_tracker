@@ -14,7 +14,7 @@ import {
   Eye,
 } from 'lucide-react';
 import { api } from '../../lib/api';
-import { DEFAULT_MICRO_CATEGORIES } from '../../lib/categories';
+import { DEFAULT_CATEGORIES } from '../../lib/categories';
 import { LineItem, TransactionDetail } from '../../types';
 import { formatCurrency, formatDate, friendlyErrorMessage } from '../../lib/format';
 import { Badge, Button, useToast } from '../ui';
@@ -22,7 +22,7 @@ import { Badge, Button, useToast } from '../ui';
 interface ReceiptDrawerProps {
   transaction: TransactionDetail | null;
   currency: string;
-  microCategories?: string[];
+  categories?: string[];
   onClose: () => void;
   onUpdated?: (updatedTxn: TransactionDetail) => void;
 }
@@ -30,7 +30,7 @@ interface ReceiptDrawerProps {
 export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
   transaction,
   currency,
-  microCategories = DEFAULT_MICRO_CATEGORIES,
+  categories = DEFAULT_CATEGORIES,
   onClose,
   onUpdated,
 }) => {
@@ -38,7 +38,7 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<{
     normalized_name: string;
-    micro_category: string;
+    category: string;
     brand: string;
     variant: string;
     quantity: string;
@@ -47,7 +47,7 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
     save_alias: boolean;
   }>({
     normalized_name: '',
-    micro_category: 'Misc',
+    category: 'Misc',
     brand: '',
     variant: '',
     quantity: '1',
@@ -58,7 +58,7 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
   const [addingItem, setAddingItem] = useState<boolean>(false);
   const [newItem, setNewItem] = useState<{
     name: string;
-    micro_category: string;
+    category: string;
     qty: string;
     unit: string;
     price: string;
@@ -66,7 +66,7 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
     variant: string;
   }>({
     name: '',
-    micro_category: 'Dairy',
+    category: 'Groceries',
     qty: '1',
     unit: 'pcs',
     price: '',
@@ -112,7 +112,7 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
     setEditingItemId(item.item_id);
     setEditDraft({
       normalized_name: item.normalized_name || item.item_name || item.name || '',
-      micro_category: item.micro_category || item.category || 'Misc',
+      category: item.category || 'Misc',
       brand: item.brand || '',
       variant: item.variant || '',
       quantity: String(item.quantity ?? 1),
@@ -128,7 +128,7 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
       await api.updateReceiptItem(itemId, {
         normalized_name: editDraft.normalized_name.trim(),
         item_name: editDraft.normalized_name.trim(),
-        micro_category: editDraft.micro_category,
+        category: editDraft.category,
         brand: editDraft.brand.trim(),
         variant: editDraft.variant.trim(),
         quantity: parseFloat(editDraft.quantity) || 1,
@@ -200,7 +200,7 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
       setSaving(true);
       await api.addTransactionItem(transaction.txn_id, {
         name: newItem.name.trim(),
-        micro_category: newItem.micro_category,
+        category: newItem.category,
         qty: parseFloat(newItem.qty) || 1,
         unit: newItem.unit.trim() || 'pcs',
         price: parseFloat(newItem.price) || 0,
@@ -209,7 +209,7 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
       });
       setNewItem({
         name: '',
-        micro_category: 'Dairy',
+        category: categories[0] || 'Groceries',
         qty: '1',
         unit: 'pcs',
         price: '',
@@ -486,13 +486,13 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
                       required
                     />
                     <select
-                      value={newItem.micro_category}
-                      onChange={(e) => setNewItem({ ...newItem, micro_category: e.target.value })}
+                      value={newItem.category}
+                      onChange={(e) => setNewItem({ ...newItem, category: e.target.value })}
                       className="px-2.5 py-1.5 rounded-lg border border-border bg-surface text-ink"
                     >
-                      {microCategories.map((mc) => (
-                        <option key={mc} value={mc}>
-                          {mc}
+                      {categories.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat}
                         </option>
                       ))}
                     </select>
@@ -554,15 +554,18 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
                               className="col-span-2 px-2.5 py-1.5 rounded-lg border border-border bg-surface text-ink font-semibold"
                             />
                             <select
-                              value={editDraft.micro_category}
+                              value={editDraft.category}
                               onChange={(e) =>
-                                setEditDraft({ ...editDraft, micro_category: e.target.value })
+                                setEditDraft({ ...editDraft, category: e.target.value })
                               }
                               className="px-2.5 py-1.5 rounded-lg border border-border bg-surface text-ink"
                             >
-                              {microCategories.map((mc) => (
-                                <option key={mc} value={mc}>
-                                  {mc}
+                              {!categories.includes(editDraft.category) && (
+                                <option value={editDraft.category}>{editDraft.category}</option>
+                              )}
+                              {categories.map((cat) => (
+                                <option key={cat} value={cat}>
+                                  {cat}
                                 </option>
                               ))}
                             </select>
@@ -658,7 +661,7 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
                             <p className="text-[11px] text-muted truncate">Printed on receipt: {origDesc}</p>
                           )}
                           <p className="text-[11px] text-slate">
-                            {item.quantity} {item.unit} • {item.micro_category || item.category || 'Misc'}
+                            {item.quantity} {item.unit} • {item.category || 'Misc'}
                             {item.item_discount && item.item_discount > 0
                               ? ` • Saved ${formatCurrency(item.item_discount, currency)}`
                               : ''}

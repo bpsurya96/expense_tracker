@@ -44,12 +44,12 @@ PRODUCT_SUMMARY_SHEET_NAME = "Product Summary"
 RECEIPT_ITEMS_HEADERS = [
     "item_id", "txn_id", "date", "merchant", "transaction_category",
     "original_description", "normalized_product", "brand", "variant",
-    "micro_category", "quantity", "unit", "unit_price", "line_price",
+    "category", "quantity", "unit", "unit_price", "line_price",
     "item_type", "verified"
 ]
 
 PRODUCT_SUMMARY_HEADERS = [
-    "product_id", "product_name", "variant", "brand", "micro_category",
+    "product_id", "product_name", "variant", "brand", "category",
     "default_unit", "total_quantity", "total_spent", "purchase_count",
     "avg_purchase_price", "last_purchased_at"
 ]

@@ -18,7 +18,6 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.core.config import settings
-from backend.core.categories import get_transaction_categories, get_micro_categories
 from backend.core.database import initialize_database
 
 # API Routers
@@ -26,6 +25,7 @@ from backend.api.v1.dashboard import router as dashboard_router
 from backend.api.v1.transactions import router as transactions_router
 from backend.api.v1.inbox import router as inbox_router
 from backend.api.v1.budgets import router as budgets_router
+from backend.api.v1.categories import router as categories_router
 from backend.api.v1.backup import router as backup_router
 from backend.api.v1.settings import router as settings_router
 from backend.api.v1.ai import router as ai_router
@@ -49,7 +49,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-API-Key"],
 )
 
@@ -88,19 +88,13 @@ app.include_router(dashboard_router, prefix="/api/v1")
 app.include_router(transactions_router, prefix="/api/v1")
 app.include_router(inbox_router, prefix="/api/v1")
 app.include_router(budgets_router, prefix="/api/v1")
+app.include_router(categories_router, prefix="/api/v1")
 app.include_router(backup_router, prefix="/api/v1")
 app.include_router(settings_router, prefix="/api/v1")
 app.include_router(ai_router, prefix="/api/v1")
 app.include_router(database_router, prefix="/api/v1")
 app.include_router(products_router, prefix="/api/v1")
 app.include_router(receipts_router, prefix="/api/v1")
-
-@app.get("/api/v1/categories", tags=["Settings"])
-def list_canonical_categories():
-    return {
-        "transaction_categories": get_transaction_categories(),
-        "micro_categories": get_micro_categories(),
-    }
 
 
 @app.get("/api/health", tags=["Health"])

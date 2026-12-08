@@ -45,7 +45,7 @@ from database.repositories.audit_repository import AuditRepository
 from services.google_sheets_service import GoogleSheetsService, APPROVED_HEADERS
 from services.sync_service import SyncService, parse_iso
 from backend.ai.supervisor import agent_supervisor
-from backend.core.categories import resolve_ai_transaction_category, resolve_ai_micro_category
+from backend.core.categories import resolve_ai_category
 from backend.services.sms_parser import parse_bank_sms
 
 SCOPES = [
@@ -85,7 +85,7 @@ class SyncWorker:
         for r in rules:
             kw = str(r.get("keyword_or_vpa", "")).strip().lower()
             if kw:
-                resolved_cat, _ = resolve_ai_transaction_category(r.get("default_category", "Misc"))
+                resolved_cat, _ = resolve_ai_category(r.get("default_category", "Misc"), db_or_conn=conn)
                 formatted.append({
                     "kw": kw,
                     "category": resolved_cat,
@@ -340,7 +340,7 @@ class SyncWorker:
                         data = ai_res["data"]
                         merchant = data.get("merchant") or "Unknown"
                         bill_total = data.get("bill_total")
-                        category, _ = resolve_ai_transaction_category(data.get("category") or "Misc")
+                        category, _ = resolve_ai_category(data.get("category") or "Misc", db_or_conn=conn)
                         summary = data.get("summary") or user_note or raw_sms[:100]
                         is_spend = bool(data.get("is_spend", True))
                         line_items = data.get("items") or []
@@ -456,14 +456,14 @@ class SyncWorker:
                         # Fallback to direct sqlite repository if needed
                         db_items = []
                         for itm_i, itm in enumerate(line_items, 1):
-                            micro_cat, _ = resolve_ai_micro_category(itm.get("category") or itm.get("micro_category") or "Misc")
+                            item_cat, _ = resolve_ai_category(itm.get("category") or "Misc", db_or_conn=conn)
                             db_items.append({
                                 "item_id": f"{txn_id}_i{itm_i}",
                                 "txn_id": txn_id,
                                 "item_name": itm.get("normalized_name") or itm.get("name") or itm.get("item_name") or "Item",
                                 "original_description": itm.get("original_description") or itm.get("name") or "Item",
                                 "normalized_name": itm.get("normalized_name") or itm.get("name") or "Item",
-                                "micro_category": micro_cat,
+                                "category": item_cat,
                                 "quantity": float(itm.get("qty") or itm.get("quantity") or 1.0),
                                 "unit": itm.get("unit") or "pcs",
                                 "line_price": float(itm.get("price") or itm.get("line_price") or 0.0),

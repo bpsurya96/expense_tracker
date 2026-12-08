@@ -657,7 +657,7 @@ class TestAPIsAndSecurity(unittest.TestCase):
             item_id="itm_milk_1",
             txn_id="tx_exp_app",
             item_name="Amul Taaza Milk 500ml",
-            micro_category="Dairy",
+            category="Groceries",
             quantity=2,
             unit="pack",
             line_price=56.0,

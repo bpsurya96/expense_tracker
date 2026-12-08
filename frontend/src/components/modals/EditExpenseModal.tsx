@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Check } from 'lucide-react';
 import { api } from '../../lib/api';
-import { DEFAULT_TRANSACTION_CATEGORIES } from '../../lib/categories';
+import { DEFAULT_CATEGORIES } from '../../lib/categories';
 import { friendlyErrorMessage } from '../../lib/format';
 import { TransactionItem } from '../../types';
 import { Modal, Button, Input, Select, useToast } from '../ui';
@@ -20,7 +20,7 @@ const PAYMENT_MODES = ['UPI', 'Card', 'NetBanking', 'Cash'];
 export const EditExpenseModal: React.FC<EditExpenseModalProps> = ({
   isOpen,
   currency,
-  categories = DEFAULT_TRANSACTION_CATEGORIES,
+  categories = DEFAULT_CATEGORIES,
   transaction,
   onClose,
   onUpdated,

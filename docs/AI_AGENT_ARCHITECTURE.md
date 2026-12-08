@@ -199,7 +199,7 @@ Before invoking an LLM, the Supervisor checks if the query can be resolved deter
 - **Purpose**: Evaluates period-over-period spending, detects anomalies, identifies spending spikes, and answers complex analytical questions using verified SQL queries.
 - **Recommended Model**: Strong reasoning 7B/8B model (e.g. `qwen2.5:7b`, `mistral:7b`, `llama3.1:8b`).
 - **Tools**:
-  - `ReadOnlySQLTool`: Generates and executes safe read-only SQL queries against `transactions` and `bill_items`.
+  - `ReadOnlySQLTool`: Generates and executes safe read-only SQL queries against allowed tables (`categories`, `transactions`, `bill_items`, `products`, `product_aliases`, `receipts`, `category_rules`, `monthly_budgets`).
   - `PeriodComparisonTool`: Computes delta and percentage change between two date ranges.
 - **Safety Rule**: Prohibited from fabricating numbers. Every financial figure in the narrative response must be backed by an executed SQL result row.
 
@@ -207,13 +207,13 @@ Before invoking an LLM, the Supervisor checks if the query can be resolved deter
 
 ### Agent 4: Budget Planning Agent
 - **Identifier**: `agent_budget_planner`
-- **Purpose**: Monitors category limits, forecasts month-end spend based on daily run rate, alerts on overspending, and suggests realistic budget rebalancing.
-- **Recommended Model**: 7B instruction model.
-- **Tools**: `BudgetPacingTool`, `CategoryHistoricalAverageTool`.
-- **Output Format**: Structured budget alert cards with actionable suggestions:
-  - *Current Status*: Used 92% of Grocery budget with 8 days remaining.
-  - *Forecast*: Projected overspend of ₹1,400 at current rate.
-  - *Recommendation*: Reallocate ₹1,500 surplus from Dining budget.
+- **Purpose**: Computes single overall monthly budget balance, remaining spend headroom, utilization %, over-budget alerts, and multi-month spending comparisons strictly from authoritative SQLite transaction & `monthly_budgets` records.
+- **Recommended Model**: Reasoning model (`budget_recommendation` only when rebalancing/advice is explicitly requested; core balance/status figures are always deterministic).
+- **Tools**: Deterministic `BudgetService` queries (with `db_path` isolation support).
+- **Output Format**: Verified monthly summary card:
+  - *Monthly Budget / Total Spent / Remaining Budget / Utilization %*
+  - *Recent Monthly Trend* (last 3–4 months actual vs. budget)
+  - *AI Budget Recommendations (Estimate)* (optional, clearly separated from verified DB totals)
 
 ---
 

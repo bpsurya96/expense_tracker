@@ -7,7 +7,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 
-from backend.core.categories import resolve_ai_micro_category
+from backend.core.categories import resolve_ai_category, resolve_category_record
 
 class BillItemRepository:
     def __init__(self, conn: sqlite3.Connection):
@@ -24,17 +24,19 @@ class BillItemRepository:
         now_iso = datetime.now(timezone.utc).isoformat()
         item_id = item.get("item_id")
         created_at = item.get("created_at") or now_iso
-        micro_cat, _ = resolve_ai_micro_category(item.get("micro_category", "Misc"))
+        cat_name, _ = resolve_ai_category(item.get("category") or "Misc", db_or_conn=self.conn)
+        cat_rec = resolve_category_record(cat_name, db_or_conn=self.conn)
+        cat_id = cat_rec["category_id"] if cat_rec else "cat_misc"
 
         if self._has_extended_columns():
             cur.execute("""
                 INSERT INTO bill_items (
                     item_id, txn_id, item_name, original_description, normalized_name,
-                    product_id, brand, variant, micro_category, quantity, unit,
+                    product_id, brand, variant, category, category_id, quantity, unit,
                     normalized_quantity, normalized_unit, unit_price, line_price,
                     item_type, ai_confidence, verified_by_user, bill_link, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(item_id) DO UPDATE SET
                     txn_id=excluded.txn_id,
                     item_name=excluded.item_name,
@@ -43,7 +45,8 @@ class BillItemRepository:
                     product_id=excluded.product_id,
                     brand=excluded.brand,
                     variant=excluded.variant,
-                    micro_category=excluded.micro_category,
+                    category=excluded.category,
+                    category_id=excluded.category_id,
                     quantity=excluded.quantity,
                     unit=excluded.unit,
                     normalized_quantity=excluded.normalized_quantity,
@@ -64,7 +67,8 @@ class BillItemRepository:
                 item.get("product_id"),
                 item.get("brand"),
                 item.get("variant"),
-                micro_cat,
+                cat_name,
+                cat_id,
                 float(item.get("quantity", 1.0)),
                 item.get("unit", "pcs"),
                 item.get("normalized_quantity"),
@@ -80,12 +84,13 @@ class BillItemRepository:
             ))
         else:
             cur.execute("""
-                INSERT INTO bill_items (item_id, txn_id, item_name, micro_category, quantity, unit, line_price, bill_link, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO bill_items (item_id, txn_id, item_name, category, category_id, quantity, unit, line_price, bill_link, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(item_id) DO UPDATE SET
                     txn_id=excluded.txn_id,
                     item_name=excluded.item_name,
-                    micro_category=excluded.micro_category,
+                    category=excluded.category,
+                    category_id=excluded.category_id,
                     quantity=excluded.quantity,
                     unit=excluded.unit,
                     line_price=excluded.line_price,
@@ -94,7 +99,8 @@ class BillItemRepository:
                 item_id,
                 item["txn_id"],
                 item["item_name"],
-                micro_cat,
+                cat_name,
+                cat_id,
                 float(item.get("quantity", 1.0)),
                 item.get("unit", "pcs"),
                 float(item["line_price"]),

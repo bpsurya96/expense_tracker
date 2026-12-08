@@ -27,7 +27,7 @@ import {
   Legend,
 } from 'recharts';
 import { api } from '../../lib/api';
-import { DEFAULT_MICRO_CATEGORIES, DEFAULT_TRANSACTION_CATEGORIES } from '../../lib/categories';
+import { DEFAULT_CATEGORIES } from '../../lib/categories';
 import { formatCurrency, formatDate, formatMonthLabel, friendlyErrorMessage } from '../../lib/format';
 import {
   ProductAnalyticsResponse,
@@ -53,7 +53,7 @@ interface ProductsScreenProps {
   currency: string;
   currentMonth: string;
   categories?: string[];
-  microCategories?: string[];
+  filterCategories?: string[];
   onInspectReceipt?: (txnId: string) => void;
   onOpenReceiptModal?: () => void;
 }
@@ -63,8 +63,8 @@ const CHART_COLORS = ['#176B5B', '#172B4D', '#D97706', '#2563EB', '#9333EA', '#D
 export const ProductsScreen: React.FC<ProductsScreenProps> = ({
   currency,
   currentMonth,
-  categories = DEFAULT_TRANSACTION_CATEGORIES,
-  microCategories = DEFAULT_MICRO_CATEGORIES,
+  categories = DEFAULT_CATEGORIES,
+  filterCategories = categories,
   onInspectReceipt,
   onOpenReceiptModal,
 }) => {
@@ -75,8 +75,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
   const [scopeMonth, setScopeMonth] = useState<string>('ALL');
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
-  const [selectedTxnCat, setSelectedTxnCat] = useState<string>('All Categories');
-  const [selectedMicroCat, setSelectedMicroCat] = useState<string>('All');
+  const [selectedCat, setSelectedCat] = useState<string>('All Categories');
   const [selectedMerchant, setSelectedMerchant] = useState<string>('All Merchants');
   const [selectedBrand, setSelectedBrand] = useState<string>('All Brands');
   const [selectedSource, setSelectedSource] = useState<string>('All Sources');
@@ -89,12 +88,11 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
   const [productsList, setProductsList] = useState<ProductMasterItem[]>([]);
   const [loadingProducts, setLoadingProducts] = useState<boolean>(false);
   const [manageSearch, setManageSearch] = useState<string>('');
-  const [manageMicroFilter, setManageMicroFilter] = useState<string>('All');
+  const [manageCatFilter, setManageCatFilter] = useState<string>('All');
   const [needsReviewOnly, setNeedsReviewOnly] = useState<boolean>(false);
 
   // Drilldown selection state
   const [drillCat, setDrillCat] = useState<string | null>(null);
-  const [drillMicro, setDrillMicro] = useState<string | null>(null);
 
   // Product History Drawer/Modal
   const [historyData, setHistoryData] = useState<ProductHistoryResponse | null>(null);
@@ -104,7 +102,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
   const [isAddProductOpen, setIsAddProductOpen] = useState<boolean>(false);
   const [newProd, setNewProd] = useState({
     canonical_name: '',
-    micro_category: 'Dairy',
+    category: categories.includes('Groceries') ? 'Groceries' : (categories[0] || 'Misc'),
     variant: '',
     brand: '',
     default_unit: 'pcs',
@@ -112,7 +110,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
   const [editingProduct, setEditingProduct] = useState<ProductMasterItem | null>(null);
   const [editProdDraft, setEditProdDraft] = useState({
     canonical_name: '',
-    micro_category: 'Misc',
+    category: 'Misc',
     variant: '',
     brand: '',
     default_unit: 'pcs',
@@ -130,8 +128,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
         month: scopeMonth === 'SELECTED' ? currentMonth : undefined,
         start_date: startDate || undefined,
         end_date: endDate || undefined,
-        category: selectedTxnCat !== 'All Categories' ? selectedTxnCat : undefined,
-        micro_category: selectedMicroCat !== 'All' ? selectedMicroCat : undefined,
+        category: selectedCat !== 'All Categories' ? selectedCat : undefined,
         merchant: selectedMerchant !== 'All Merchants' ? selectedMerchant : undefined,
         brand: selectedBrand !== 'All Brands' ? selectedBrand : undefined,
         source: selectedSource !== 'All Sources' ? selectedSource : undefined,
@@ -148,8 +145,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
     currentMonth,
     startDate,
     endDate,
-    selectedTxnCat,
-    selectedMicroCat,
+    selectedCat,
     selectedMerchant,
     selectedBrand,
     selectedSource,
@@ -162,7 +158,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
       setLoadingProducts(true);
       const res = await api.getProducts({
         search: manageSearch.trim() || undefined,
-        micro_category: manageMicroFilter !== 'All' ? manageMicroFilter : undefined,
+        category: manageCatFilter !== 'All' ? manageCatFilter : undefined,
         needs_review: needsReviewOnly ? true : undefined,
       });
       setProductsList(res.products);
@@ -171,7 +167,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
     } finally {
       setLoadingProducts(false);
     }
-  }, [manageSearch, manageMicroFilter, needsReviewOnly, showToast]);
+  }, [manageSearch, manageCatFilter, needsReviewOnly, showToast]);
 
   useEffect(() => {
     void loadAnalytics();
@@ -206,7 +202,13 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
       setSaving(true);
       await api.createProduct(newProd);
       setIsAddProductOpen(false);
-      setNewProd({ canonical_name: '', micro_category: 'Dairy', variant: '', brand: '', default_unit: 'pcs' });
+      setNewProd({
+        canonical_name: '',
+        category: categories.includes('Groceries') ? 'Groceries' : (categories[0] || 'Misc'),
+        variant: '',
+        brand: '',
+        default_unit: 'pcs',
+      });
       showToast('Product added to catalog.', 'success');
       void loadProducts();
       void loadAnalytics();
@@ -224,7 +226,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
       setSaving(true);
       await api.updateProduct(editingProduct.product_id, {
         canonical_name: editProdDraft.canonical_name.trim(),
-        micro_category: editProdDraft.micro_category,
+        category: editProdDraft.category,
         variant: editProdDraft.variant.trim(),
         brand: editProdDraft.brand.trim(),
         default_unit: editProdDraft.default_unit.trim() || 'pcs',
@@ -285,8 +287,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
     setScopeMonth('ALL');
     setStartDate('');
     setEndDate('');
-    setSelectedTxnCat('All Categories');
-    setSelectedMicroCat('All');
+    setSelectedCat('All Categories');
     setSelectedMerchant('All Merchants');
     setSelectedBrand('All Brands');
     setSelectedSource('All Sources');
@@ -306,10 +307,6 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
 
   const activeDrillCatNode =
     analytics?.drilldown.find((c) => c.category === drillCat) || analytics?.drilldown[0] || null;
-  const activeDrillMicroNode =
-    activeDrillCatNode?.micro_categories.find((m) => m.micro_category === drillMicro) ||
-    activeDrillCatNode?.micro_categories[0] ||
-    null;
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto">
@@ -407,29 +404,15 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
               </select>
 
               <select
-                aria-label="Transaction Category"
-                value={selectedTxnCat}
-                onChange={(e) => setSelectedTxnCat(e.target.value)}
+                aria-label="Category"
+                value={selectedCat}
+                onChange={(e) => setSelectedCat(e.target.value)}
                 className="rounded-xl border border-border bg-surface-muted px-2.5 py-2 text-xs font-semibold text-ink"
               >
                 <option value="All Categories">All Categories</option>
-                {categories.map((c) => (
+                {filterCategories.map((c) => (
                   <option key={c} value={c}>
                     {c}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="Micro Category"
-                value={selectedMicroCat}
-                onChange={(e) => setSelectedMicroCat(e.target.value)}
-                className="rounded-xl border border-border bg-surface-muted px-2.5 py-2 text-xs font-semibold text-ink"
-              >
-                <option value="All">All Micro-Categories</option>
-                {microCategories.map((mc) => (
-                  <option key={mc} value={mc}>
-                    {mc}
                   </option>
                 ))}
               </select>
@@ -566,24 +549,24 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
 
               {analytics.products.length > 0 ? (
                 <>
-                  {/* Category -> Micro-category -> Product Drilldown & Micro-Category Breakdown */}
+                  {/* Category Breakdown & Category -> Product Drilldown */}
                   <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                     <Card>
                       <CardHeader
-                        title="Micro-Category Breakdown"
-                        subtitle="Share of itemised spending (incl. Meat & Seafood)"
+                        title="Item Category Breakdown"
+                        subtitle="Aggregated strictly by assigned receipt-item category"
                         className="mb-4"
                       />
                       <div className="space-y-3">
-                        {analytics.micro_categories.map((mc) => (
-                          <div key={mc.micro_category} className="space-y-1">
+                        {analytics.categories.map((cat) => (
+                          <div key={cat.category} className="space-y-1">
                             <div className="flex justify-between text-xs">
-                              <span className="font-semibold text-ink">{mc.micro_category}</span>
+                              <span className="font-semibold text-ink">{cat.category}</span>
                               <span className="text-slate font-semibold tabular-nums">
-                                {formatCurrency(mc.spent, currency)} ({mc.percentage}%)
+                                {formatCurrency(cat.spent, currency)} ({cat.percentage}%)
                               </span>
                             </div>
-                            <ProgressBar value={mc.percentage} tone="teal" ariaLabel={mc.micro_category} />
+                            <ProgressBar value={cat.percentage} tone="teal" ariaLabel={cat.category} />
                           </div>
                         ))}
                       </div>
@@ -591,12 +574,12 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
 
                     <Card className="lg:col-span-2">
                       <CardHeader
-                        title="Category → Micro-Category → Product Drilldown"
-                        subtitle="Click through from broad spend to individual products"
+                        title="Category → Product Drilldown"
+                        subtitle="Inspect product spending within each item category"
                         className="mb-4"
                       />
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                        {/* Col 1: Transaction Category */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                        {/* Col 1: Unified Category */}
                         <div className="border border-border rounded-xl p-2.5 bg-surface-muted/40 space-y-1.5">
                           <p className="text-[11px] font-bold uppercase text-slate px-1">1. Category</p>
                           {analytics.drilldown.map((catNode) => {
@@ -605,10 +588,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
                               <button
                                 key={catNode.category}
                                 type="button"
-                                onClick={() => {
-                                  setDrillCat(catNode.category);
-                                  setDrillMicro(catNode.micro_categories[0]?.micro_category || null);
-                                }}
+                                onClick={() => setDrillCat(catNode.category)}
                                 className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-left transition-colors ${active ? 'bg-brand text-white font-semibold' : 'hover:bg-surface text-ink'
                                   }`}
                               >
@@ -621,32 +601,10 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
                           })}
                         </div>
 
-                        {/* Col 2: Micro-category */}
-                        <div className="border border-border rounded-xl p-2.5 bg-surface-muted/40 space-y-1.5">
-                          <p className="text-[11px] font-bold uppercase text-slate px-1">2. Micro-Category</p>
-                          {(activeDrillCatNode?.micro_categories || []).map((mNode) => {
-                            const active = activeDrillMicroNode?.micro_category === mNode.micro_category;
-                            return (
-                              <button
-                                key={mNode.micro_category}
-                                type="button"
-                                onClick={() => setDrillMicro(mNode.micro_category)}
-                                className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-left transition-colors ${active ? 'bg-action text-white font-semibold' : 'hover:bg-surface text-ink'
-                                  }`}
-                              >
-                                <span className="truncate">{mNode.micro_category}</span>
-                                <span className="tabular-nums shrink-0 ml-1">
-                                  {formatCurrency(mNode.spent, currency)}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-
-                        {/* Col 3: Products */}
+                        {/* Col 2: Products */}
                         <div className="border border-border rounded-xl p-2.5 bg-surface-muted/40 space-y-1.5 max-h-72 overflow-y-auto">
-                          <p className="text-[11px] font-bold uppercase text-slate px-1">3. Product</p>
-                          {(activeDrillMicroNode?.products || []).map((pNode) => (
+                          <p className="text-[11px] font-bold uppercase text-slate px-1">2. Products</p>
+                          {(activeDrillCatNode?.products || []).map((pNode) => (
                             <button
                               key={pNode.product_id}
                               type="button"
@@ -684,7 +642,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
                         <thead className="bg-surface-muted border-b border-border text-slate font-semibold text-xs">
                           <tr>
                             <th className="px-4 py-3">Product</th>
-                            <th className="px-4 py-3">Micro-Category</th>
+                            <th className="px-4 py-3">Category</th>
                             <th className="px-4 py-3 text-right">Quantity</th>
                             <th className="px-4 py-3 text-right">Total Spent</th>
                             <th className="px-4 py-3 text-right">Purchases</th>
@@ -707,7 +665,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
                                 </div>
                               </td>
                               <td className="px-4 py-3">
-                                <Badge tone="neutral">{p.micro_category}</Badge>
+                                <Badge tone="neutral">{p.category}</Badge>
                               </td>
                               <td className="px-4 py-3 text-right text-ink tabular-nums">
                                 {p.formatted_quantity}
@@ -891,14 +849,14 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
                 </div>
 
                 <select
-                  value={manageMicroFilter}
-                  onChange={(e) => setManageMicroFilter(e.target.value)}
+                  value={manageCatFilter}
+                  onChange={(e) => setManageCatFilter(e.target.value)}
                   className="rounded-xl border border-border bg-surface-muted px-3 py-2 text-xs font-semibold text-ink"
                 >
-                  <option value="All">All Micro-Categories</option>
-                  {microCategories.map((mc) => (
-                    <option key={mc} value={mc}>
-                      {mc}
+                  <option value="All">All Categories</option>
+                  {filterCategories.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
                     </option>
                   ))}
                 </select>
@@ -947,7 +905,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
                       <th className="px-3 py-3 w-8">Merge</th>
                       <th className="px-4 py-3">Product Name</th>
                       <th className="px-4 py-3">Variant / Brand</th>
-                      <th className="px-4 py-3">Micro-Category</th>
+                      <th className="px-4 py-3">Default Category</th>
                       <th className="px-4 py-3 text-right">Total Spent</th>
                       <th className="px-4 py-3 text-right">Purchases</th>
                       <th className="px-4 py-3 text-right">Aliases</th>
@@ -991,8 +949,8 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
                             {[p.variant, p.brand].filter(Boolean).join(' • ') || 'Standard'}
                           </td>
                           <td className="px-4 py-2.5">
-                            <Badge tone={p.micro_category === 'Misc' ? 'warning' : 'neutral'}>
-                              {p.micro_category}
+                            <Badge tone={p.category === 'Misc' ? 'warning' : 'neutral'}>
+                              {p.category}
                             </Badge>
                           </td>
                           <td className="px-4 py-2.5 text-right font-bold text-ink tabular-nums">
@@ -1013,7 +971,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
                                 setEditingProduct(p);
                                 setEditProdDraft({
                                   canonical_name: p.canonical_name,
-                                  micro_category: p.micro_category,
+                                  category: p.category,
                                   variant: p.variant || '',
                                   brand: p.brand || '',
                                   default_unit: p.default_unit || 'pcs',
@@ -1052,7 +1010,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
         }
         subtitle={
           historyData
-            ? `${historyData.product.micro_category} • ${historyData.stats.purchase_count} purchases`
+            ? `${historyData.product.category} • ${historyData.stats.purchase_count} purchases`
             : undefined
         }
         maxWidthClass="max-w-3xl"
@@ -1196,13 +1154,13 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
             required
           />
           <Select
-            label="Micro-Category"
-            value={newProd.micro_category}
-            onChange={(e) => setNewProd({ ...newProd, micro_category: e.target.value })}
+            label="Default Category"
+            value={newProd.category}
+            onChange={(e) => setNewProd({ ...newProd, category: e.target.value })}
           >
-            {microCategories.map((mc) => (
-              <option key={mc} value={mc}>
-                {mc}
+            {categories.map((cat) => (
+              <option key={cat} value={cat}>
+                {cat}
               </option>
             ))}
           </Select>
@@ -1247,13 +1205,16 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
             required
           />
           <Select
-            label="Micro-Category"
-            value={editProdDraft.micro_category}
-            onChange={(e) => setEditProdDraft({ ...editProdDraft, micro_category: e.target.value })}
+            label="Default Category"
+            value={editProdDraft.category}
+            onChange={(e) => setEditProdDraft({ ...editProdDraft, category: e.target.value })}
           >
-            {microCategories.map((mc) => (
-              <option key={mc} value={mc}>
-                {mc}
+            {!categories.includes(editProdDraft.category) && (
+              <option value={editProdDraft.category}>{editProdDraft.category}</option>
+            )}
+            {categories.map((cat) => (
+              <option key={cat} value={cat}>
+                {cat}
               </option>
             ))}
           </Select>
@@ -1307,7 +1268,7 @@ export const ProductsScreen: React.FC<ProductsScreenProps> = ({
               .filter((p) => !mergeSourceIds.includes(p.product_id))
               .map((p) => (
                 <option key={p.product_id} value={p.product_id}>
-                  {p.canonical_name} {p.variant ? `(${p.variant})` : ''} — {p.micro_category}
+                  {p.canonical_name} {p.variant ? `(${p.variant})` : ''} — {p.category}
                 </option>
               ))}
           </Select>

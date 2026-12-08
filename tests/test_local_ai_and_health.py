@@ -196,8 +196,8 @@ class TestMigration007Safety(unittest.TestCase):
 
             conn = sqlite3.connect(db_path)
             conn.execute(
-                "INSERT INTO budgets (month_key, category, amount_limit, created_at, updated_at) "
-                "VALUES ('2026-11', 'Groceries', 8000, '2026-11-01', '2026-11-01')"
+                "INSERT INTO monthly_budgets (month_key, budget_amount, created_at, updated_at) "
+                "VALUES ('2026-11', 8000, '2026-11-01', '2026-11-01')"
             )
             conn.commit()
             versions = [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
@@ -215,7 +215,7 @@ class TestMigration007Safety(unittest.TestCase):
             downgrade_007_local_ai_ocr_and_product_embeddings(conn)
             prod_cols_after = {r[1] for r in conn.execute("PRAGMA table_info(products)").fetchall()}
             self.assertNotIn("embedding_json", prod_cols_after)
-            cnt = conn.execute("SELECT COUNT(*) FROM budgets").fetchone()[0]
+            cnt = conn.execute("SELECT COUNT(*) FROM monthly_budgets").fetchone()[0]
             self.assertEqual(cnt, 1)
             conn.close()
 

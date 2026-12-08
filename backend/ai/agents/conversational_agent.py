@@ -87,8 +87,21 @@ class ConversationalFinanceAgent(BaseAgent):
             health_agent = BackupDataHealthAgent(model_adapter=self.model_adapter)
             return health_agent.execute(payload, context)
 
-        # 2. Delegate Budget queries
-        if any(w in q_lower for w in ("budget", "limit", "pacing", "overspend", "remaining")):
+        # 2. Delegate Overall Monthly Budget queries
+        if any(
+            w in q_lower
+            for w in (
+                "budget",
+                "limit",
+                "pacing",
+                "overspend",
+                "remaining",
+                "exceed",
+                "exceeding",
+                "month-end",
+                "month end",
+            )
+        ):
             b_agent = BudgetPlanningAgent(model_adapter=self.model_adapter)
             return b_agent.execute(payload, context)
 

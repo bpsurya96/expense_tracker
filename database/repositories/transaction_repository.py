@@ -7,9 +7,30 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 
+from backend.core.categories import resolve_category_record, is_non_spend_category_marker
+
+
 class TransactionRepository:
     def __init__(self, conn: sqlite3.Connection):
         self.conn = conn
+
+    def _supports_category_id(self) -> bool:
+        try:
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(transactions)").fetchall()}
+            if "category_id" not in cols:
+                return False
+            tbl = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='categories'"
+            ).fetchone()
+            return bool(tbl)
+        except Exception:
+            return False
+
+    def _resolve_cat_id(self, cat_name: Optional[str]) -> Optional[str]:
+        if not cat_name or not str(cat_name).strip() or is_non_spend_category_marker(cat_name):
+            return None
+        crec = resolve_category_record(cat_name, db_or_conn=self.conn)
+        return crec["category_id"] if crec else None
 
     def upsert(
         self,
@@ -41,6 +62,9 @@ class TransactionRepository:
                 "created_at", "updated_at", "approved_at", "rejected_at"
             ]
             row_data = {f: data.get(f) for f in fields}
+            if self._supports_category_id():
+                fields.append("category_id")
+                row_data["category_id"] = data.get("category_id") or self._resolve_cat_id(row_data.get("category"))
             if not row_data["created_at"]:
                 row_data["created_at"] = now_iso
             if not row_data["updated_at"]:
@@ -109,6 +133,10 @@ class TransactionRepository:
                 update_fields[k] = v
 
             update_fields["updated_at"] = now_iso
+            if "category" in update_fields and "category_id" not in update_fields and self._supports_category_id():
+                cid = self._resolve_cat_id(update_fields.get("category"))
+                if cid is not None:
+                    update_fields["category_id"] = cid
 
             if update_fields:
                 set_clause = ", ".join([f"{k} = ?" for k in update_fields.keys()])

@@ -13,18 +13,20 @@ from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any, Tuple, Union, Set
 
 ALLOWED_READONLY_TABLES: Set[str] = {
+    "categories",
     "transactions",
     "bill_items",
     "category_rules",
     "products",
     "product_aliases",
     "receipts",
+    "monthly_budgets",
 }
 
 BLOCKED_INTERNAL_TABLES: Set[str] = {
     "schema_migrations", "application_logs", "ai_query_logs",
     "sync_logs", "monthly_sheet_history", "app_settings",
-    "ai_extraction_logs", "approval_history", "budgets",
+    "ai_extraction_logs", "approval_history",
     "ai_model_usage_logs",
 }
 

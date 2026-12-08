@@ -17,9 +17,9 @@ from sqlalchemy import desc, func
 
 from backend.core.config import settings
 from backend.core.categories import (
-    resolve_ai_transaction_category,
-    validate_transaction_category_strict,
-    validate_micro_category_strict,
+    resolve_ai_category,
+    resolve_category_record,
+    validate_category_strict,
 )
 from backend.models.models import Transaction, ReceiptRecord, BillItem, ProductAlias, ApprovalHistory
 from backend.ai.supervisor import agent_supervisor
@@ -224,7 +224,7 @@ class ReceiptService:
             uncertain_flag = (
                 bool(itm.get("uncertain", False))
                 or bool(match_res.get("needs_user_review", False))
-                or (norm["micro_category"] == "Misc" and norm["item_type"] == "PRODUCT")
+                or (norm["category"] == "Misc" and norm["item_type"] == "PRODUCT")
             )
             enriched.append({
                 "temp_id": f"tmp_{idx}",
@@ -234,7 +234,7 @@ class ReceiptService:
                 "brand": norm["brand"] or "",
                 "variant": norm["variant"] or "",
                 "pack_size": norm.get("pack_size") or "",
-                "micro_category": norm["micro_category"],
+                "category": norm["category"],
                 "qty": norm["quantity"],
                 "unit": norm["unit"],
                 "unit_price": norm["unit_price"],
@@ -487,14 +487,14 @@ class ReceiptService:
 
         raw_cat = payload.get("category")
         validated_cat: Optional[str] = (
-            validate_transaction_category_strict(raw_cat)
-            if isinstance(raw_cat, str) and raw_cat.strip()
+            validate_category_strict(raw_cat, db_or_conn=self.db)
+            if isinstance(raw_cat, str) and raw_cat.strip() and raw_cat.strip() != "__ignore__"
             else None
         )
         items_in = payload.get("items") or []
         validated_items: List[Dict[str, Any]] = []
         for itm in items_in:
-            micro = validate_micro_category_strict(itm.get("micro_category") or itm.get("category") or "Misc")
+            item_cat = validate_category_strict(itm.get("category") or "Misc", db_or_conn=self.db)
             price_val = float(itm.get("price") if itm.get("price") is not None else (itm.get("line_price") or 0.0))
             disc_val = round(max(0.0, float(itm.get("discount") or 0.0)), 2)
             orig_val = (
@@ -514,7 +514,7 @@ class ReceiptService:
                 "brand": (itm.get("brand") or "").strip() or None,
                 "variant": (itm.get("variant") or "").strip() or None,
                 "pack_size": itm.get("pack_size").strip() if isinstance(itm.get("pack_size"), str) else None,
-                "category": micro,
+                "category": item_cat,
                 "qty": float(itm.get("qty") or 1.0),
                 "unit": str(itm.get("unit") or "pcs").strip(),
                 "unit_price": float(itm["unit_price"]) if itm.get("unit_price") is not None else None,
@@ -544,6 +544,17 @@ class ReceiptService:
         file_paths = json.loads(rec.file_paths) if rec.file_paths else []
         primary_file_path = file_paths[0] if file_paths else None
 
+        # Derive overall category from dominant product item category when user omitted bill category
+        inferred_txn_cat = validated_cat
+        if not inferred_txn_cat and validated_items:
+            cat_spend: Dict[str, float] = {}
+            for vi in validated_items:
+                if vi.get("item_type") == "PRODUCT":
+                    c = vi.get("category") or "Misc"
+                    cat_spend[c] = cat_spend.get(c, 0.0) + float(vi.get("price") or 0.0)
+            if cat_spend:
+                inferred_txn_cat = max(cat_spend.items(), key=lambda kv: kv[1])[0]
+
         if target_txn_id:
             txn = self.db.query(Transaction).filter(Transaction.txn_id == target_txn_id).first()
             if not txn:
@@ -552,7 +563,9 @@ class ReceiptService:
             if validated_cat is not None:
                 txn.category = validated_cat
             elif not txn.category:
-                txn.category = "Misc"
+                txn.category = inferred_txn_cat or "Misc"
+            t_crec = resolve_category_record(txn.category, db_or_conn=self.db)
+            txn.category_id = t_crec["category_id"] if t_crec else "cat_misc"
             txn.bill_amount = float(grand_total) if grand_total is not None else final_payable
             txn.receipt_id = receipt_id
             txn.receipt_number = payload.get("receipt_number") or txn.receipt_number
@@ -570,6 +583,8 @@ class ReceiptService:
         else:
             txn_id = f"rcpt_{uuid.uuid4().hex[:10]}"
             dt_str = payload.get("invoice_date") or datetime.now().strftime("%Y-%m-%d")
+            chosen_txn_cat = inferred_txn_cat or "Misc"
+            t_crec = resolve_category_record(chosen_txn_cat, db_or_conn=self.db)
             txn = Transaction(
                 txn_id=txn_id,
                 sms_timestamp=now_iso,
@@ -580,7 +595,8 @@ class ReceiptService:
                 final_amount=final_payable,
                 merchant=merchant_clean,
                 bill_amount=float(grand_total) if grand_total is not None else final_payable,
-                category=validated_cat or "Misc",
+                category=chosen_txn_cat,
+                category_id=t_crec["category_id"] if t_crec else "cat_misc",
                 description=payload.get("summary") or f"Receipt from {merchant_clean}",
                 user_note=payload.get("linked_account_or_card") or "",
                 is_spend=1,
@@ -616,12 +632,16 @@ class ReceiptService:
                 ak = clean_alias_key(itm["original_description"])
                 al = self.db.query(ProductAlias).filter(ProductAlias.normalized_alias == ak).first()
                 if al and al.product:
+                    c_rec = resolve_category_record(itm["category"], db_or_conn=self.db)
+                    c_id = c_rec["category_id"] if c_rec else "cat_misc"
                     al.product.canonical_name = itm["normalized_name"]
-                    al.product.micro_category = itm["category"]
+                    al.product.category = itm["category"]
+                    al.product.category_id = c_id
                     if itm["variant"]:
                         al.product.variant = itm["variant"]
                     al.source = "user_correction"
-                    al.micro_category = itm["category"]
+                    al.category = itm["category"]
+                    al.category_id = c_id
                     al.updated_at = now_iso
 
         # Update ReceiptRecord (preserving original_ai_json!)
@@ -664,6 +684,7 @@ class ReceiptService:
         rec.payment_method = payload.get("payment_method")
         rec.linked_account_or_card = payload.get("linked_account_or_card")
         rec.transaction_category = validated_cat or txn.category
+        rec.category_id = txn.category_id
         rec.subtotal = payload.get("subtotal")
         rec.total_discount = payload.get("total_discount")
         rec.taxable_amount = payload.get("taxable_amount")
@@ -816,9 +837,11 @@ class ReceiptService:
             txn.bill_amount = float(bill_total)
         if category and (not txn.category or txn.category == "Misc"):
             if is_ai_category:
-                txn.category, _ = resolve_ai_transaction_category(category)
+                txn.category, _ = resolve_ai_category(category, db_or_conn=self.db)
             else:
-                txn.category = validate_transaction_category_strict(category)
+                txn.category = validate_category_strict(category, db_or_conn=self.db)
+            crec = resolve_category_record(txn.category, db_or_conn=self.db)
+            txn.category_id = crec["category_id"] if crec else "cat_misc"
         if bill_link:
             txn.bill_link = bill_link
 
@@ -924,10 +947,11 @@ class ReceiptService:
         txn_id = f"rcpt_{uuid.uuid4().hex[:10]}"
         dt_str = receipt_date or datetime.now().strftime("%Y-%m-%d")
         resolved_cat = (
-            resolve_ai_transaction_category(category)[0]
+            resolve_ai_category(category, db_or_conn=self.db)[0]
             if is_ai_category
-            else validate_transaction_category_strict(category)
+            else validate_category_strict(category, db_or_conn=self.db)
         )
+        t_crec = resolve_category_record(resolved_cat, db_or_conn=self.db)
         computed_sum = sum(float(i.get("price") or i.get("line_price") or 0.0) for i in items)
         final_amt = float(bill_total) if bill_total is not None else round(computed_sum, 2)
 
@@ -942,6 +966,7 @@ class ReceiptService:
             merchant=clean_merchant_name(merchant) or merchant or "Unknown Merchant",
             bill_amount=bill_total if bill_total is not None else final_amt,
             category=resolved_cat,
+            category_id=t_crec["category_id"] if t_crec else "cat_misc",
             description=user_note or f"Itemised receipt from {merchant}",
             user_note=user_note,
             is_spend=1,

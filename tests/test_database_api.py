@@ -4,22 +4,65 @@ Validates table metadata retrieval, pagination, record insertion, record update,
 record deletion, and raw SQL query execution.
 """
 
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker
 
 repo_root = Path(__file__).resolve().parent.parent
 if str(repo_root) not in sys.path:
     sys.path.insert(0, str(repo_root))
 
+from backend.core.config import settings
+from backend.core.database import Base, get_db
 from backend.main import app
+from database.connection import init_db
 
 
 class TestDatabaseApi(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        cls.db_path = os.path.join(cls.temp_dir.name, "test_database_api.db")
+        cls._orig_db_path = settings.DB_PATH
+        settings.DB_PATH = cls.db_path
+        init_db(cls.db_path)
+
+        cls.engine = create_engine(
+            f"sqlite:///{Path(cls.db_path).resolve().as_posix()}",
+            connect_args={"check_same_thread": False},
+        )
+
+        @event.listens_for(cls.engine, "connect")
+        def _pragmas(dbapi_con, _):
+            cur = dbapi_con.cursor()
+            cur.execute("PRAGMA foreign_keys = ON;")
+            cur.execute("PRAGMA journal_mode = WAL;")
+            cur.close()
+
+        Base.metadata.create_all(bind=cls.engine)
+        cls.Session = sessionmaker(autocommit=False, autoflush=False, bind=cls.engine, expire_on_commit=False)
+
+        def _override_db():
+            db = cls.Session()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = _override_db
         cls.client = TestClient(app)
+
+    @classmethod
+    def tearDownClass(cls):
+        app.dependency_overrides.clear()
+        cls.engine.dispose()
+        settings.DB_PATH = cls._orig_db_path
+        cls.temp_dir.cleanup()
 
     def test_01_get_tables(self):
         response = self.client.get("/api/v1/database/tables")

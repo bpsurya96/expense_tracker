@@ -41,9 +41,9 @@ def build_product_embedding_text(
     brand: str = "",
     variant: str = "",
     pack_size: str = "",
-    micro_category: str = "",
+    category: str = "",
 ) -> str:
-    parts = [p.strip() for p in (brand, canonical_name, variant, pack_size, micro_category) if p and p.strip()]
+    parts = [p.strip() for p in (brand, canonical_name, variant, pack_size, category) if p and p.strip()]
     return " | ".join(parts)
 
 
@@ -93,7 +93,7 @@ class EmbeddingService:
             brand=product.brand or "",
             variant=product.variant or "",
             pack_size=getattr(product, "pack_size", "") or "",
-            micro_category=product.micro_category or "",
+            category=product.category or "",
         )
         res = self.embed_texts([text])
         if not res.get("ok") or not res.get("embeddings"):

@@ -10,6 +10,19 @@ from sqlalchemy.orm import relationship
 
 from backend.core.database import Base
 
+
+class Category(Base):
+    __tablename__ = "categories"
+
+    category_id = Column(String, primary_key=True, index=True)
+    category_name = Column(String, nullable=False)
+    normalized_name = Column(String, unique=True, nullable=False, index=True)
+    is_system = Column(Integer, nullable=False, default=0)
+    is_active = Column(Integer, nullable=False, default=1, index=True)
+    created_at = Column(String, nullable=False)
+    updated_at = Column(String, nullable=False)
+
+
 class Transaction(Base):
     __tablename__ = "transactions"
 
@@ -23,6 +36,7 @@ class Transaction(Base):
     merchant = Column(String, nullable=True, index=True)
     bill_amount = Column(Float, nullable=True)
     category = Column(String, nullable=True, index=True)
+    category_id = Column(String, ForeignKey("categories.category_id", onupdate="CASCADE"), nullable=True, index=True)
     description = Column(Text, nullable=True)
     user_note = Column(Text, nullable=True)
     bill_file_id = Column(String, nullable=True)
@@ -66,7 +80,8 @@ class BillItem(Base):
     product_id = Column(String, ForeignKey("products.product_id", ondelete="SET NULL"), nullable=True, index=True)
     brand = Column(String, nullable=True)
     variant = Column(String, nullable=True)
-    micro_category = Column(String, nullable=True, index=True)
+    category = Column(String, nullable=False, default="Misc", index=True)
+    category_id = Column(String, ForeignKey("categories.category_id", onupdate="CASCADE"), nullable=True, index=True)
     quantity = Column(Float, default=1.0)
     unit = Column(String, default="pcs")
     normalized_quantity = Column(Float, nullable=True)
@@ -117,6 +132,7 @@ class ReceiptRecord(Base):
     payment_method = Column(String, nullable=True)
     linked_account_or_card = Column(String, nullable=True)
     transaction_category = Column(String, nullable=True)
+    category_id = Column(String, ForeignKey("categories.category_id", onupdate="CASCADE"), nullable=True, index=True)
 
     subtotal = Column(Float, nullable=True)
     total_discount = Column(Float, nullable=True)
@@ -161,7 +177,8 @@ class Product(Base):
     canonical_name = Column(String, nullable=False, index=True)
     variant = Column(String, nullable=False, default="")
     brand = Column(String, nullable=False, default="")
-    micro_category = Column(String, nullable=False, default="Misc", index=True)
+    category = Column(String, nullable=False, default="Misc", index=True)
+    category_id = Column(String, ForeignKey("categories.category_id", onupdate="CASCADE"), nullable=True, index=True)
     default_unit = Column(String, nullable=False, default="pcs")
     pack_size = Column(String, nullable=False, default="")
     needs_review = Column(Integer, default=0)
@@ -184,7 +201,8 @@ class ProductAlias(Base):
     product_id = Column(String, ForeignKey("products.product_id", ondelete="CASCADE"), nullable=False, index=True)
     brand = Column(String, nullable=True)
     variant = Column(String, nullable=True)
-    micro_category = Column(String, nullable=True)
+    category = Column(String, nullable=True, index=True)
+    category_id = Column(String, ForeignKey("categories.category_id", onupdate="CASCADE"), nullable=True, index=True)
     source = Column(String, default="system")
     confidence = Column(Float, default=1.0)
     usage_count = Column(Integer, default=1)
@@ -287,6 +305,7 @@ class CategoryRule(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     keyword_or_vpa = Column(String, unique=True, nullable=False, index=True)
     default_category = Column(String, nullable=False)
+    category_id = Column(String, ForeignKey("categories.category_id", onupdate="CASCADE"), nullable=True, index=True)
     auto_ignore = Column(Integer, default=0)
     enabled = Column(Integer, default=1)
     created_at = Column(String, nullable=False)
@@ -305,13 +324,13 @@ class ApplicationLog(Base):
     created_at = Column(String, nullable=False)
 
 
-class Budget(Base):
-    __tablename__ = "budgets"
+class MonthlyBudget(Base):
+    __tablename__ = "monthly_budgets"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    month_key = Column(String, nullable=False, index=True)  # YYYY-MM
-    category = Column(String, nullable=False, index=True)
-    amount_limit = Column(Float, nullable=False)
+    month_key = Column(String, unique=True, nullable=False, index=True)  # YYYY-MM
+    budget_amount = Column(Float, nullable=False)
+    notes = Column(Text, nullable=True)
     created_at = Column(String, nullable=False)
     updated_at = Column(String, nullable=False)
 

@@ -93,8 +93,22 @@ class AgentSupervisor:
         if any(w in q_lower for w in ["backup", "data safety", "drive backup", "restore status"]):
             return self._execute_agent("agent_data_health", payload, context)
 
-        # Deterministic Fast-Path: Budget Queries
-        if any(w in q_lower for w in ["my budget", "remaining budget", "budget limit", "over budget"]):
+        # Deterministic Fast-Path: Overall Monthly Budget Queries
+        if any(
+            w in q_lower
+            for w in [
+                "my budget",
+                "monthly budget",
+                "remaining budget",
+                "remaining monthly budget",
+                "budget limit",
+                "over budget",
+                "exceeding my monthly budget",
+                "spend before month-end",
+                "before month-end",
+                "compare my spending against the last",
+            ]
+        ):
             return self._execute_agent("agent_budget_planner", payload, context)
 
         # Conversational / Financial Insights

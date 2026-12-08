@@ -11,6 +11,19 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
     applied_at TEXT NOT NULL
 );
 
+-- 0. Authoritative Categories Master Table
+CREATE TABLE IF NOT EXISTS categories (
+    category_id TEXT PRIMARY KEY,
+    category_name TEXT NOT NULL,
+    normalized_name TEXT UNIQUE NOT NULL,
+    is_system INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_categories_active ON categories(is_active);
+
 -- 1. Transactions Table
 CREATE TABLE IF NOT EXISTS transactions (
     txn_id TEXT PRIMARY KEY,
@@ -23,6 +36,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     merchant TEXT,
     bill_amount REAL,
     category TEXT,
+    category_id TEXT REFERENCES categories(category_id) ON UPDATE CASCADE,
     description TEXT,
     user_note TEXT,
     bill_file_id TEXT,
@@ -45,13 +59,15 @@ CREATE INDEX IF NOT EXISTS idx_txns_date ON transactions(transaction_date);
 CREATE INDEX IF NOT EXISTS idx_txns_month ON transactions(month_key);
 CREATE INDEX IF NOT EXISTS idx_txns_merchant ON transactions(merchant);
 CREATE INDEX IF NOT EXISTS idx_txns_category ON transactions(category);
+CREATE INDEX IF NOT EXISTS idx_txns_category_id ON transactions(category_id);
 
 -- 2. Bill Items Table
 CREATE TABLE IF NOT EXISTS bill_items (
     item_id TEXT PRIMARY KEY,
     txn_id TEXT NOT NULL REFERENCES transactions(txn_id) ON DELETE CASCADE,
     item_name TEXT NOT NULL,
-    micro_category TEXT,
+    category TEXT NOT NULL DEFAULT 'Misc',
+    category_id TEXT REFERENCES categories(category_id) ON UPDATE CASCADE,
     quantity REAL DEFAULT 1.0,
     unit TEXT DEFAULT 'pcs',
     line_price REAL NOT NULL,
@@ -61,7 +77,8 @@ CREATE TABLE IF NOT EXISTS bill_items (
 
 CREATE INDEX IF NOT EXISTS idx_items_txn_id ON bill_items(txn_id);
 CREATE INDEX IF NOT EXISTS idx_items_name ON bill_items(item_name);
-CREATE INDEX IF NOT EXISTS idx_items_category ON bill_items(micro_category);
+CREATE INDEX IF NOT EXISTS idx_items_category ON bill_items(category);
+CREATE INDEX IF NOT EXISTS idx_items_category_id ON bill_items(category_id);
 
 -- 3. AI Extraction Logs Table
 CREATE TABLE IF NOT EXISTS ai_extraction_logs (
@@ -159,6 +176,7 @@ CREATE TABLE IF NOT EXISTS category_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     keyword_or_vpa TEXT UNIQUE NOT NULL,
     default_category TEXT NOT NULL,
+    category_id TEXT REFERENCES categories(category_id) ON UPDATE CASCADE,
     auto_ignore INTEGER DEFAULT 0,
     enabled INTEGER DEFAULT 1,
     created_at TEXT NOT NULL,
@@ -166,6 +184,18 @@ CREATE TABLE IF NOT EXISTS category_rules (
 );
 
 CREATE INDEX IF NOT EXISTS idx_cat_rules_kw ON category_rules(keyword_or_vpa);
+
+-- 9. Overall Monthly Budgets Table
+CREATE TABLE IF NOT EXISTS monthly_budgets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    month_key TEXT UNIQUE NOT NULL,
+    budget_amount REAL NOT NULL,
+    notes TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_monthly_budgets_month ON monthly_budgets(month_key);
 
 -- 9. Application Logs Table
 CREATE TABLE IF NOT EXISTS application_logs (

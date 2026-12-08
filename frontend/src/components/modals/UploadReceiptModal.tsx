@@ -14,7 +14,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { api } from '../../lib/api';
-import { DEFAULT_MICRO_CATEGORIES, DEFAULT_TRANSACTION_CATEGORIES } from '../../lib/categories';
+import { DEFAULT_CATEGORIES } from '../../lib/categories';
 import { formatCurrency, formatDate, friendlyErrorMessage } from '../../lib/format';
 import { ReceiptMatchCandidate } from '../../types';
 import { Modal, Button, Input, Select, Badge, useToast } from '../ui';
@@ -23,7 +23,6 @@ interface UploadReceiptModalProps {
   isOpen: boolean;
   currency: string;
   categories?: string[];
-  microCategories?: string[];
   onClose: () => void;
   onCompleted: () => void;
 }
@@ -36,7 +35,7 @@ interface ReviewItem {
   brand: string;
   variant: string;
   pack_size: string;
-  micro_category: string;
+  category: string;
   qty: number;
   unit: string;
   unit_price: number | null;
@@ -76,8 +75,7 @@ const DISCOUNT_TYPES = [
 export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
   isOpen,
   currency,
-  categories = DEFAULT_TRANSACTION_CATEGORIES,
-  microCategories = DEFAULT_MICRO_CATEGORIES,
+  categories = DEFAULT_CATEGORIES,
   onClose,
   onCompleted,
 }) => {
@@ -251,7 +249,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
           brand: itm.brand || '',
           variant: itm.variant || '',
           pack_size: itm.pack_size || '',
-          micro_category: microCategories.includes(itm.micro_category) ? itm.micro_category : 'Misc',
+          category: categories.includes(itm.category) ? itm.category : (itm.category || 'Misc'),
           qty: Number(itm.qty || 1),
           unit: itm.unit || 'pcs',
           unit_price: itm.unit_price ?? null,
@@ -319,7 +317,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
         brand: '',
         variant: '',
         pack_size: '',
-        micro_category: 'Dairy',
+        category: categories.includes('Groceries') ? 'Groceries' : (categories[0] || 'Misc'),
         qty: 1,
         unit: 'L',
         unit_price: null,
@@ -497,7 +495,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
             brand: i.brand || null,
             variant: i.variant || null,
             pack_size: i.pack_size || null,
-            micro_category: i.micro_category,
+            category: i.category,
             qty: i.qty || 1,
             unit: i.unit || 'pcs',
             unit_price: i.unit_price,
@@ -534,7 +532,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
           approve_immediately: approveNow,
           items: validItems.map((i) => ({
             name: i.normalized_name || i.name,
-            micro_category: i.micro_category,
+            category: i.category,
             qty: i.qty || 1,
             unit: i.unit || 'pcs',
             price: i.price,
@@ -847,7 +845,7 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                         brand: '',
                         variant: '',
                         pack_size: '',
-                        micro_category: 'Misc',
+                        category: 'Misc',
                         qty: 1,
                         unit: 'pcs',
                         unit_price: null,
@@ -936,13 +934,16 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
                         className="w-full px-2 py-1 rounded border border-border bg-surface text-[11px] text-ink"
                       />
                       <select
-                        value={itm.micro_category}
-                        onChange={(e) => updateItemField(itm.temp_id, { micro_category: e.target.value, uncertain: false })}
+                        value={itm.category}
+                        onChange={(e) => updateItemField(itm.temp_id, { category: e.target.value, uncertain: false })}
                         className="w-full px-1.5 py-1 rounded border border-border bg-surface text-[11px] text-ink"
                       >
-                        {microCategories.map((mc) => (
-                          <option key={mc} value={mc}>
-                            {mc}
+                        {!categories.includes(itm.category) && (
+                          <option value={itm.category}>{itm.category}</option>
+                        )}
+                        {categories.map((cat) => (
+                          <option key={cat} value={cat}>
+                            {cat}
                           </option>
                         ))}
                       </select>
@@ -1297,12 +1298,12 @@ export const UploadReceiptModal: React.FC<UploadReceiptModalProps> = ({
             <div className="p-4 rounded-2xl border border-border bg-surface space-y-3 text-xs">
               <h4 className="font-bold uppercase tracking-wider text-slate">E. Transaction Classification</h4>
               <Select
-                label={items.length > 0 ? 'Overall Bill Category (Optional — using item categories)' : 'Transaction Category'}
+                label={items.length > 0 ? 'Overall Bill Category (Optional — auto-derived from items)' : 'Transaction Category'}
                 value={category}
                 onChange={(e) => setCategory(e.target.value)}
               >
                 {items.length > 0 && (
-                  <option value="__ignore__">Ignore (use item micro-categories)</option>
+                  <option value="__ignore__">Auto (use dominant item category)</option>
                 )}
                 {categories.map((c) => (
                   <option key={c} value={c}>

@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from backend.core.config import settings, apply_persisted_settings
-from backend.core.categories import get_transaction_categories, get_micro_categories
+from backend.core.categories import get_active_categories, resolve_category_record
 from backend.core.database import get_db
 from backend.models.models import AppSetting, CategoryRule
 from backend.api.schemas.schemas import (
@@ -35,10 +35,11 @@ from backend.ai.ollama_health import OllamaHealthService, inspect_system_resourc
 from backend.ai.usage_logger import shared_usage_tracker
 from backend.ocr.ocr_service import shared_ocr_service
 
+from backend.services.category_service import CategoryService
+
 router = APIRouter(prefix="/settings", tags=["Settings"])
 
-STANDARD_CATEGORIES = get_transaction_categories()
-STANDARD_MICRO_CATEGORIES = get_micro_categories()
+STANDARD_CATEGORIES = get_active_categories()
 
 SUPPORTED_CURRENCIES = [
     {"symbol": "₹", "code": "INR", "label": "Indian Rupee (INR)"},
@@ -95,8 +96,7 @@ def _build_settings_response(persisted: Dict[str, str]) -> Dict:
         "supported_currencies": SUPPORTED_CURRENCIES,
         "ollama_model": ollama_model,
         "timezone": "Asia/Kolkata",
-        "categories": get_transaction_categories(),
-        "micro_categories": get_micro_categories(),
+        "categories": get_active_categories(),
         "ai_config": {
             "ollama_host": ollama_host,
             "ollama_model": ollama_model,
@@ -146,12 +146,9 @@ def _build_settings_response(persisted: Dict[str, str]) -> Dict:
 
 
 @router.get("/categories")
-def get_categories():
-    """Returns the canonical transaction-level and receipt micro-category lists."""
-    return {
-        "transaction_categories": get_transaction_categories(),
-        "micro_categories": get_micro_categories(),
-    }
+def get_categories(db: Session = Depends(get_db)):
+    """Returns authoritative user-managed categories."""
+    return CategoryService(db).list_categories(include_inactive=True)
 
 
 @router.get("/rules")
@@ -177,9 +174,12 @@ def upsert_category_rule_endpoint(payload: CategoryRuleRequest, db: Session = De
     kw = payload.keyword_or_vpa.strip().lower()
     if not kw:
         raise HTTPException(status_code=400, detail="keyword_or_vpa cannot be empty")
+    crec = resolve_category_record(payload.default_category, db_or_conn=db)
+    cat_id = crec["category_id"] if crec else "cat_misc"
     existing = db.query(CategoryRule).filter(CategoryRule.keyword_or_vpa == kw).first()
     if existing:
         existing.default_category = payload.default_category
+        existing.category_id = cat_id
         existing.auto_ignore = 1 if payload.auto_ignore else 0
         existing.enabled = 1 if payload.enabled else 0
         existing.updated_at = now_iso
@@ -190,6 +190,7 @@ def upsert_category_rule_endpoint(payload: CategoryRuleRequest, db: Session = De
         rule = CategoryRule(
             keyword_or_vpa=kw,
             default_category=payload.default_category,
+            category_id=cat_id,
             auto_ignore=1 if payload.auto_ignore else 0,
             enabled=1 if payload.enabled else 0,
             created_at=now_iso,

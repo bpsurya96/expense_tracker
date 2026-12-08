@@ -3,9 +3,9 @@ Product-Level Spending Analytics Service
 Computes:
 - Product spending summaries (total spent, quantity, purchase count, average price)
 - Monthly product spending comparisons and trend series
-- Category -> Micro-category -> Product drilldown hierarchy
+- Unified Category -> Product drilldown hierarchy
 - Merchant-level price comparisons (strictly on comparable units & variants)
-- Multi-faceted filtering (date range, month, category, micro-category, product, merchant, brand, source)
+- Multi-faceted filtering (date range, month, category, product, merchant, brand, source)
 """
 
 from typing import Dict, Any, List, Optional, Tuple
@@ -13,7 +13,7 @@ import json
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 
-from backend.core.categories import TRANSACTION_CATEGORIES, MICRO_CATEGORIES
+from backend.core.categories import get_all_categories
 from backend.models.models import Transaction, BillItem, Product, ReceiptRecord
 from backend.services.product_normalizer import normalize_unit, to_base_quantity_and_unit
 
@@ -37,7 +37,6 @@ class ProductAnalyticsService:
         end_date: Optional[str] = None,
         month: Optional[str] = None,
         category: Optional[str] = None,
-        micro_category: Optional[str] = None,
         product: Optional[str] = None,
         merchant: Optional[str] = None,
         brand: Optional[str] = None,
@@ -71,10 +70,10 @@ class ProductAnalyticsService:
             q = q.filter(
                 func.coalesce(Transaction.transaction_date, func.substr(Transaction.sms_timestamp, 1, 10)) <= end_date
             )
-        if category and category != "All Categories":
-            q = q.filter(Transaction.category == category)
-        if micro_category and micro_category != "All":
-            q = q.filter(BillItem.micro_category == micro_category)
+        if category and category not in ("All", "All Categories"):
+            q = q.filter(
+                func.coalesce(BillItem.category, Product.category, Transaction.category, "Misc") == category
+            )
         if merchant and merchant != "All Merchants":
             q = q.filter(Transaction.merchant.ilike(f"%{merchant}%"))
         if brand and brand != "All Brands":
@@ -100,10 +99,10 @@ class ProductAnalyticsService:
 
         # Aggregation structures
         product_agg: Dict[str, Dict[str, Any]] = {}
-        micro_agg: Dict[str, Dict[str, Any]] = {}
+        category_agg: Dict[str, Dict[str, Any]] = {}
         monthly_prod_agg: Dict[str, Dict[str, Dict[str, float]]] = {}
         monthly_keys_set = set()
-        drilldown: Dict[str, Dict[str, Dict[str, Dict[str, Any]]]] = {}
+        drilldown: Dict[str, Dict[str, Dict[str, Any]]] = {}
         merchant_cmp_buckets: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
 
         total_product_spend = 0.0
@@ -117,8 +116,8 @@ class ProductAnalyticsService:
             prod_name = (prod.canonical_name if prod else None) or itm.normalized_name or itm.item_name
             variant_val = (itm.variant or (prod.variant if prod else "") or "").strip()
             display_name = f"{prod_name}" if not variant_val or variant_val.lower() in prod_name.lower() else f"{prod_name} ({variant_val})"
-            micro_cat = (prod.micro_category if prod else None) or itm.micro_category or "Misc"
-            txn_cat = txn.category or "Misc"
+            # Explicit receipt-item category MUST take precedence over product default category (Phase 5)
+            item_cat = itm.category or (prod.category if prod else None) or "Misc"
             merch = txn.merchant or "Unknown"
             dt = txn.transaction_date or (str(txn.sms_timestamp)[:10] if txn.sms_timestamp else "")
             m_key = txn.month_key or (dt[:7] if dt else "")
@@ -142,7 +141,7 @@ class ProductAnalyticsService:
                     "product_name": prod_name,
                     "display_name": display_name,
                     "variant": variant_val,
-                    "micro_category": micro_cat,
+                    "category": item_cat,
                     "total_spent": 0.0,
                     "total_item_discount": 0.0,
                     "purchase_count": 0,
@@ -164,24 +163,24 @@ class ProductAnalyticsService:
             if dt and (not pa["last_purchased_at"] or dt > pa["last_purchased_at"]):
                 pa["last_purchased_at"] = dt
 
-            # 2. Micro-category breakdown
-            if micro_cat not in micro_agg:
-                micro_agg[micro_cat] = {
-                    "micro_category": micro_cat,
+            # 2. Unified Category breakdown (by receipt-item category)
+            if item_cat not in category_agg:
+                category_agg[item_cat] = {
+                    "category": item_cat,
                     "spent": 0.0,
                     "item_count": 0,
                     "product_ids": set(),
                 }
-            ma = micro_agg[micro_cat]
-            ma["spent"] += lp
-            ma["item_count"] += 1
-            ma["product_ids"].add(prod_id)
+            ca = category_agg[item_cat]
+            ca["spent"] += lp
+            ca["item_count"] += 1
+            ca["product_ids"].add(prod_id)
 
             # 3. Monthly comparison
             if m_key:
                 monthly_keys_set.add(m_key)
                 if prod_id not in monthly_prod_agg:
-                    monthly_prod_agg[prod_id] = {"_meta": {"product_name": display_name, "micro_category": micro_cat}, "months": {}, "qty": {}}
+                    monthly_prod_agg[prod_id] = {"_meta": {"product_name": display_name, "category": item_cat}, "months": {}, "qty": {}}
                 monthly_prod_agg[prod_id]["months"][m_key] = round(
                     monthly_prod_agg[prod_id]["months"].get(m_key, 0.0) + lp, 2
                 )
@@ -189,10 +188,9 @@ class ProductAnalyticsService:
                     monthly_prod_agg[prod_id]["qty"].get(m_key, 0.0) + norm_qty, 3
                 )
 
-            # 4. Drilldown Tree: Transaction Category -> Micro-category -> Product
-            cat_node = drilldown.setdefault(txn_cat, {})
-            micro_node = cat_node.setdefault(micro_cat, {})
-            prod_node = micro_node.setdefault(
+            # 4. Drilldown Tree: Unified Category -> Product
+            cat_node = drilldown.setdefault(item_cat, {})
+            prod_node = cat_node.setdefault(
                 prod_id,
                 {
                     "product_id": prod_id,
@@ -242,7 +240,7 @@ class ProductAnalyticsService:
                 "product_name": pa["product_name"],
                 "display_name": pa["display_name"],
                 "variant": pa["variant"],
-                "micro_category": pa["micro_category"],
+                "category": pa["category"],
                 "total_spent": round(pa["total_spent"], 2),
                 "item_discount_saved": round(pa["total_item_discount"], 2),
                 "purchase_count": pa["purchase_count"],
@@ -260,18 +258,18 @@ class ProductAnalyticsService:
         highest_spending = sorted(product_summary, key=lambda x: (-x["total_spent"], -x["purchase_count"]))
         most_frequent = sorted(product_summary, key=lambda x: (-x["purchase_count"], -x["total_spent"]))
 
-        # Format Micro-category breakdown
-        micro_breakdown = []
-        for ma in micro_agg.values():
-            pct = round((ma["spent"] / total_product_spend * 100), 1) if total_product_spend > 0 else 0.0
-            micro_breakdown.append({
-                "micro_category": ma["micro_category"],
-                "spent": round(ma["spent"], 2),
+        # Format Unified Category breakdown
+        category_breakdown = []
+        for ca in category_agg.values():
+            pct = round((ca["spent"] / total_product_spend * 100), 1) if total_product_spend > 0 else 0.0
+            category_breakdown.append({
+                "category": ca["category"],
+                "spent": round(ca["spent"], 2),
                 "percentage": pct,
-                "item_count": ma["item_count"],
-                "product_count": len(ma["product_ids"]),
+                "item_count": ca["item_count"],
+                "product_count": len(ca["product_ids"]),
             })
-        micro_breakdown.sort(key=lambda x: -x["spent"])
+        category_breakdown.sort(key=lambda x: -x["spent"])
 
         # Format Monthly Comparison
         month_keys = sorted(monthly_keys_set)
@@ -282,42 +280,32 @@ class ProductAnalyticsService:
             monthly_products.append({
                 "product_id": pid,
                 "product_name": pa["display_name"],
-                "micro_category": pa["micro_category"],
+                "category": pa["category"],
                 "total_spent": pa["total_spent"],
                 "monthly_spend": {mk: mp.get("months", {}).get(mk, 0.0) for mk in month_keys},
                 "monthly_qty": {mk: mp.get("qty", {}).get(mk, 0.0) for mk in month_keys},
             })
 
-        # Format Drilldown Tree
+        # Format Drilldown Tree: Category -> Products
         drilldown_tree = []
-        for txn_cat, micro_map in drilldown.items():
-            micro_list = []
+        for item_cat, prod_map in drilldown.items():
+            prods_list = []
             cat_spent = 0.0
-            for m_cat, prod_map in micro_map.items():
-                prods_list = []
-                m_spent = 0.0
-                for p_val in prod_map.values():
-                    m_spent += p_val["spent"]
-                    fmt_qty = " + ".join(f"{q:g} {u}" for u, q in p_val["unit_totals"].items())
-                    prods_list.append({
-                        "product_id": p_val["product_id"],
-                        "product_name": p_val["product_name"],
-                        "spent": round(p_val["spent"], 2),
-                        "purchases": p_val["purchases"],
-                        "formatted_quantity": fmt_qty,
-                    })
-                prods_list.sort(key=lambda x: -x["spent"])
-                cat_spent += m_spent
-                micro_list.append({
-                    "micro_category": m_cat,
-                    "spent": round(m_spent, 2),
-                    "products": prods_list,
+            for p_val in prod_map.values():
+                cat_spent += p_val["spent"]
+                fmt_qty = " + ".join(f"{q:g} {u}" for u, q in p_val["unit_totals"].items())
+                prods_list.append({
+                    "product_id": p_val["product_id"],
+                    "product_name": p_val["product_name"],
+                    "spent": round(p_val["spent"], 2),
+                    "purchases": p_val["purchases"],
+                    "formatted_quantity": fmt_qty,
                 })
-            micro_list.sort(key=lambda x: -x["spent"])
+            prods_list.sort(key=lambda x: -x["spent"])
             drilldown_tree.append({
-                "category": txn_cat,
+                "category": item_cat,
                 "spent": round(cat_spent, 2),
-                "micro_categories": micro_list,
+                "products": prods_list,
             })
         drilldown_tree.sort(key=lambda x: -x["spent"])
 
@@ -426,7 +414,7 @@ class ProductAnalyticsService:
             },
             "products": highest_spending,
             "most_frequent": most_frequent[:10],
-            "micro_categories": micro_breakdown,
+            "categories": category_breakdown,
             "monthly_comparison": {
                 "months": month_keys,
                 "products": monthly_products,
@@ -434,8 +422,7 @@ class ProductAnalyticsService:
             "drilldown": drilldown_tree,
             "merchant_comparison": merchant_comparison,
             "filter_options": {
-                "categories": list(TRANSACTION_CATEGORIES),
-                "micro_categories": list(MICRO_CATEGORIES),
+                "categories": get_all_categories(self.db),
                 "merchants": distinct_merchants,
                 "brands": distinct_brands,
                 "sources": ["SMS", "Receipt", "Manual"],

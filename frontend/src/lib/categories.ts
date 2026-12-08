@@ -1,8 +1,8 @@
 /**
- * Fallback canonical category definitions synchronized at runtime from /api/v1/settings.
+ * Default category fallback list synchronized at runtime from /api/v1/categories.
  */
 
-export const DEFAULT_TRANSACTION_CATEGORIES: string[] = [
+export const DEFAULT_CATEGORIES: string[] = [
   'Food',
   'Groceries',
   'Travel',
@@ -12,18 +12,5 @@ export const DEFAULT_TRANSACTION_CATEGORIES: string[] = [
   'Entertainment',
   'Bills & Subscriptions',
   'Personal / Family',
-  'Misc',
-];
-
-export const DEFAULT_MICRO_CATEGORIES: string[] = [
-  'Dairy',
-  'Fruits & Veg',
-  'Meat & Seafood',
-  'Snacks',
-  'Pantry',
-  'Bakery',
-  'Fees',
-  'Dining',
-  'Personal Care',
   'Misc',
 ];

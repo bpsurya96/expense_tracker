@@ -5,9 +5,9 @@ Pydantic v2 DTO Schemas for API Requests & Responses
 import math
 from typing import Optional
 from urllib.parse import urlparse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from backend.core.categories import validate_transaction_category_strict
+from backend.core.categories import validate_category_strict
 
 
 def _validate_safe_http_url(v: Optional[str]) -> Optional[str]:
@@ -35,7 +35,7 @@ class TransactionCreate(BaseModel):
     @field_validator("category")
     @classmethod
     def check_category(cls, v: str) -> str:
-        return validate_transaction_category_strict(v)
+        return validate_category_strict(v)
 
     @field_validator("bill_link")
     @classmethod
@@ -57,7 +57,7 @@ class TransactionUpdate(BaseModel):
     def check_category(cls, v: Optional[str]) -> Optional[str]:
         if v is None:
             return None
-        return validate_transaction_category_strict(v)
+        return validate_category_strict(v)
 
     @field_validator("bill_link")
     @classmethod
@@ -76,22 +76,47 @@ class ApprovalRequest(BaseModel):
     def check_category(cls, v: Optional[str]) -> Optional[str]:
         if v is None or not v.strip():
             return None
-        return validate_transaction_category_strict(v)
+        return validate_category_strict(v)
 
 
 class RejectRequest(BaseModel):
     reason: Optional[str] = "Not a spend / Ignored in UI"
 
 
+class CategoryCreateRequest(BaseModel):
+    category_name: str = Field(min_length=1, max_length=60)
+
+
+class CategoryUpdateRequest(BaseModel):
+    category_name: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    is_active: Optional[bool] = None
+
+
 class BudgetSetRequest(BaseModel):
     month_key: str = Field(pattern=r"^\d{4}-\d{2}$", description="Month in YYYY-MM format")
-    category: str
-    amount_limit: float = Field(ge=0, description="Budget limit in INR")
+    budget_amount: Optional[float] = Field(default=None, ge=0, description="Overall monthly budget limit")
+    amount_limit: Optional[float] = Field(default=None, ge=0, description="Alias for monthly budget limit")
+    notes: Optional[str] = Field(default=None, max_length=300)
 
-    @field_validator("category")
+    @property
+    def resolved_amount(self) -> float:
+        val = self.budget_amount if self.budget_amount is not None else self.amount_limit
+        if val is None or not math.isfinite(float(val)) or float(val) < 0:
+            raise ValueError("budget_amount must be a finite non-negative number.")
+        return float(val)
+
+    @field_validator("budget_amount", "amount_limit")
     @classmethod
-    def check_category(cls, v: str) -> str:
-        return validate_transaction_category_strict(v)
+    def check_finite_budget(cls, v: Optional[float]) -> Optional[float]:
+        if v is not None and not math.isfinite(float(v)):
+            raise ValueError("Budget amount must be finite.")
+        return v
+
+    @model_validator(mode="after")
+    def ensure_amount_present(self):
+        if self.budget_amount is None and self.amount_limit is None:
+            raise ValueError("budget_amount is required.")
+        return self
 
 
 class CategoryRuleRequest(BaseModel):
@@ -103,7 +128,7 @@ class CategoryRuleRequest(BaseModel):
     @field_validator("default_category")
     @classmethod
     def check_category(cls, v: str) -> str:
-        return validate_transaction_category_strict(v)
+        return validate_category_strict(v)
 
 
 class SettingUpdateRequest(BaseModel):

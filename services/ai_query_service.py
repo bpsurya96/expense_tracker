@@ -40,7 +40,7 @@ from analytics.merchant_normalizer import (
     build_sql_merchant_filter,
     matches_merchant
 )
-from backend.core.categories import TRANSACTION_CATEGORIES, MICRO_CATEGORIES
+from backend.core.categories import get_active_categories, get_all_categories
 
 sanitize_error_message = sanitize_sql_error
 
@@ -60,6 +60,8 @@ def build_schema_context() -> str:
     yesterday_str = get_ist_yesterday()
     month_str = get_ist_this_month()
     week_start, week_end = get_ist_this_week_range()
+    active_cats = get_active_categories()
+    all_cats = get_all_categories()
 
     return f"""
 SQLite Schema for Personal Expense Tracker:
@@ -70,7 +72,15 @@ Current Timezone: Asia/Kolkata (Indian Standard Time)
 - Current Month: '{month_str}'
 - Current Week (Monday to Sunday): '{week_start}' to '{week_end}'
 
-Table 1: transactions
+Table 1: categories (Authoritative User-Managed Categories)
+Columns:
+- category_id TEXT PRIMARY KEY
+- category_name TEXT (e.g. {', '.join(repr(c) for c in all_cats)})
+- normalized_name TEXT UNIQUE
+- is_system INTEGER (1=default, 0=custom)
+- is_active INTEGER (1=active, 0=inactive)
+
+Table 2: transactions
 Columns:
 - txn_id TEXT PRIMARY KEY
 - sms_timestamp TEXT (ISO format: e.g. '2026-11-22T10:07:31+05:30')
@@ -78,15 +88,16 @@ Columns:
 - payment_mode TEXT ('UPI', 'Card')
 - sms_amount REAL
 - final_amount REAL (The actual approved expense amount in INR)
-- merchant TEXT (Payee / shop name, e.g. 'Blinkit', 'BLINKIT', 'Swiggy', 'Amazon', 'Zepto')
+- merchant TEXT (Payee / shop name, e.g. 'Blinkit', 'Swiggy', 'Amazon', 'Zepto')
 - bill_amount REAL
-- category TEXT ({', '.join(repr(c) for c in TRANSACTION_CATEGORIES)})
+- category TEXT (Active categories: {', '.join(repr(c) for c in active_cats)})
+- category_id TEXT (Foreign key to categories.category_id)
 - description TEXT (1-line description of spend)
 - is_spend INTEGER (1 for spend, 0 for transfer/credit card payment)
 - status TEXT ('APPROVED', 'PENDING_APPROVAL', 'WAITING_INPUT', 'IGNORED')
 - month_key TEXT (YYYY-MM, e.g. '2026-11')
 
-Table 2: bill_items (Line items from receipts)
+Table 3: bill_items (Line items from receipts)
 Columns:
 - item_id TEXT PRIMARY KEY
 - txn_id TEXT (foreign key to transactions.txn_id)
@@ -96,7 +107,8 @@ Columns:
 - product_id TEXT (foreign key to products.product_id)
 - brand TEXT (optional brand e.g. 'Amul', 'Aashirvaad')
 - variant TEXT (optional variant e.g. 'Toned', 'Full Cream', 'Brown', 'Basmati')
-- micro_category TEXT ({', '.join(repr(m) for m in MICRO_CATEGORIES)})
+- category TEXT (Unified item category directly assigned on this receipt item)
+- category_id TEXT (Foreign key to categories.category_id)
 - quantity REAL
 - unit TEXT ('kg', 'g', 'L', 'ml', 'pcs', 'pack')
 - normalized_quantity REAL (standardized in base unit: L, kg, pcs, pack)
@@ -105,17 +117,26 @@ Columns:
 - line_price REAL (price in INR for this line item)
 - item_type TEXT ('PRODUCT', 'FEE', 'TAX', 'DISCOUNT', 'ADJUSTMENT')
 
-Table 3: products (Product Master)
+Table 4: products (Product Master)
 Columns:
 - product_id TEXT PRIMARY KEY
 - canonical_name TEXT
 - variant TEXT
-- micro_category TEXT
+- brand TEXT
+- category TEXT (Product default category; bill_items.category may override per purchase)
+- category_id TEXT
 - default_unit TEXT
+
+Table 5: monthly_budgets (Single Overall Monthly Expense Budget)
+Columns:
+- id INTEGER PRIMARY KEY
+- month_key TEXT UNIQUE (YYYY-MM)
+- budget_amount REAL
+- notes TEXT
 
 CRITICAL RULES FOR SQL GENERATION:
 1. ONLY return a valid SQLite SELECT query. Do NOT include markdown code blocks, explanations, or comments.
-2. Only query the 'transactions' or 'bill_items' tables.
+2. Only query allowed read-only tables: categories, transactions, bill_items, products, product_aliases, receipts, category_rules, monthly_budgets.
 3. For spending calculations, ALWAYS include: `status = 'APPROVED' AND is_spend = 1`.
 4. DATE FILTERING RULES:
    - For 'today', filter by `COALESCE(transaction_date, SUBSTR(sms_timestamp, 1, 10)) = '{today_str}'`.
@@ -290,7 +311,16 @@ LIMIT 100
                 return sql, date_params, {"type": "category_breakdown"}
 
             if "grocery" in q_lower and "item" in q_lower:
-                sql = "SELECT item_name, micro_category, COUNT(*) as times_bought, SUM(line_price) as total_spent FROM bill_items GROUP BY item_name ORDER BY times_bought DESC LIMIT 15"
+                sql = (
+                    "SELECT COALESCE(bi.normalized_name, bi.item_name) AS item_name, "
+                    "bi.category, COUNT(*) as times_bought, SUM(bi.line_price) as total_spent "
+                    "FROM bill_items bi "
+                    "JOIN transactions t ON bi.txn_id = t.txn_id "
+                    "WHERE t.status = 'APPROVED' AND t.is_spend = 1 "
+                    "AND (bi.category = 'Groceries' OR t.category = 'Groceries') "
+                    "GROUP BY COALESCE(bi.normalized_name, bi.item_name), bi.category "
+                    "ORDER BY times_bought DESC LIMIT 15"
+                )
                 self.last_model_used = "deterministic_sql_fastpath"
                 self.last_role_used = "deterministic"
                 self.last_generation_status = "deterministic"

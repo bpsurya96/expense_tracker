@@ -22,7 +22,7 @@ export const MobileNav: React.FC<MobileNavProps> = ({ currentTab, onSelectTab, p
     { id: 'dashboard', label: 'Home', icon: LayoutDashboard },
     { id: 'expenses', label: 'Expenses', icon: Receipt },
     { id: 'inbox', label: 'Inbox', icon: Inbox, badge: pendingCount },
-    { id: 'budgets', label: 'Budgets', icon: Wallet },
+    { id: 'budgets', label: 'Budget', icon: Wallet },
   ];
 
   const secondaryTabs = NAV_ITEMS.filter(

@@ -13,7 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api } from '../../lib/api';
-import { DEFAULT_TRANSACTION_CATEGORIES, DEFAULT_MICRO_CATEGORIES } from '../../lib/categories';
+import { DEFAULT_CATEGORIES } from '../../lib/categories';
 import { formatCurrency, formatDate, friendlyErrorMessage } from '../../lib/format';
 import { InboxItem, LineItem } from '../../types';
 import {
@@ -32,7 +32,6 @@ const IGNORE_BILL_CATEGORY = '__ignore__';
 interface InboxScreenProps {
   currency: string;
   categories?: string[];
-  microCategories?: string[];
   onInspectReceipt: (txnId: string) => void;
   onRefreshNeeded: () => void;
 }
@@ -45,7 +44,7 @@ interface DraftEdit {
 
 interface ItemDraftEdit {
   normalized_name: string;
-  micro_category: string;
+  category: string;
   brand: string;
   variant: string;
   quantity: string;
@@ -56,7 +55,7 @@ interface ItemDraftEdit {
 
 interface NewItemDraft {
   name: string;
-  micro_category: string;
+  category: string;
   qty: string;
   unit: string;
   price: string;
@@ -65,7 +64,7 @@ interface NewItemDraft {
 function makeItemDraft(itm: LineItem): ItemDraftEdit {
   return {
     normalized_name: itm.normalized_name || itm.item_name || itm.name || '',
-    micro_category: itm.micro_category || itm.category || 'Misc',
+    category: itm.category || 'Misc',
     brand: itm.brand || '',
     variant: itm.variant || '',
     quantity: String(itm.quantity ?? 1),
@@ -134,8 +133,7 @@ function getReviewStatusMeta(item: InboxItem): {
 
 export const InboxScreen: React.FC<InboxScreenProps> = ({
   currency,
-  categories = DEFAULT_TRANSACTION_CATEGORIES,
-  microCategories = DEFAULT_MICRO_CATEGORIES,
+  categories = DEFAULT_CATEGORIES,
   onInspectReceipt,
   onRefreshNeeded,
 }) => {
@@ -147,7 +145,7 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
   const [addingItemTxnId, setAddingItemTxnId] = useState<string | null>(null);
   const [newItemDraft, setNewItemDraft] = useState<NewItemDraft>({
     name: '',
-    micro_category: microCategories[0] || 'Misc',
+    category: categories[0] || 'Misc',
     qty: '1',
     unit: 'pcs',
     price: '',
@@ -224,7 +222,7 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
     const res = await api.updateReceiptItem(li.item_id, {
       normalized_name: updatedName,
       item_name: updatedName,
-      micro_category: iDraft.micro_category,
+      category: iDraft.category,
       brand: iDraft.brand.trim(),
       variant: iDraft.variant.trim(),
       quantity: parseFloat(iDraft.quantity) || 1,
@@ -243,8 +241,7 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
                 ...x,
                 item_name: saved.item_name,
                 normalized_name: saved.normalized_name,
-                micro_category: saved.micro_category,
-                category: saved.micro_category,
+                category: saved.category,
                 brand: saved.brand,
                 variant: saved.variant,
                 quantity: saved.quantity,
@@ -269,7 +266,7 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
       ...prev,
       [li.item_id!]: {
         normalized_name: saved.normalized_name || saved.item_name || updatedName,
-        micro_category: saved.micro_category || iDraft.micro_category,
+        category: saved.category || iDraft.category,
         brand: saved.brand || '',
         variant: saved.variant || '',
         quantity: String(saved.quantity ?? 1),
@@ -380,7 +377,7 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
       setProcessingId(txnId);
       await api.addTransactionItem(txnId, {
         name: newItemDraft.name.trim(),
-        micro_category: newItemDraft.micro_category,
+        category: newItemDraft.category,
         qty: parseFloat(newItemDraft.qty) || 1,
         unit: newItemDraft.unit.trim() || 'pcs',
         price: priceNum,
@@ -388,7 +385,7 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
       setAddingItemTxnId(null);
       setNewItemDraft({
         name: '',
-        micro_category: microCategories[0] || 'Misc',
+        category: categories[0] || 'Misc',
         qty: '1',
         unit: 'pcs',
         price: '',
@@ -497,7 +494,7 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
               {items.length > 0 && <Badge tone="warning">{items.length} awaiting review</Badge>}
             </div>
             <p className="text-xs text-slate mt-1">
-              Review parsed line items, fix wrong product names or micro-categories, approve individual items, and approve the overall bill. Overall bill category can be ignored for itemised bills.
+              Review parsed line items, fix wrong product names or item categories, approve individual items, and approve the overall bill. Overall bill category can auto-derive from item categories.
             </p>
           </div>
 
@@ -633,7 +630,7 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
                     >
                       {hasLineItems && (
                         <option value={IGNORE_BILL_CATEGORY}>
-                          Ignore (use item micro-categories)
+                          Auto (use dominant item category)
                         </option>
                       )}
                       {categories.map((c) => (
@@ -729,17 +726,17 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
                         />
                       </div>
                       <div className="sm:col-span-3">
-                        <label className="block text-[10px] font-semibold text-slate mb-0.5">Micro-Category</label>
+                        <label className="block text-[10px] font-semibold text-slate mb-0.5">Category</label>
                         <select
-                          value={newItemDraft.micro_category}
+                          value={newItemDraft.category}
                           onChange={(e) =>
-                            setNewItemDraft({ ...newItemDraft, micro_category: e.target.value })
+                            setNewItemDraft({ ...newItemDraft, category: e.target.value })
                           }
                           className="w-full px-2 py-1.5 rounded-lg border border-border bg-surface text-ink"
                         >
-                          {microCategories.map((mc) => (
-                            <option key={mc} value={mc}>
-                              {mc}
+                          {categories.map((cat) => (
+                            <option key={cat} value={cat}>
+                              {cat}
                             </option>
                           ))}
                         </select>
@@ -868,24 +865,24 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
                               </div>
                               <div className="sm:col-span-3">
                                 <label className="block text-[10px] font-semibold text-slate mb-0.5">
-                                  Micro-Category
+                                  Category
                                 </label>
                                 <select
-                                  aria-label={`Micro-category for ${iDraft.normalized_name}`}
-                                  value={iDraft.micro_category}
+                                  aria-label={`Category for ${iDraft.normalized_name}`}
+                                  value={iDraft.category}
                                   disabled={!li.item_id}
                                   onChange={(e) =>
                                     li.item_id &&
-                                    updateItemDraft(li.item_id, li, { micro_category: e.target.value })
+                                    updateItemDraft(li.item_id, li, { category: e.target.value })
                                   }
                                   className="w-full px-2 py-1.5 rounded-lg border border-border bg-surface font-semibold text-ink"
                                 >
-                                  {!microCategories.includes(iDraft.micro_category) && (
-                                    <option value={iDraft.micro_category}>{iDraft.micro_category}</option>
+                                  {!categories.includes(iDraft.category) && (
+                                    <option value={iDraft.category}>{iDraft.category}</option>
                                   )}
-                                  {microCategories.map((mc) => (
-                                    <option key={mc} value={mc}>
-                                      {mc}
+                                  {categories.map((cat) => (
+                                    <option key={cat} value={cat}>
+                                      {cat}
                                     </option>
                                   ))}
                                 </select>

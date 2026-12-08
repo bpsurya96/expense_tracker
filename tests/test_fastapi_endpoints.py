@@ -3,20 +3,64 @@ Unit and Integration Tests for FastAPI REST Endpoints
 Validates API endpoints, response schemas, and database transactions without mutating production state.
 """
 
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker
 
 repo_root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(repo_root))
 
+from backend.core.config import settings
+from backend.core.database import Base, get_db
 from backend.main import app
+from database.connection import init_db
+
 
 class TestFastAPIEndpoints(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        cls.db_path = os.path.join(cls.temp_dir.name, "test_fastapi_ep.db")
+        cls._orig_db_path = settings.DB_PATH
+        settings.DB_PATH = cls.db_path
+        init_db(cls.db_path)
+
+        cls.engine = create_engine(
+            f"sqlite:///{Path(cls.db_path).resolve().as_posix()}",
+            connect_args={"check_same_thread": False},
+        )
+
+        @event.listens_for(cls.engine, "connect")
+        def _pragmas(dbapi_con, _):
+            cur = dbapi_con.cursor()
+            cur.execute("PRAGMA foreign_keys = ON;")
+            cur.execute("PRAGMA journal_mode = WAL;")
+            cur.close()
+
+        Base.metadata.create_all(bind=cls.engine)
+        cls.Session = sessionmaker(autocommit=False, autoflush=False, bind=cls.engine, expire_on_commit=False)
+
+        def _override_db():
+            db = cls.Session()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = _override_db
         cls.client = TestClient(app)
+
+    @classmethod
+    def tearDownClass(cls):
+        app.dependency_overrides.clear()
+        cls.engine.dispose()
+        settings.DB_PATH = cls._orig_db_path
+        cls.temp_dir.cleanup()
 
     def test_01_health_check(self):
         response = self.client.get("/api/health")
@@ -90,21 +134,24 @@ class TestFastAPIEndpoints(unittest.TestCase):
         self.assertIn("count", data)
 
     def test_06_budgets_endpoints(self):
-        # 1. Get overview
+        # 1. Get overview (single overall monthly budget)
         res_get = self.client.get("/api/v1/budgets?month=2026-11")
         self.assertEqual(res_get.status_code, 200)
         data = res_get.json()
-        self.assertIn("categories", data)
-        self.assertIn("pace_status", data)
+        self.assertIn("budget_amount", data)
+        self.assertIn("remaining_budget", data)
+        self.assertIn("utilization_pct", data)
+        self.assertIn("history", data)
 
-        # 2. Set budget
+        # 2. Set overall monthly budget
         res_set = self.client.post("/api/v1/budgets", json={
             "month_key": "2026-11",
-            "category": "Groceries",
-            "amount_limit": 15000.0
+            "budget_amount": 50000.0,
+            "notes": "Test overall cap"
         })
         self.assertEqual(res_set.status_code, 200)
-        self.assertEqual(res_set.json()["amount_limit"], 15000.0)
+        self.assertEqual(res_set.json()["budget_amount"], 50000.0)
+        self.assertEqual(res_set.json()["month_key"], "2026-11")
 
     def test_07_backup_status(self):
         response = self.client.get("/api/v1/backup/status")

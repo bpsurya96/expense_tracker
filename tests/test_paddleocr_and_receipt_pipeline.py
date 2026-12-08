@@ -293,7 +293,7 @@ class TestReceiptPipelineAndSettingsAPI(unittest.TestCase):
                             "normalized_name": "Toned Milk",
                             "brand": "Amul",
                             "variant": "Toned",
-                            "micro_category": "Dairy",
+                            "category": "Groceries",
                             "qty": 1,
                             "unit": "L",
                             "price": 60.0,
@@ -302,7 +302,7 @@ class TestReceiptPipelineAndSettingsAPI(unittest.TestCase):
                             "name": "BROWN EGGS 6 PCS",
                             "original_description": "BROWN EGGS 6 PCS",
                             "normalized_name": "Brown Eggs",
-                            "micro_category": "Dairy",
+                            "category": "Groceries",
                             "qty": 6,
                             "unit": "pcs",
                             "price": 75.0,
@@ -465,7 +465,7 @@ class TestReceiptPipelineAndSettingsAPI(unittest.TestCase):
 
         norm_veg = normalize_product_item(
             raw_description="Carrot",
-            ai_micro_category="Fruits & Veg",
+            ai_category="Groceries",
             quantity=0.645,
             unit="pcs",
             unit_price=90.0,

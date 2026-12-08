@@ -21,10 +21,9 @@ from backend.ai.contracts import (
     build_agent_response,
 )
 from backend.core.categories import (
-    TRANSACTION_CATEGORIES,
-    MICRO_CATEGORIES,
-    resolve_ai_transaction_category,
-    resolve_ai_micro_category,
+    DEFAULT_CATEGORIES,
+    get_active_categories,
+    resolve_ai_category,
 )
 from backend.services.product_normalizer import normalize_product_item
 from analytics.merchant_normalizer import clean_merchant_name
@@ -40,7 +39,7 @@ class ParsedItem(BaseModel):
     variant: Optional[str] = Field(default=None, description="Product variant if printed, e.g. Toned, Full Cream, Brown, Basmati")
     category: str = Field(
         default="Misc",
-        description="Strictly ONE micro-category: " + ", ".join(MICRO_CATEGORIES)
+        description="Strictly ONE active user category (e.g. " + ", ".join(DEFAULT_CATEGORIES) + "). Never invent new categories; use Misc if uncertain."
     )
     qty: float = Field(default=1.0)
     unit: str = Field(default="pcs", description="Unit: kg, g, L, ml, pcs, pack")
@@ -95,7 +94,7 @@ class ReceiptSchema(BaseModel):
     balance_due: Optional[float] = Field(default=None, description="Balance due if printed")
     category: str = Field(
         default="Misc",
-        description="Strictly ONE transaction category: " + ", ".join(TRANSACTION_CATEGORIES)
+        description="Strictly ONE active user category (e.g. " + ", ".join(DEFAULT_CATEGORIES) + ")."
     )
     items: List[ParsedItem] = Field(default_factory=list)
     discounts: List[ParsedDiscount] = Field(default_factory=list, description="Receipt-level discounts/coupons/offers not already inside item prices")
@@ -362,10 +361,13 @@ class ReceiptProcessingAgent(BaseAgent):
                     confidence=0.0,
                 )
 
+            active_cats = get_active_categories()
+            cats_str = ", ".join(active_cats)
             note_line = f"\nUser note: {req.user_note}" if req.user_note else ""
             prompt = (
-                "Extract merchant, invoice_date, bill_total, all line items, GST, and payment_method from this receipt."
-                f"\nCategory must be one of: {', '.join(TRANSACTION_CATEGORIES)}. Item category must be one of: {', '.join(MICRO_CATEGORIES)}."
+                "Extract merchant, invoice_date, bill_total, all line items, discounts, taxes, charges, and payment_method from this receipt."
+                f"\nAssign ONE unified category to the overall bill AND to EVERY extracted item strictly from this active list: {cats_str}."
+                "\nNever invent new categories; use 'Misc' (and set uncertain=true if ambiguous)."
                 f"{note_line}"
             )
 
@@ -432,7 +434,7 @@ class ReceiptProcessingAgent(BaseAgent):
                     confidence=0.0,
                 )
 
-            resolved_txn_category, _ = resolve_ai_transaction_category(structured.category)
+            resolved_txn_category, _ = resolve_ai_category(structured.category)
             has_ocr = bool(ocr_text and req.ocr_result and req.ocr_result.get("ok"))
             item_source = "ocr+ai" if (has_ocr and use_vision) else ("ai_vision" if use_vision else "ocr+ai")
 
@@ -440,7 +442,7 @@ class ReceiptProcessingAgent(BaseAgent):
             for itm in structured.items:
                 norm = normalize_product_item(
                     raw_description=itm.name,
-                    ai_micro_category=itm.category,
+                    ai_category=itm.category,
                     quantity=itm.qty,
                     unit=itm.unit,
                     line_price=itm.price,
@@ -450,7 +452,7 @@ class ReceiptProcessingAgent(BaseAgent):
                     explicit_item_type=itm.item_type if itm.item_type in ("PRODUCT", "FEE", "TAX", "DISCOUNT", "ADJUSTMENT") else None,
                     ai_normalized_name=itm.normalized_name,
                 )
-                micro_cat, _ = resolve_ai_micro_category(norm["micro_category"])
+                item_cat, item_cat_uncertain = resolve_ai_category(norm["category"])
                 item_disc = round(float(getattr(itm, "discount", 0.0) or 0.0), 2)
                 orig_price = getattr(itm, "original_price", None)
                 if orig_price is None:
@@ -468,7 +470,7 @@ class ReceiptProcessingAgent(BaseAgent):
                         normalized_name=norm["normalized_name"],
                         brand=norm["brand"] or None,
                         variant=norm["variant"] or None,
-                        category=micro_cat,
+                        category=item_cat,
                         qty=norm["quantity"],
                         unit=norm["unit"],
                         normalized_quantity=norm["normalized_quantity"],
@@ -481,7 +483,7 @@ class ReceiptProcessingAgent(BaseAgent):
                         item_type=norm["item_type"],
                         pack_size=norm.get("pack_size") or None,
                         confidence=itm.confidence if itm.confidence is not None else float(structured.confidence),
-                        uncertain=bool(getattr(itm, "uncertain", False)),
+                        uncertain=bool(getattr(itm, "uncertain", False)) or item_cat_uncertain,
                         extraction_source="ocr" if (in_ocr and not use_vision) else item_source,
                     ).model_dump()
                 )

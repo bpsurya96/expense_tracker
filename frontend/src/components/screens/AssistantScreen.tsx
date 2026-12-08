@@ -29,12 +29,12 @@ interface Message {
 }
 
 const STARTER_PROMPTS = [
+  'What is my remaining monthly budget?',
+  'Am I exceeding my monthly budget?',
+  'Compare my spending against the last three months',
   'How much did I spend in Groceries this month?',
   'What are my top 5 merchants by spending?',
   'Show my spending summary by category',
-  'How much did I spend on Food versus Travel?',
-  'Show all transactions above ₹500',
-  'Am I within my monthly budget?',
 ];
 
 export const AssistantScreen: React.FC<AssistantScreenProps> = ({ currency }) => {

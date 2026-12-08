@@ -4,8 +4,12 @@ Exports all SQLAlchemy models.
 """
 
 from backend.models.models import (
+    Category,
     Transaction,
     BillItem,
+    ReceiptRecord,
+    Product,
+    ProductAlias,
     AIExtractionLog,
     AIQueryLog,
     ApprovalHistory,
@@ -13,12 +17,18 @@ from backend.models.models import (
     MonthlySheetHistory,
     CategoryRule,
     ApplicationLog,
-    Budget
+    MonthlyBudget,
+    AppSetting,
+    AIModelUsageLog,
 )
 
 __all__ = [
+    "Category",
     "Transaction",
     "BillItem",
+    "ReceiptRecord",
+    "Product",
+    "ProductAlias",
     "AIExtractionLog",
     "AIQueryLog",
     "ApprovalHistory",
@@ -26,5 +36,7 @@ __all__ = [
     "MonthlySheetHistory",
     "CategoryRule",
     "ApplicationLog",
-    "Budget"
+    "MonthlyBudget",
+    "AppSetting",
+    "AIModelUsageLog",
 ]

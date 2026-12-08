@@ -74,7 +74,7 @@ class TestItemLevelAndBillApproval(unittest.TestCase):
                 raw_items=[
                     {
                         "name": "Amul Taaza Milk 1L",
-                        "category": "Misc",  # wrong AI micro-category
+                        "category": "Misc",  # wrong AI category
                         "qty": 1.0,
                         "unit": "L",
                         "price": 70.0,
@@ -82,7 +82,7 @@ class TestItemLevelAndBillApproval(unittest.TestCase):
                     },
                     {
                         "name": "Wrong Item Name",
-                        "category": "Snacks",
+                        "category": "Misc",
                         "qty": 1.0,
                         "unit": "pcs",
                         "price": 150.0,
@@ -113,33 +113,33 @@ class TestItemLevelAndBillApproval(unittest.TestCase):
         item1_id = bill["line_items"][0]["item_id"]
         item2_id = bill["line_items"][1]["item_id"]
 
-        # 1. Fix wrong micro-category on item 1 and individually approve it
+        # 1. Fix wrong category on item 1 and individually approve it
         upd_res = self.client.put(
             f"/api/v1/receipts/items/{item1_id}",
             json={
                 "normalized_name": "Amul Taaza Milk",
-                "micro_category": "Dairy",
+                "category": "Groceries",
                 "verified_by_user": True,
                 "save_alias": True,
             },
         )
         self.assertEqual(upd_res.status_code, 200)
-        self.assertEqual(upd_res.json()["item"]["micro_category"], "Dairy")
+        self.assertEqual(upd_res.json()["item"]["category"], "Groceries")
         self.assertTrue(upd_res.json()["item"]["verified_by_user"])
 
         # Bill is still pending until overall approval; item 1 is approved, item 2 still pending
         inbox_mid = self.client.get("/api/v1/inbox").json()["items"][0]["line_items"]
         by_id = {x["item_id"]: x for x in inbox_mid}
         self.assertTrue(by_id[item1_id]["verified_by_user"])
-        self.assertEqual(by_id[item1_id]["micro_category"], "Dairy")
+        self.assertEqual(by_id[item1_id]["category"], "Groceries")
         self.assertFalse(by_id[item2_id]["verified_by_user"])
 
-        # 2. Fix wrong item name + micro-category on item 2 and batch-approve remaining items
+        # 2. Fix wrong item name + category on item 2 and batch-approve remaining items
         upd2_res = self.client.put(
             f"/api/v1/receipts/items/{item2_id}",
             json={
                 "normalized_name": "Fresh Banana",
-                "micro_category": "Fruits & Veg",
+                "category": "Food",
                 "verified_by_user": False,
                 "save_alias": True,
             },
@@ -163,7 +163,7 @@ class TestItemLevelAndBillApproval(unittest.TestCase):
             saved_items = db.query(BillItem).filter(BillItem.txn_id == "tx_bill_1").all()
             self.assertEqual(len(saved_items), 2)
             self.assertTrue(all(bool(it.verified_by_user) for it in saved_items))
-            self.assertEqual({it.micro_category for it in saved_items}, {"Dairy", "Fruits & Veg"})
+            self.assertEqual({it.category for it in saved_items}, {"Groceries", "Food"})
         finally:
             db.close()
 
@@ -191,7 +191,7 @@ class TestItemLevelAndBillApproval(unittest.TestCase):
                 "items": [
                     {
                         "name": "Brown Bread",
-                        "micro_category": "Bakery",
+                        "category": "Food",
                         "qty": 1,
                         "unit": "pack",
                         "price": 50.0,
@@ -199,7 +199,7 @@ class TestItemLevelAndBillApproval(unittest.TestCase):
                     },
                     {
                         "name": "Eggs 6pcs",
-                        "micro_category": "Meat & Seafood",
+                        "category": "Groceries",
                         "qty": 1,
                         "unit": "pack",
                         "price": 70.0,
@@ -213,7 +213,7 @@ class TestItemLevelAndBillApproval(unittest.TestCase):
 
         inbox_items = self.client.get("/api/v1/inbox").json()["items"]
         matched = [b for b in inbox_items if b["txn_id"] == txn_id][0]
-        self.assertEqual(matched["category"], "Misc")
+        self.assertEqual(matched["category"], "Groceries")
         verified_map = {li["original_description"]: li["verified_by_user"] for li in matched["line_items"]}
         self.assertTrue(verified_map["Brown Bread"])
         self.assertFalse(verified_map["Eggs 6pcs"])
@@ -227,15 +227,15 @@ class TestItemLevelAndBillApproval(unittest.TestCase):
         )
         self.assertEqual(len(multi), 7)
         self.assertEqual(multi[0]["normalized_name"], "Bottle Guard")
-        self.assertEqual(multi[0]["micro_category"], "Fruits & Veg")
-        self.assertEqual(multi[1]["micro_category"], "Fruits & Veg")
+        self.assertEqual(multi[0]["category"], "Groceries")
+        self.assertEqual(multi[1]["category"], "Groceries")
         self.assertTrue(all(x["price"] == 0.0 for x in multi))
 
         single = parse_items_from_user_note("Batter 1KG", total_amount=45.0)
         self.assertEqual(len(single), 1)
         self.assertEqual(single[0]["qty"], 1.0)
         self.assertEqual(single[0]["unit"], "kg")
-        self.assertEqual(single[0]["micro_category"], "Pantry")
+        self.assertEqual(single[0]["category"], "Groceries")
         self.assertEqual(single[0]["price"], 45.0)
 
         self.assertEqual(parse_items_from_user_note("self transfer", total_amount=100.0), [])
@@ -274,8 +274,8 @@ class TestItemLevelAndBillApproval(unittest.TestCase):
         self.assertEqual(note_bill["line_items_count"], 3)
         self.assertTrue(all(li["verified_by_user"] is False for li in note_bill["line_items"]))
         self.assertEqual(
-            [li["micro_category"] for li in note_bill["line_items"]],
-            ["Fruits & Veg", "Fruits & Veg", "Fruits & Veg"],
+            [li["category"] for li in note_bill["line_items"]],
+            ["Groceries", "Groceries", "Groceries"],
         )
 
     def test_index_html_response_sets_no_store_cache_header(self):

@@ -10,8 +10,9 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func
 
 from backend.core.categories import (
-    validate_micro_category_strict,
-    resolve_ai_micro_category,
+    validate_category_strict,
+    resolve_ai_category,
+    resolve_category_record,
 )
 from backend.models.models import Transaction, BillItem, Product, ProductAlias
 from backend.services.product_normalizer import (
@@ -90,13 +91,17 @@ def _find_or_create_product_sqlalchemy(
     canonical_name: str,
     variant: str,
     brand: str,
-    micro_category: str,
+    category: str,
     default_unit: str,
     now_iso: str,
     pack_size: str = "",
 ) -> Product:
     clean_name = canonical_name.strip() or "Item"
     clean_variant = (variant or "").strip()
+    crec = resolve_category_record(category, db_or_conn=db)
+    cat_name = crec["category_name"] if crec else (category or "Misc")
+    cat_id = crec["category_id"] if crec else "cat_misc"
+
     existing = (
         db.query(Product)
         .filter(
@@ -106,8 +111,9 @@ def _find_or_create_product_sqlalchemy(
         .first()
     )
     if existing:
-        if existing.micro_category == "Misc" and micro_category != "Misc":
-            existing.micro_category = micro_category
+        if existing.category == "Misc" and cat_name != "Misc":
+            existing.category = cat_name
+            existing.category_id = cat_id
             existing.needs_review = 0
             existing.updated_at = now_iso
         if not existing.brand and brand:
@@ -116,13 +122,14 @@ def _find_or_create_product_sqlalchemy(
             existing.pack_size = pack_size
         return existing
 
-    needs_review = 1 if micro_category == "Misc" else 0
+    needs_review = 1 if cat_name == "Misc" else 0
     prod = Product(
         product_id=f"prod_{uuid.uuid4().hex[:12]}",
         canonical_name=clean_name,
         variant=clean_variant,
         brand=(brand or "").strip(),
-        micro_category=micro_category,
+        category=cat_name,
+        category_id=cat_id,
         default_unit=default_unit or "pcs",
         pack_size=(pack_size or "").strip(),
         needs_review=needs_review,
@@ -166,11 +173,11 @@ class ProductService:
             raw_item.get("price") if raw_item.get("price") is not None else (raw_item.get("line_price") or 0.0)
         )
         unit_price = raw_item.get("unit_price")
-        ai_micro = raw_item.get("category") or raw_item.get("micro_category")
+        ai_cat = raw_item.get("category")
 
         norm = normalize_product_item(
             raw_description=raw_desc,
-            ai_micro_category=ai_micro,
+            ai_category=ai_cat,
             quantity=float(qty) if qty is not None else None,
             unit=unit,
             line_price=line_price,
@@ -179,6 +186,7 @@ class ProductService:
             explicit_variant=raw_item.get("variant"),
             explicit_item_type=raw_item.get("item_type"),
             ai_normalized_name=raw_item.get("normalized_name"),
+            db_or_conn=self.db,
         )
         if raw_item.get("pack_size") is not None:
             norm["pack_size"] = str(raw_item.get("pack_size") or "").strip()
@@ -217,7 +225,7 @@ class ProductService:
                         "normalized_name": prod.canonical_name,
                         "variant": prod.variant or norm["variant"],
                         "brand": alias_row.brand or prod.brand or norm["brand"],
-                        "micro_category": prod.micro_category or norm["micro_category"],
+                        "category": norm["category"] if (raw_item.get("category") and norm["category"] != "Misc") else (prod.category or norm["category"]),
                     },
                     "matched_product": prod,
                     "match_tier": tier,
@@ -323,7 +331,7 @@ class ProductService:
                 brand=norm["brand"],
                 variant=norm["variant"],
                 pack_size=norm.get("pack_size", ""),
-                micro_category=norm["micro_category"],
+                category=norm["category"],
             )
             sim_hits = self.embedding_svc.find_similar_products(
                 self.db, query_txt, products=all_products, min_similarity=0.72, top_k=4
@@ -380,12 +388,12 @@ class ProductService:
                 }
 
         # Tier 6: AI fallback ONLY if deterministic + embedding matching were insufficient
-        if ai_fallback_fn is not None and norm["micro_category"] == "Misc":
+        if ai_fallback_fn is not None and norm["category"] == "Misc":
             ai_out = ai_fallback_fn(raw_desc, norm)
             if isinstance(ai_out, dict) and ai_out.get("normalized_name"):
                 norm["normalized_name"] = ai_out.get("normalized_name") or norm["normalized_name"]
-                if ai_out.get("micro_category"):
-                    norm["micro_category"], _ = resolve_ai_micro_category(ai_out["micro_category"])
+                if ai_out.get("category"):
+                    norm["category"], _ = resolve_ai_category(ai_out["category"], db_or_conn=self.db)
                 if ai_out.get("brand") and not norm["brand"]:
                     norm["brand"] = ai_out["brand"]
                 if ai_out.get("variant") and not norm["variant"]:
@@ -404,9 +412,9 @@ class ProductService:
             "norm": norm,
             "matched_product": None,
             "match_tier": "new_product",
-            "match_confidence": 0.85 if norm["micro_category"] != "Misc" else 0.55,
+            "match_confidence": 0.85 if norm["category"] != "Misc" else 0.55,
             "match_reason": "New product normalized deterministically.",
-            "needs_user_review": bool(plausible_conflicts) or norm["micro_category"] == "Misc",
+            "needs_user_review": bool(plausible_conflicts) or norm["category"] == "Misc",
             "matching_candidates": plausible_conflicts,
         }
 
@@ -427,11 +435,14 @@ class ProductService:
             raw_item.get("price") if raw_item.get("price") is not None else (raw_item.get("line_price") or 0.0)
         )
         unit_price = raw_item.get("unit_price")
-        ai_micro = raw_item.get("category") or raw_item.get("micro_category")
+        explicit_cat = raw_item.get("category")
+        has_explicit_cat = bool(explicit_cat and str(explicit_cat).strip()) and bool(
+            raw_item.get("verified_by_user") or raw_item.get("user_corrected") or str(explicit_cat).strip().lower() != "misc"
+        )
 
         norm = normalize_product_item(
             raw_description=raw_desc,
-            ai_micro_category=ai_micro,
+            ai_category=explicit_cat,
             quantity=float(qty) if qty is not None else None,
             unit=unit,
             line_price=line_price,
@@ -440,6 +451,7 @@ class ProductService:
             explicit_variant=raw_item.get("variant"),
             explicit_item_type=raw_item.get("item_type"),
             ai_normalized_name=raw_item.get("normalized_name"),
+            db_or_conn=self.db,
         )
         if raw_item.get("pack_size") is not None:
             norm["pack_size"] = str(raw_item.get("pack_size") or "").strip()
@@ -459,7 +471,8 @@ class ProductService:
                 product_id = prod.product_id
                 norm["normalized_name"] = prod.canonical_name
                 norm["variant"] = prod.variant or norm["variant"]
-                norm["micro_category"] = prod.micro_category or norm["micro_category"]
+                if not has_explicit_cat:
+                    norm["category"] = prod.category or norm["category"]
                 if alias_row.brand and not norm["brand"]:
                     norm["brand"] = alias_row.brand
                 alias_row.usage_count = (alias_row.usage_count or 0) + 1
@@ -470,12 +483,13 @@ class ProductService:
                     canonical_name=norm["normalized_name"],
                     variant=norm["variant"],
                     brand=norm["brand"],
-                    micro_category=norm["micro_category"],
+                    category=norm["category"],
                     default_unit=norm["normalized_unit"],
                     now_iso=now_iso,
                     pack_size=norm.get("pack_size", ""),
                 )
                 product_id = prod.product_id
+                crec = resolve_category_record(norm["category"], db_or_conn=self.db)
                 if alias_key:
                     self.db.add(
                         ProductAlias(
@@ -484,7 +498,8 @@ class ProductService:
                             product_id=product_id,
                             brand=norm["brand"] or None,
                             variant=norm["variant"] or None,
-                            micro_category=norm["micro_category"],
+                            category=norm["category"],
+                            category_id=crec["category_id"] if crec else "cat_misc",
                             source="ai" if raw_item.get("normalized_name") else "system",
                             confidence=float(raw_item.get("confidence") or 0.9),
                             usage_count=1,
@@ -543,6 +558,7 @@ class ProductService:
         for idx, raw_itm in enumerate(raw_items, 1):
             norm = self.resolve_item_with_aliases(raw_itm)
             item_id = raw_itm.get("item_id") or f"{txn_id}_i{idx}_{uuid.uuid4().hex[:4]}"
+            crec = resolve_category_record(norm["category"], db_or_conn=self.db)
             b_item = BillItem(
                 item_id=item_id,
                 txn_id=txn_id,
@@ -552,7 +568,8 @@ class ProductService:
                 product_id=norm.get("product_id"),
                 brand=norm.get("brand") or None,
                 variant=norm.get("variant") or None,
-                micro_category=norm["micro_category"],
+                category=norm["category"],
+                category_id=crec["category_id"] if crec else "cat_misc",
                 quantity=norm["quantity"],
                 unit=norm["unit"],
                 normalized_quantity=norm["normalized_quantity"],
@@ -634,12 +651,12 @@ class ProductService:
     def list_products(
         self,
         search: Optional[str] = None,
-        micro_category: Optional[str] = None,
+        category: Optional[str] = None,
         needs_review: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
         query = self.db.query(Product)
-        if micro_category and micro_category != "All":
-            query = query.filter(Product.micro_category == micro_category)
+        if category and category != "All":
+            query = query.filter(Product.category == category)
         if needs_review is not None:
             query = query.filter(Product.needs_review == (1 if needs_review else 0))
         if search and search.strip():
@@ -648,7 +665,7 @@ class ProductService:
                 Product.canonical_name.ilike(term)
                 | Product.variant.ilike(term)
                 | Product.brand.ilike(term)
-                | Product.micro_category.ilike(term)
+                | Product.category.ilike(term)
             )
         products = query.order_by(Product.canonical_name.asc(), Product.variant.asc()).all()
 
@@ -699,7 +716,8 @@ class ProductService:
                 "canonical_name": p.canonical_name,
                 "variant": p.variant or "",
                 "brand": p.brand or "",
-                "micro_category": p.micro_category,
+                "category": p.category,
+                "category_id": p.category_id,
                 "default_unit": p.default_unit or "pcs",
                 "needs_review": bool(p.needs_review),
                 "total_spent": st["total_spent"],
@@ -714,7 +732,7 @@ class ProductService:
     def create_product(
         self,
         canonical_name: str,
-        micro_category: str,
+        category: str,
         variant: str = "",
         brand: str = "",
         default_unit: str = "pcs",
@@ -722,7 +740,9 @@ class ProductService:
         clean_name = canonical_name.strip()
         if not clean_name:
             raise ValueError("Product name is required.")
-        validated_micro = validate_micro_category_strict(micro_category)
+        validated_cat = validate_category_strict(category, db_or_conn=self.db)
+        crec = resolve_category_record(validated_cat, db_or_conn=self.db)
+        cat_id = crec["category_id"] if crec else "cat_misc"
         clean_variant = (variant or "").strip()
         now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -742,9 +762,10 @@ class ProductService:
             canonical_name=clean_name,
             variant=clean_variant,
             brand=(brand or "").strip(),
-            micro_category=validated_micro,
+            category=validated_cat,
+            category_id=cat_id,
             default_unit=normalize_unit(default_unit),
-            needs_review=1 if validated_micro == "Misc" else 0,
+            needs_review=1 if validated_cat == "Misc" else 0,
             created_at=now_iso,
             updated_at=now_iso,
         )
@@ -762,7 +783,8 @@ class ProductService:
                         product_id=prod.product_id,
                         brand=prod.brand or None,
                         variant=prod.variant or None,
-                        micro_category=validated_micro,
+                        category=validated_cat,
+                        category_id=cat_id,
                         source="user_correction",
                         confidence=1.0,
                         usage_count=1,
@@ -777,7 +799,8 @@ class ProductService:
             "canonical_name": prod.canonical_name,
             "variant": prod.variant,
             "brand": prod.brand,
-            "micro_category": prod.micro_category,
+            "category": prod.category,
+            "category_id": prod.category_id,
             "default_unit": prod.default_unit,
             "needs_review": bool(prod.needs_review),
         }
@@ -797,9 +820,12 @@ class ProductService:
             prod.variant = str(data["variant"]).strip()
         if "brand" in data and data["brand"] is not None:
             prod.brand = str(data["brand"]).strip()
-        if "micro_category" in data and data["micro_category"] is not None:
-            prod.micro_category = validate_micro_category_strict(data["micro_category"])
-            if prod.micro_category != "Misc":
+        if "category" in data and data["category"] is not None:
+            cat_name = validate_category_strict(data["category"], db_or_conn=self.db)
+            crec = resolve_category_record(cat_name, db_or_conn=self.db)
+            prod.category = cat_name
+            prod.category_id = crec["category_id"] if crec else "cat_misc"
+            if prod.category != "Misc":
                 prod.needs_review = 0
         if "default_unit" in data and data["default_unit"] is not None:
             prod.default_unit = normalize_unit(data["default_unit"])
@@ -808,19 +834,22 @@ class ProductService:
 
         prod.updated_at = now_iso
 
-        # Propagate canonical name & micro-category updates to linked bill_items
+        # Propagate canonical name updates to linked unverified bill_items (preserve explicit item overrides)
         linked_items = self.db.query(BillItem).filter(BillItem.product_id == product_id).all()
         for itm in linked_items:
             itm.normalized_name = prod.canonical_name
             itm.item_name = prod.canonical_name
-            itm.micro_category = prod.micro_category
+            if not itm.verified_by_user:
+                itm.category = prod.category
+                itm.category_id = prod.category_id
             if prod.variant:
                 itm.variant = prod.variant
             itm.updated_at = now_iso
 
         # Update aliases to reflect user correction
         for alias in self.db.query(ProductAlias).filter(ProductAlias.product_id == product_id).all():
-            alias.micro_category = prod.micro_category
+            alias.category = prod.category
+            alias.category_id = prod.category_id
             alias.variant = prod.variant or None
             alias.source = "user_correction"
             alias.updated_at = now_iso
@@ -831,7 +860,8 @@ class ProductService:
             "canonical_name": prod.canonical_name,
             "variant": prod.variant,
             "brand": prod.brand,
-            "micro_category": prod.micro_category,
+            "category": prod.category,
+            "category_id": prod.category_id,
             "default_unit": prod.default_unit,
             "needs_review": bool(prod.needs_review),
         }
@@ -860,7 +890,9 @@ class ProductService:
                 itm.product_id = target.product_id
                 itm.normalized_name = target.canonical_name
                 itm.item_name = target.canonical_name
-                itm.micro_category = target.micro_category
+                if not itm.verified_by_user:
+                    itm.category = target.category
+                    itm.category_id = target.category_id
                 if target.variant:
                     itm.variant = target.variant
                 itm.verified_by_user = 1
@@ -871,7 +903,8 @@ class ProductService:
             aliases = self.db.query(ProductAlias).filter(ProductAlias.product_id == src_id).all()
             for al in aliases:
                 al.product_id = target.product_id
-                al.micro_category = target.micro_category
+                al.category = target.category
+                al.category_id = target.category_id
                 al.variant = target.variant or None
                 al.source = "user_correction"
                 al.updated_at = now_iso
@@ -886,7 +919,8 @@ class ProductService:
                 if existing_al:
                     existing_al.product_id = target.product_id
                     existing_al.source = "user_correction"
-                    existing_al.micro_category = target.micro_category
+                    existing_al.category = target.category
+                    existing_al.category_id = target.category_id
                     existing_al.updated_at = now_iso
                 else:
                     self.db.add(
@@ -895,7 +929,8 @@ class ProductService:
                             normalized_alias=src_alias_key,
                             product_id=target.product_id,
                             variant=target.variant or None,
-                            micro_category=target.micro_category,
+                            category=target.category,
+                            category_id=target.category_id,
                             source="user_correction",
                             confidence=1.0,
                             usage_count=1,
@@ -929,11 +964,13 @@ class ProductService:
         new_name = (
             str(data.get("normalized_name") or data.get("item_name") or itm.normalized_name or itm.item_name).strip()
         )
-        new_micro = (
-            validate_micro_category_strict(data["micro_category"])
-            if data.get("micro_category") is not None
-            else (itm.micro_category or "Misc")
+        new_cat = (
+            validate_category_strict(data["category"], db_or_conn=self.db)
+            if data.get("category") is not None
+            else (itm.category or "Misc")
         )
+        crec = resolve_category_record(new_cat, db_or_conn=self.db)
+        new_cat_id = crec["category_id"] if crec else "cat_misc"
         new_variant = str(data["variant"]).strip() if data.get("variant") is not None else (itm.variant or "")
         new_brand = str(data["brand"]).strip() if data.get("brand") is not None else (itm.brand or "")
         new_qty = float(data["quantity"]) if data.get("quantity") is not None else float(itm.quantity or 1.0)
@@ -947,7 +984,8 @@ class ProductService:
         itm.original_description = orig_desc
         itm.normalized_name = new_name
         itm.item_name = new_name
-        itm.micro_category = new_micro
+        itm.category = new_cat
+        itm.category_id = new_cat_id
         itm.variant = new_variant or None
         itm.brand = new_brand or None
         itm.quantity = new_qty
@@ -966,12 +1004,13 @@ class ProductService:
                 canonical_name=new_name,
                 variant=new_variant,
                 brand=new_brand,
-                micro_category=new_micro,
+                category=new_cat,
                 default_unit=norm_unit,
                 now_iso=now_iso,
             )
-            prod.micro_category = new_micro
-            if new_micro != "Misc":
+            prod.category = new_cat
+            prod.category_id = new_cat_id
+            if new_cat != "Misc":
                 prod.needs_review = 0
             prod.updated_at = now_iso
             itm.product_id = prod.product_id
@@ -986,7 +1025,8 @@ class ProductService:
                         existing_al.product_id = prod.product_id
                         existing_al.brand = new_brand or None
                         existing_al.variant = new_variant or None
-                        existing_al.micro_category = new_micro
+                        existing_al.category = new_cat
+                        existing_al.category_id = new_cat_id
                         existing_al.source = "user_correction"
                         existing_al.confidence = 1.0
                         existing_al.updated_at = now_iso
@@ -998,7 +1038,8 @@ class ProductService:
                                 product_id=prod.product_id,
                                 brand=new_brand or None,
                                 variant=new_variant or None,
-                                micro_category=new_micro,
+                                category=new_cat,
+                                category_id=new_cat_id,
                                 source="user_correction",
                                 confidence=1.0,
                                 usage_count=1,
@@ -1019,7 +1060,8 @@ class ProductService:
             "product_id": itm.product_id,
             "brand": itm.brand,
             "variant": itm.variant,
-            "micro_category": itm.micro_category,
+            "category": itm.category,
+            "category_id": itm.category_id,
             "quantity": itm.quantity,
             "unit": itm.unit,
             "normalized_quantity": itm.normalized_quantity,
@@ -1183,7 +1225,8 @@ class ProductService:
                 "canonical_name": prod.canonical_name,
                 "variant": prod.variant or "",
                 "brand": prod.brand or "",
-                "micro_category": prod.micro_category,
+                "category": prod.category,
+                "category_id": prod.category_id,
                 "default_unit": prod.default_unit,
                 "needs_review": bool(prod.needs_review),
             },

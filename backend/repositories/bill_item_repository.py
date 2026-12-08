@@ -6,7 +6,7 @@ Handles persistence and micro-item grocery search.
 from typing import List
 from datetime import datetime, timezone
 from sqlalchemy.orm import Session
-from backend.core.categories import resolve_ai_micro_category
+from backend.core.categories import resolve_ai_category, resolve_category_record
 from backend.models.models import BillItem
 from backend.repositories.base_repository import BaseRepository
 
@@ -30,7 +30,9 @@ class BillItemRepository(BaseRepository[BillItem]):
         for item in items_data:
             existing = self.db.query(BillItem).filter(BillItem.item_id == item["item_id"]).first()
             if not existing:
-                micro_cat, _ = resolve_ai_micro_category(item.get("micro_category", "Misc"))
+                cat_name, _ = resolve_ai_category(item.get("category") or "Misc", db_or_conn=self.db)
+                cat_rec = resolve_category_record(cat_name, db_or_conn=self.db)
+                cat_id = cat_rec["category_id"] if cat_rec else "cat_misc"
                 b_item = BillItem(
                     item_id=item["item_id"],
                     txn_id=item["txn_id"],
@@ -40,7 +42,8 @@ class BillItemRepository(BaseRepository[BillItem]):
                     product_id=item.get("product_id"),
                     brand=item.get("brand"),
                     variant=item.get("variant"),
-                    micro_category=micro_cat,
+                    category=cat_name,
+                    category_id=cat_id,
                     quantity=float(item.get("quantity") or 1.0),
                     unit=item.get("unit") or "pcs",
                     normalized_quantity=item.get("normalized_quantity"),

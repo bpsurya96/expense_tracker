@@ -10,7 +10,7 @@ from typing import List, Dict, Any, Optional
 from sqlalchemy.orm import Session
 
 from backend.core.config import settings
-from backend.core.categories import validate_transaction_category_strict, resolve_ai_transaction_category
+from backend.core.categories import validate_category_strict, resolve_ai_category, resolve_category_record
 from backend.models.models import Transaction, ApprovalHistory, SyncLog
 from backend.repositories.transaction_repository import TransactionRepository
 from backend.repositories.bill_item_repository import BillItemRepository
@@ -57,8 +57,7 @@ class ApprovalService:
                         "product_id": itm.product_id,
                         "brand": itm.brand,
                         "variant": itm.variant,
-                        "category": itm.micro_category,
-                        "micro_category": itm.micro_category,
+                        "category": itm.category or "Misc",
                         "quantity": itm.quantity,
                         "unit": itm.unit,
                         "unit_price": itm.unit_price,
@@ -102,13 +101,17 @@ class ApprovalService:
         if not already_approved:
             prev_status = txn.status
             if category is not None:
-                txn.category = validate_transaction_category_strict(category)
+                txn.category = validate_category_strict(category, db_or_conn=self.db)
+                crec = resolve_category_record(txn.category, db_or_conn=self.db)
+                txn.category_id = crec["category_id"] if crec else None
             elif not txn.category:
                 txn.category = "Misc"
+                txn.category_id = "cat_misc"
             else:
-                # If existing category was legacy/unknown and user didn't supply a new one,
-                # preserve legacy historical value OR leave existing untouched if already set.
-                pass
+                crec = resolve_category_record(txn.category, db_or_conn=self.db)
+                if crec:
+                    txn.category = crec["category_name"]
+                    txn.category_id = crec["category_id"]
             if merchant:
                 txn.merchant = merchant
             if final_amount is not None:
@@ -356,7 +359,7 @@ class ApprovalService:
                                 itm.normalized_name or itm.item_name,
                                 itm.brand or "",
                                 itm.variant or "",
-                                itm.micro_category or "Misc",
+                                itm.category or "Misc",
                                 itm.quantity,
                                 itm.unit or "pcs",
                                 itm.unit_price if itm.unit_price is not None else itm.line_price,

@@ -10,6 +10,8 @@ import {
   TransactionDetail,
   InboxItem,
   BudgetOverview,
+  CategoriesResponse,
+  CategoryItem,
   BackupStatus,
   SettingsData,
   SystemStatusResponse,
@@ -161,14 +163,14 @@ export const api = {
       body: JSON.stringify({ reason }),
     }),
 
-  // Budgets
+  // Overall Monthly Budget
   getBudgets: (month?: string) =>
     fetchJson<BudgetOverview>(`${API_BASE}/budgets${month ? `?month=${encodeURIComponent(month)}` : ''}`),
 
-  setBudget: (monthKey: string, category: string, amountLimit: number) =>
-    fetchJson<{ id: number; month_key: string; category: string; amount_limit: number }>(`${API_BASE}/budgets`, {
+  setBudget: (monthKey: string, budgetAmount: number, notes?: string) =>
+    fetchJson<BudgetOverview & { ok: boolean }>(`${API_BASE}/budgets`, {
       method: 'POST',
-      body: JSON.stringify({ month_key: monthKey, category, amount_limit: amountLimit }),
+      body: JSON.stringify({ month_key: monthKey, budget_amount: budgetAmount, notes }),
     }),
 
   // Backup
@@ -311,9 +313,35 @@ export const api = {
       body: JSON.stringify({ query }),
     }),
 
-  // Categories
-  getCategories: () =>
-    fetchJson<{ transaction_categories: string[]; micro_categories: string[] }>(`${API_BASE}/categories`),
+  // Authoritative Categories
+  getCategories: (includeInactive: boolean = true) =>
+    fetchJson<CategoriesResponse>(`${API_BASE}/categories?include_inactive=${includeInactive}`),
+
+  createCategory: (categoryName: string) =>
+    fetchJson<{ ok: boolean; category: CategoryItem }>(`${API_BASE}/categories`, {
+      method: 'POST',
+      body: JSON.stringify({ category_name: categoryName }),
+    }),
+
+  updateCategory: (
+    categoryId: string,
+    data: { category_name?: string; is_active?: boolean }
+  ) =>
+    fetchJson<{ ok: boolean; category: CategoryItem }>(
+      `${API_BASE}/categories/${encodeURIComponent(categoryId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      }
+    ),
+
+  deleteCategory: (categoryId: string, reassignTo?: string) =>
+    fetchJson<{ ok: boolean; deleted_category_name: string; reassigned_references: number }>(
+      `${API_BASE}/categories/${encodeURIComponent(categoryId)}${
+        reassignTo ? `?reassign_to=${encodeURIComponent(reassignTo)}` : ''
+      }`,
+      { method: 'DELETE' }
+    ),
 
   // Products & Product Analytics
   getProductAnalytics: (params?: {
@@ -321,7 +349,6 @@ export const api = {
     end_date?: string;
     month?: string;
     category?: string;
-    micro_category?: string;
     product?: string;
     merchant?: string;
     brand?: string;
@@ -333,7 +360,6 @@ export const api = {
     if (params?.end_date) sp.set('end_date', params.end_date);
     if (params?.month) sp.set('month', params.month);
     if (params?.category) sp.set('category', params.category);
-    if (params?.micro_category) sp.set('micro_category', params.micro_category);
     if (params?.product) sp.set('product', params.product);
     if (params?.merchant) sp.set('merchant', params.merchant);
     if (params?.brand) sp.set('brand', params.brand);
@@ -342,19 +368,22 @@ export const api = {
     return fetchJson<ProductAnalyticsResponse>(`${API_BASE}/products/analytics?${sp.toString()}`);
   },
 
-  getProducts: (params?: { search?: string; micro_category?: string; needs_review?: boolean }) => {
+  getProducts: (params?: { search?: string; category?: string; needs_review?: boolean }) => {
     const sp = new URLSearchParams();
     if (params?.search) sp.set('search', params.search);
-    if (params?.micro_category) sp.set('micro_category', params.micro_category);
+    if (params?.category) sp.set('category', params.category);
     if (params?.needs_review !== undefined) sp.set('needs_review', String(params.needs_review));
-    return fetchJson<{ products: ProductMasterItem[]; count: number; micro_categories: string[] }>(
-      `${API_BASE}/products?${sp.toString()}`
-    );
+    return fetchJson<{
+      products: ProductMasterItem[];
+      count: number;
+      categories: string[];
+      active_categories: string[];
+    }>(`${API_BASE}/products?${sp.toString()}`);
   },
 
   createProduct: (data: {
     canonical_name: string;
-    micro_category: string;
+    category: string;
     variant?: string;
     brand?: string;
     default_unit?: string;
@@ -368,7 +397,7 @@ export const api = {
     productId: string,
     data: {
       canonical_name?: string;
-      micro_category?: string;
+      category?: string;
       variant?: string;
       brand?: string;
       default_unit?: string;
@@ -430,7 +459,7 @@ export const api = {
     approve_immediately?: boolean;
     items: {
       name: string;
-      micro_category: string;
+      category: string;
       qty: number;
       unit: string;
       price: number;
@@ -502,7 +531,7 @@ export const api = {
     data: {
       item_name?: string;
       normalized_name?: string;
-      micro_category?: string;
+      category?: string;
       brand?: string;
       variant?: string;
       quantity?: number;
@@ -525,7 +554,7 @@ export const api = {
     txnId: string,
     data: {
       name: string;
-      micro_category: string;
+      category: string;
       qty: number;
       unit: string;
       price: number;

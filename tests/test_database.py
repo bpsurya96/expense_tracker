@@ -83,7 +83,7 @@ class TestDatabase(unittest.TestCase):
                 "item_id": "tx_2001_i1",
                 "txn_id": "tx_2001",
                 "item_name": "Milk 1L",
-                "micro_category": "Dairy",
+                "category": "Groceries",
                 "quantity": 2,
                 "unit": "pack",
                 "line_price": 70.0
@@ -92,7 +92,7 @@ class TestDatabase(unittest.TestCase):
                 "item_id": "tx_2001_i2",
                 "txn_id": "tx_2001",
                 "item_name": "Bread",
-                "micro_category": "Bakery",
+                "category": "Groceries",
                 "quantity": 1,
                 "unit": "pack",
                 "line_price": 45.0

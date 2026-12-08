@@ -15,8 +15,9 @@ from backend.ai.contracts import (
     build_agent_response,
 )
 from backend.core.categories import (
-    TRANSACTION_CATEGORIES,
-    resolve_ai_transaction_category,
+    DEFAULT_CATEGORIES,
+    get_active_categories,
+    resolve_ai_category,
     is_non_spend_category_marker,
 )
 from backend.services.sms_parser import parse_bank_sms
@@ -27,8 +28,8 @@ class CategorisationSchema(BaseModel):
     merchant: str = Field(description="Clean merchant or payee name ONLY if present in SMS or user note, else Unknown")
     category: str = Field(
         description=(
-            "Strictly ONE of: " + ", ".join(TRANSACTION_CATEGORIES)
-            + ". Never invent new categories; use Misc if uncertain."
+            "Strictly ONE of the user's active categories (e.g. " + ", ".join(DEFAULT_CATEGORIES)
+            + "). Never invent new categories; use Misc if uncertain."
         )
     )
     is_spend: bool = Field(description="False if own account transfer, refund, or credit card bill payment")
@@ -131,9 +132,10 @@ class CategorisationAgent(BaseAgent):
                 confidence=0.0,
             )
 
+        active_cats = get_active_categories()
         prompt = (
             "Categorize this Indian bank expense transaction.\n"
-            f"Allowed transaction categories (pick exactly one; use Misc if unsure): {', '.join(TRANSACTION_CATEGORIES)}.\n"
+            f"Allowed active categories (pick exactly one; use Misc if unsure; NEVER invent a new category): {', '.join(active_cats)}.\n"
             "Set is_spend=false if this is a self-transfer, refund, or credit card bill payment.\n"
             "STRICT RULE: Do NOT invent a merchant name or amount. If no merchant is visible in the SMS or note, return merchant='Unknown'.\n"
             "Do NOT fabricate line items from SMS.\n"
@@ -166,7 +168,7 @@ class CategorisationAgent(BaseAgent):
                 final_merchant = ai_merch if (grounded or normalized_in.user_note.strip()) else "Unknown"
 
             raw_cat = structured.category
-            resolved_category, fell_back = resolve_ai_transaction_category(raw_cat)
+            resolved_category, fell_back = resolve_ai_category(raw_cat)
             if fell_back:
                 resolved_category = "Misc"
             is_spend_val = (

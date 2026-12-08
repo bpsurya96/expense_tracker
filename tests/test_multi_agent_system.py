@@ -3,25 +3,69 @@ Unit Tests for Multi-Agent AI System & Supervisor
 Validates agent registration, supervisor routing, tool safety, and API endpoints.
 """
 
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker
 
 repo_root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(repo_root))
 
+from backend.core.config import settings
+from backend.core.database import Base, get_db
 from backend.main import app
 from backend.ai.registry import AgentRegistry
 from backend.ai.supervisor import AgentSupervisor
 from backend.ai.tools.readonly_sql_tool import ReadOnlySQLTool
+from database.connection import init_db
+
 
 class TestMultiAgentSystem(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        cls.db_path = os.path.join(cls.temp_dir.name, "test_multi_agent.db")
+        cls._orig_db_path = settings.DB_PATH
+        settings.DB_PATH = cls.db_path
+        init_db(cls.db_path)
+
+        cls.engine = create_engine(
+            f"sqlite:///{Path(cls.db_path).resolve().as_posix()}",
+            connect_args={"check_same_thread": False},
+        )
+
+        @event.listens_for(cls.engine, "connect")
+        def _pragmas(dbapi_con, _):
+            cur = dbapi_con.cursor()
+            cur.execute("PRAGMA foreign_keys = ON;")
+            cur.execute("PRAGMA journal_mode = WAL;")
+            cur.close()
+
+        Base.metadata.create_all(bind=cls.engine)
+        cls.Session = sessionmaker(autocommit=False, autoflush=False, bind=cls.engine, expire_on_commit=False)
+
+        def _override_db():
+            db = cls.Session()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = _override_db
         cls.client = TestClient(app)
         cls.supervisor = AgentSupervisor()
-        cls.sql_tool = ReadOnlySQLTool()
+        cls.sql_tool = ReadOnlySQLTool(db_path=cls.db_path)
+
+    @classmethod
+    def tearDownClass(cls):
+        app.dependency_overrides.clear()
+        cls.engine.dispose()
+        settings.DB_PATH = cls._orig_db_path
+        cls.temp_dir.cleanup()
 
     def test_01_all_six_agents_registered(self):
         registered = AgentRegistry.list_agents()
@@ -59,10 +103,10 @@ class TestMultiAgentSystem(unittest.TestCase):
     def test_03_supervisor_budget_fast_path(self):
         res = self.supervisor.route_and_execute(
             request_type="conversational_query",
-            payload={"question": "What is my remaining budget for this month?"}
+            payload={"question": "What is my remaining budget for this month?", "db_path": self.db_path}
         )
         self.assertTrue(res.get("ok"))
-        self.assertIn("Budget Status", res.get("answer", ""))
+        self.assertIn("Monthly Budget Status", res.get("answer", ""))
 
     def test_04_supervisor_data_health_fast_path(self):
         res = self.supervisor.route_and_execute(

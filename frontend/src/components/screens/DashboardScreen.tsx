@@ -11,6 +11,7 @@ import {
   FileText,
   ChevronRight,
   Plus,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   AreaChart,
@@ -98,6 +99,21 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto">
+      {(summary.is_over_budget || (summary.total_budget > 0 && summary.budget_utilization_pct > 100)) && (
+        <div className="p-3.5 rounded-2xl bg-danger-bg border border-danger-border flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-danger text-xs sm:text-sm font-semibold">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              Monthly budget exceeded: spent {formatCurrency(summary.total_spent, currency)} of{' '}
+              {formatCurrency(summary.total_budget, currency)} ({summary.budget_utilization_pct.toFixed(1)}%).
+            </span>
+          </div>
+          <Button variant="outline" size="sm" onClick={onGoToBudgets}>
+            View Budget
+          </Button>
+        </div>
+      )}
+
       {/* 1. Hero KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard
@@ -139,24 +155,27 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
               : 'Not Set'
           }
           icon={<Wallet className="w-4 h-4" />}
-          iconTone="action"
+          iconTone={summary.is_over_budget || summary.budget_utilization_pct > 100 ? 'danger' : 'action'}
           onClick={onGoToBudgets}
           footer={
             summary.total_budget > 0 ? (
               <div className="space-y-1.5">
                 <div className="flex justify-between text-[11px] font-semibold text-slate tabular-nums">
-                  <span>{summary.budget_utilization_pct.toFixed(1)}% used</span>
-                  <span>Limit {formatCurrency(summary.total_budget, currency)}</span>
+                  <span className={summary.budget_utilization_pct > 100 ? 'text-danger font-bold' : ''}>
+                    {summary.budget_utilization_pct.toFixed(1)}% used
+                    {summary.budget_utilization_pct > 100 ? ' (Over budget!)' : ''}
+                  </span>
+                  <span>Budget {formatCurrency(summary.total_budget, currency)}</span>
                 </div>
                 <ProgressBar
-                  value={summary.budget_utilization_pct}
+                  value={Math.min(100, summary.budget_utilization_pct)}
                   tone={budgetTone}
                   ariaLabel="Monthly budget utilization"
                 />
               </div>
             ) : (
               <div className="flex items-center justify-between text-xs font-semibold text-action">
-                <span>Configure monthly budgets</span>
+                <span>Set monthly budget</span>
                 <ChevronRight className="w-3.5 h-3.5" />
               </div>
             )
@@ -327,11 +346,11 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
         </Card>
       </div>
 
-      {/* 3b. Product & Micro-Category Insights Strip */}
+      {/* 3b. Product & Item Category Insights Strip */}
       {summary.product_overview && (
         <Card>
           <CardHeader
-            title="Product & Micro-Category Insights"
+            title="Product & Item Category Insights"
             subtitle={`Tracked across ${summary.product_overview.distinct_products} products this month (itemised receipts)`}
             action={
               <Button variant="secondary" size="sm" onClick={onGoToProducts}>
@@ -340,19 +359,19 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
             }
             className="mb-4"
           />
-          {summary.product_overview.top_products.length > 0 || summary.product_overview.micro_categories.length > 0 ? (
+          {summary.product_overview.top_products.length > 0 || (summary.product_overview.categories || []).length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
               <div className="space-y-2.5">
-                <p className="text-xs font-bold text-slate uppercase tracking-wider">Top Micro-Categories</p>
-                {summary.product_overview.micro_categories.slice(0, 5).map((mc) => (
-                  <div key={mc.micro_category} className="space-y-1">
+                <p className="text-xs font-bold text-slate uppercase tracking-wider">Top Item Categories</p>
+                {(summary.product_overview.categories || []).slice(0, 5).map((cat) => (
+                  <div key={cat.category} className="space-y-1">
                     <div className="flex justify-between text-xs">
-                      <span className="font-semibold text-ink">{mc.micro_category}</span>
+                      <span className="font-semibold text-ink">{cat.category}</span>
                       <span className="text-slate font-semibold tabular-nums">
-                        {formatCurrency(mc.spent, currency)} ({mc.percentage}%)
+                        {formatCurrency(cat.spent, currency)} ({cat.percentage}%)
                       </span>
                     </div>
-                    <ProgressBar value={mc.percentage} tone="brand" ariaLabel={mc.micro_category} />
+                    <ProgressBar value={cat.percentage} tone="brand" ariaLabel={cat.category} />
                   </div>
                 ))}
               </div>
@@ -364,7 +383,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                       <div className="min-w-0">
                         <p className="font-semibold text-ink truncate">{tp.display_name}</p>
                         <p className="text-[11px] text-slate">
-                          {tp.micro_category} • {tp.formatted_quantity} • {tp.purchase_count}x
+                          {tp.category} • {tp.formatted_quantity} • {tp.purchase_count}x
                         </p>
                       </div>
                       <span className="font-bold text-ink tabular-nums shrink-0">

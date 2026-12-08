@@ -1,318 +1,356 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { Plus, Wallet, SlidersHorizontal } from 'lucide-react';
-import { api } from '../../lib/api';
-import { DEFAULT_TRANSACTION_CATEGORIES } from '../../lib/categories';
-import { formatCurrency, formatMonthLabel, friendlyErrorMessage } from '../../lib/format';
-import { BudgetOverview } from '../../types';
+import { Target, Check, AlertTriangle, TrendingUp, Wallet } from 'lucide-react';
+import {
+  ResponsiveContainer,
+  BarChart,
+  Bar,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  Legend,
+} from 'recharts';
 import {
   Card,
   CardHeader,
-  Badge,
+  StatCard,
   Button,
+  Badge,
   ProgressBar,
-  Modal,
   Input,
-  Select,
-  EmptyState,
   LoadingSkeleton,
   useToast,
 } from '../ui';
+import { api } from '../../lib/api';
+import { formatCurrency, formatMonthLabel, friendlyErrorMessage } from '../../lib/format';
+import { BudgetOverview } from '../../types';
 
 interface BudgetsScreenProps {
   currentMonth: string;
   currency: string;
-  categories?: string[];
+  onBudgetSaved?: () => void;
 }
 
 export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({
   currentMonth,
   currency,
-  categories = DEFAULT_TRANSACTION_CATEGORIES,
+  onBudgetSaved,
 }) => {
   const { showToast } = useToast();
   const [overview, setOverview] = useState<BudgetOverview | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
-  const [isModalOpen, setIsModalOpen] = useState<boolean>(false);
-  const [targetCategory, setTargetCategory] = useState<string>('Groceries');
-  const [limitInput, setLimitInput] = useState<string>('10000');
+  const [budgetAmountInput, setBudgetAmountInput] = useState<string>('');
+  const [notesInput, setNotesInput] = useState<string>('');
   const [saving, setSaving] = useState<boolean>(false);
 
-  const loadBudgets = useCallback(async () => {
+  const loadBudget = useCallback(async () => {
     try {
       setLoading(true);
       const res = await api.getBudgets(currentMonth);
       setOverview(res);
+      setBudgetAmountInput(res.budget_amount > 0 ? String(res.budget_amount) : '');
+      setNotesInput(res.notes || '');
     } catch (err) {
-      showToast(friendlyErrorMessage(err, 'Failed to load budgets.'), 'danger');
+      showToast(friendlyErrorMessage(err, 'Failed to load monthly budget.'), 'danger');
     } finally {
       setLoading(false);
     }
   }, [currentMonth, showToast]);
 
   useEffect(() => {
-    void loadBudgets();
-  }, [loadBudgets]);
+    void loadBudget();
+  }, [loadBudget]);
 
   const handleSaveBudget = async (e: React.FormEvent) => {
     e.preventDefault();
-    const numeric = parseFloat(limitInput);
-    if (Number.isNaN(numeric) || numeric < 0) {
-      showToast('Please enter a valid non-negative budget limit.', 'warning');
+    const numeric = parseFloat(budgetAmountInput);
+    if (!Number.isFinite(numeric) || numeric < 0) {
+      showToast('Enter a valid non-negative monthly budget amount.', 'warning');
       return;
     }
-
     try {
       setSaving(true);
-      await api.setBudget(currentMonth, targetCategory, numeric);
-      setIsModalOpen(false);
-      showToast(`Saved ${targetCategory} budget limit for ${currentMonth}.`, 'success');
-      void loadBudgets();
+      const updated = await api.setBudget(currentMonth, numeric, notesInput.trim() || undefined);
+      setOverview(updated);
+      showToast(`Saved overall monthly budget for ${currentMonth}.`, 'success');
+      if (onBudgetSaved) onBudgetSaved();
     } catch (err) {
-      showToast(friendlyErrorMessage(err, 'Failed to update budget limit.'), 'danger');
+      showToast(friendlyErrorMessage(err, 'Failed to save monthly budget.'), 'danger');
     } finally {
       setSaving(false);
     }
   };
 
-  const openEdit = (cat: string, currentLimit: number) => {
-    setTargetCategory(cat);
-    setLimitInput(String(currentLimit || 10000));
-    setIsModalOpen(true);
-  };
-
   if (loading && !overview) {
     return (
-      <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto">
-        <LoadingSkeleton className="h-32" />
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <LoadingSkeleton className="h-44" />
-          <LoadingSkeleton className="h-44" />
-          <LoadingSkeleton className="h-44" />
-        </div>
+      <div className="p-6 max-w-6xl mx-auto">
+        <LoadingSkeleton className="h-96" />
       </div>
     );
   }
 
-  const totalDays = overview?.total_days || (overview ? overview.days_elapsed + overview.days_remaining : 30);
-  const paceTone =
-    overview?.pace_status === 'Over Budget'
-      ? 'danger'
-      : overview?.pace_status === 'Pacing Fast'
-      ? 'warning'
-      : overview?.pace_status === 'No Budget Set'
-      ? 'neutral'
-      : 'success';
+  const totalBudget = overview?.budget_amount || 0;
+  const totalSpent = overview?.total_spent || 0;
+  const remaining = overview?.remaining_budget || 0;
+  const utilPct = overview?.utilization_pct || 0;
+  const isExceeded = Boolean(overview?.is_exceeded);
+  const isConfigured = Boolean(overview?.is_configured);
 
-  const overallBarTone =
-    (overview?.overall_utilization_pct || 0) > 100
+  const barTone = isExceeded
+    ? 'danger'
+    : utilPct >= 85
+    ? 'warning'
+    : 'teal';
+
+  const statusTone =
+    overview?.status === 'EXCEEDED'
       ? 'danger'
-      : (overview?.overall_utilization_pct || 0) >= 80
+      : overview?.status === 'WARNING'
       ? 'warning'
-      : 'action';
+      : overview?.status === 'ON_TRACK'
+      ? 'success'
+      : 'neutral';
 
   return (
-    <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto">
-      {/* 1. Summary Strip */}
-      <Card>
-        <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-6">
+    <div className="p-4 sm:p-6 lg:p-8 max-w-6xl mx-auto space-y-6">
+      {isExceeded && overview && (
+        <div className="p-4 rounded-2xl bg-danger-bg border border-danger-border flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-danger shrink-0 mt-0.5" />
           <div>
-            <div className="flex items-center gap-2.5">
-              <h3 className="text-lg font-bold text-ink">Monthly Budget Plan</h3>
-              <Badge tone="brand">{formatMonthLabel(overview?.month_key || currentMonth)}</Badge>
-              <Badge tone={paceTone}>{overview?.pace_status || 'No Budget Set'}</Badge>
-            </div>
-            <p className="text-xs text-slate mt-1">
-              Compare actual approved spending against your planned category limits.
+            <p className="text-sm font-bold text-danger">
+              Monthly Budget Exceeded for {formatMonthLabel(currentMonth)}
+            </p>
+            <p className="text-xs text-danger/90 mt-0.5">
+              You have spent {formatCurrency(totalSpent, currency)} against a{' '}
+              {formatCurrency(totalBudget, currency)} budget (over by{' '}
+              <strong>{formatCurrency(overview.exceeded_by, currency)}</strong> at{' '}
+              {utilPct.toFixed(1)}% utilization).
             </p>
           </div>
-
-          <div className="flex flex-wrap items-center gap-6">
-            <div>
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate block">
-                Total Budget
-              </span>
-              <span className="text-lg font-bold text-ink tabular-nums">
-                {formatCurrency(overview?.total_budget || 0, currency)}
-              </span>
-            </div>
-            <div className="border-l border-border pl-6">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate block">
-                Actual Spent
-              </span>
-              <span className="text-lg font-bold text-ink tabular-nums">
-                {formatCurrency(overview?.total_spent || 0, currency)}
-              </span>
-            </div>
-            <div className="border-l border-border pl-6">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate block">
-                Remaining
-              </span>
-              <span className="text-lg font-bold text-action tabular-nums">
-                {formatCurrency(overview?.remaining || 0, currency)}
-              </span>
-            </div>
-            <Button
-              variant="primary"
-              size="sm"
-              icon={<Plus className="w-4 h-4" />}
-              onClick={() => openEdit('Groceries', 10000)}
-            >
-              Set Category Limit
-            </Button>
-          </div>
         </div>
-      </Card>
-
-      {/* 2. Month Pacing Tracker */}
-      <Card className="space-y-4">
-        <CardHeader
-          title="Monthly Pacing"
-          subtitle={`Day ${overview?.days_elapsed || 0} of ${totalDays} (${
-            overview?.month_progress_pct || 0
-          }% of month elapsed • ${overview?.days_remaining || 0} days remaining)`}
-          action={
-            <span className="text-sm font-bold text-ink tabular-nums">
-              {(overview?.overall_utilization_pct || 0).toFixed(1)}% utilized
-            </span>
-          }
-        />
-        <ProgressBar
-          value={overview?.overall_utilization_pct || 0}
-          tone={overallBarTone}
-          heightClass="h-3"
-          ariaLabel="Overall budget utilization"
-        />
-      </Card>
-
-      {/* 3. Category Cards */}
-      {overview && overview.categories.length > 0 ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {overview.categories.map((cat) => {
-            const badgeTone =
-              cat.color === 'crimson'
-                ? 'danger'
-                : cat.color === 'amber'
-                ? 'warning'
-                : cat.color === 'neutral'
-                ? 'neutral'
-                : 'success';
-            const barTone =
-              cat.color === 'crimson'
-                ? 'danger'
-                : cat.color === 'amber'
-                ? 'warning'
-                : cat.color === 'neutral'
-                ? 'brand'
-                : 'action';
-
-            return (
-              <Card key={cat.category} className="flex flex-col justify-between space-y-4">
-                <div className="space-y-3">
-                  <div className="flex justify-between items-start gap-2">
-                    <div className="space-y-1">
-                      <h4 className="font-bold text-ink text-base">{cat.category}</h4>
-                      <Badge tone={badgeTone}>{cat.status}</Badge>
-                    </div>
-                    <div className="text-right">
-                      <div className="font-bold text-ink text-base tabular-nums">
-                        {formatCurrency(cat.spent, currency)}
-                      </div>
-                      <span className="text-[11px] text-slate tabular-nums">
-                        {cat.limit > 0 ? `of ${formatCurrency(cat.limit, currency)}` : 'No limit set'}
-                      </span>
-                    </div>
-                  </div>
-
-                  <ProgressBar
-                    value={cat.utilization_pct}
-                    tone={barTone}
-                    ariaLabel={`${cat.category} budget progress`}
-                  />
-
-                  <div className="flex justify-between text-xs text-slate font-medium tabular-nums">
-                    <span>{cat.exact_utilization.toFixed(1)}% used</span>
-                    <span>
-                      {cat.limit > 0
-                        ? `${formatCurrency(cat.remaining, currency)} left`
-                        : 'Set a limit to track'}
-                    </span>
-                  </div>
-                </div>
-
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  className="w-full"
-                  icon={<SlidersHorizontal className="w-3.5 h-3.5" />}
-                  onClick={() => openEdit(cat.category, cat.limit)}
-                >
-                  {cat.limit > 0 ? 'Adjust Limit' : 'Set Limit'}
-                </Button>
-              </Card>
-            );
-          })}
-        </div>
-      ) : (
-        <EmptyState
-          icon={<Wallet className="w-6 h-6" />}
-          title="No category budgets configured"
-          description="Set spending limits for categories like Groceries, Food, or Travel to track your monthly pace."
-          action={
-            <Button
-              variant="primary"
-              size="sm"
-              icon={<Plus className="w-4 h-4" />}
-              onClick={() => openEdit('Groceries', 10000)}
-            >
-              Add First Budget Limit
-            </Button>
-          }
-        />
       )}
 
-      {/* 4. Add / Edit Budget Modal */}
-      <Modal
-        isOpen={isModalOpen}
-        onClose={() => setIsModalOpen(false)}
-        title="Set Category Budget"
-        subtitle={`Monthly spending limit for ${formatMonthLabel(currentMonth)}`}
-        maxWidthClass="max-w-sm"
-      >
-        <form onSubmit={handleSaveBudget} className="space-y-4">
-          <Select
-            label="Category"
-            value={targetCategory}
-            onChange={(e) => setTargetCategory(e.target.value)}
-          >
-            {categories.map((c) => (
-              <option key={c} value={c}>
-                {c}
-              </option>
-            ))}
-          </Select>
+      {/* Overall Monthly Budget KPIs */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <StatCard
+          label="Monthly Budget"
+          value={isConfigured ? formatCurrency(totalBudget, currency) : 'Not Set'}
+          footer={<span className="text-xs text-slate">{formatMonthLabel(currentMonth)}</span>}
+          icon={<Target className="w-5 h-5" />}
+        />
+        <StatCard
+          label="Total Spent"
+          value={formatCurrency(totalSpent, currency)}
+          footer={<span className="text-xs text-slate">{overview?.transaction_count || 0} approved spend txns</span>}
+          iconTone="brand"
+          icon={<Wallet className="w-5 h-5" />}
+        />
+        <StatCard
+          label="Remaining Budget"
+          value={isConfigured ? formatCurrency(remaining, currency) : '—'}
+          footer={
+            <span className="text-xs text-slate">
+              {isExceeded ? 'Over budget' : isConfigured ? 'Available headroom' : 'Set a monthly budget'}
+            </span>
+          }
+          iconTone={isExceeded ? 'danger' : 'action'}
+          icon={<Target className="w-5 h-5" />}
+        />
+        <StatCard
+          label="Budget Utilization"
+          value={isConfigured ? `${utilPct.toFixed(1)}%` : '0%'}
+          footer={<span className="text-xs text-slate">{overview?.status || 'UNCONFIGURED'}</span>}
+          iconTone={isExceeded ? 'danger' : 'action'}
+          icon={<TrendingUp className="w-5 h-5" />}
+        />
+      </div>
 
-          <Input
-            label={`Monthly Limit (${currency})`}
-            type="number"
-            step="100"
-            min="0"
-            required
-            value={limitInput}
-            onChange={(e) => setLimitInput(e.target.value)}
-            leftAddon={<span className="font-bold text-sm">{currency}</span>}
-            className="font-bold tabular-nums"
+      {/* Budget Progress + Form */}
+      <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+        <Card className="lg:col-span-3 space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 className="text-base font-bold text-ink">
+                {formatMonthLabel(currentMonth)} Spending Progress
+              </h3>
+              <p className="text-xs text-slate mt-0.5">
+                Calculated from approved expense transactions (excludes transfers, refunds, pending &amp; ignored items)
+              </p>
+            </div>
+            <Badge tone={statusTone}>{overview?.status || 'UNCONFIGURED'}</Badge>
+          </div>
+
+          <ProgressBar
+            value={Math.min(100, utilPct)}
+            tone={barTone}
+            ariaLabel="Overall monthly budget utilization"
           />
 
-          <div className="flex justify-end gap-2 pt-3 border-t border-border">
-            <Button variant="outline" size="sm" onClick={() => setIsModalOpen(false)} disabled={saving}>
-              Cancel
-            </Button>
-            <Button type="submit" variant="primary" size="sm" loading={saving}>
-              Save Limit
-            </Button>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1 text-xs">
+            <div className="p-3 rounded-xl bg-surface-muted border border-border">
+              <span className="text-slate block">Budget</span>
+              <span className="font-bold text-ink tabular-nums">
+                {formatCurrency(totalBudget, currency)}
+              </span>
+            </div>
+            <div className="p-3 rounded-xl bg-surface-muted border border-border">
+              <span className="text-slate block">Spent</span>
+              <span className="font-bold text-ink tabular-nums">
+                {formatCurrency(totalSpent, currency)}
+              </span>
+            </div>
+            <div className="p-3 rounded-xl bg-surface-muted border border-border">
+              <span className="text-slate block">Remaining</span>
+              <span
+                className={`font-bold tabular-nums ${
+                  isExceeded ? 'text-danger' : 'text-accent'
+                }`}
+              >
+                {formatCurrency(remaining, currency)}
+              </span>
+            </div>
+            <div className="p-3 rounded-xl bg-surface-muted border border-border">
+              <span className="text-slate block">Utilization</span>
+              <span className="font-bold text-ink tabular-nums">{utilPct.toFixed(1)}%</span>
+            </div>
           </div>
-        </form>
-      </Modal>
+
+          {/* Where money went in this month (no per-category limits) */}
+          {overview && overview.category_breakdown.length > 0 && (
+            <div className="pt-2 space-y-2">
+              <p className="text-xs font-bold uppercase tracking-wider text-slate">
+                Actual Spending Breakdown by Category
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {overview.category_breakdown.map((cb) => (
+                  <div
+                    key={cb.category}
+                    className="flex items-center justify-between px-3 py-2 rounded-xl bg-surface-muted/70 border border-border-subtle text-xs"
+                  >
+                    <span className="font-semibold text-ink">{cb.category}</span>
+                    <span className="text-slate tabular-nums">
+                      <strong className="text-ink">{formatCurrency(cb.spent, currency)}</strong> (
+                      {cb.share_pct}%)
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </Card>
+
+        <Card className="lg:col-span-2">
+          <CardHeader
+            title={`Set Budget for ${formatMonthLabel(currentMonth)}`}
+            subtitle="Single overall monthly expense cap"
+            className="mb-4"
+          />
+          <form onSubmit={handleSaveBudget} className="space-y-4">
+            <Input
+              label={`Overall Monthly Budget (${currency})`}
+              type="number"
+              step="100"
+              min="0"
+              value={budgetAmountInput}
+              onChange={(e) => setBudgetAmountInput(e.target.value)}
+              placeholder="e.g. 50000"
+              required
+            />
+            <Input
+              label="Notes (Optional)"
+              value={notesInput}
+              onChange={(e) => setNotesInput(e.target.value)}
+              placeholder="e.g. Regular monthly target"
+              maxLength={300}
+            />
+            <Button
+              type="submit"
+              variant="primary"
+              className="w-full"
+              loading={saving}
+              icon={<Check className="w-4 h-4" />}
+            >
+              {isConfigured ? 'Update Monthly Budget' : 'Save Monthly Budget'}
+            </Button>
+          </form>
+        </Card>
+      </div>
+
+      {/* Historical Budget vs Actual Trend */}
+      {overview && overview.history.length > 0 && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <Card>
+            <CardHeader
+              title="Monthly Budget vs. Actual Spending"
+              subtitle="Historical trend over time"
+              className="mb-4"
+            />
+            <div className="h-64 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={overview.history} margin={{ top: 8, right: 12, left: -10, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E4E7EC" vertical={false} />
+                  <XAxis dataKey="month_key" tick={{ fontSize: 11, fill: '#667085' }} />
+                  <YAxis tick={{ fontSize: 11, fill: '#667085' }} />
+                  <Tooltip formatter={(val: any) => formatCurrency(Number(val), currency)} />
+                  <Legend wrapperStyle={{ fontSize: '12px' }} />
+                  <Bar dataKey="budget_amount" name="Monthly Budget" fill="#94A3B8" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="actual_spent" name="Actual Spent" fill="#176B5B" radius={[4, 4, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </Card>
+
+          <Card>
+            <CardHeader
+              title="Historical Monthly Comparison"
+              subtitle="Month-by-month budget utilization summary"
+              className="mb-4"
+            />
+            <div className="overflow-x-auto custom-scrollbar border border-border rounded-xl">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-surface-muted border-b border-border text-slate font-semibold">
+                  <tr>
+                    <th className="px-3 py-2.5">Month</th>
+                    <th className="px-3 py-2.5 text-right">Budget</th>
+                    <th className="px-3 py-2.5 text-right">Actual Spent</th>
+                    <th className="px-3 py-2.5 text-right">Remaining</th>
+                    <th className="px-3 py-2.5 text-right">Utilization</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border-subtle">
+                  {[...overview.history].reverse().map((row) => (
+                    <tr key={row.month_key} className="hover:bg-surface-muted/60">
+                      <td className="px-3 py-2.5 font-semibold text-ink">{row.month_key}</td>
+                      <td className="px-3 py-2.5 text-right tabular-nums text-slate">
+                        {row.is_configured ? formatCurrency(row.budget_amount, currency) : 'Not set'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right tabular-nums font-bold text-ink">
+                        {formatCurrency(row.actual_spent, currency)}
+                      </td>
+                      <td
+                        className={`px-3 py-2.5 text-right tabular-nums font-semibold ${
+                          row.is_exceeded ? 'text-danger' : 'text-accent'
+                        }`}
+                      >
+                        {row.is_configured ? formatCurrency(row.remaining_budget, currency) : '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-right tabular-nums">
+                        {row.is_configured ? (
+                          <Badge tone={row.is_exceeded ? 'danger' : row.utilization_pct >= 85 ? 'warning' : 'success'}>
+                            {row.utilization_pct.toFixed(1)}%
+                          </Badge>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        </div>
+      )}
     </div>
   );
 };

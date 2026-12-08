@@ -625,8 +625,18 @@ export const DatabaseScreen: React.FC = () => {
                   },
                   {
                     key: 'bill_items',
-                    label: 'Micro-Item Bills',
-                    sql: 'SELECT item_id, txn_id, item_name, micro_category, quantity, unit, line_price FROM bill_items LIMIT 25;',
+                    label: 'Receipt Items',
+                    sql: 'SELECT item_id, txn_id, normalized_name, category, quantity, unit, line_price FROM bill_items LIMIT 25;',
+                  },
+                  {
+                    key: 'categories',
+                    label: 'Categories',
+                    sql: 'SELECT category_id, category_name, is_system, is_active FROM categories ORDER BY is_system DESC, category_name ASC;',
+                  },
+                  {
+                    key: 'monthly_budgets',
+                    label: 'Monthly Budgets',
+                    sql: 'SELECT month_key, budget_amount, notes, updated_at FROM monthly_budgets ORDER BY month_key DESC;',
                   },
                   {
                     key: 'sync_logs',

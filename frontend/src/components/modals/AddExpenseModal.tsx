@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { api } from '../../lib/api';
-import { DEFAULT_TRANSACTION_CATEGORIES } from '../../lib/categories';
+import { DEFAULT_CATEGORIES } from '../../lib/categories';
 import { friendlyErrorMessage } from '../../lib/format';
 import { Modal, Button, Input, useToast } from '../ui';
 
@@ -15,7 +15,7 @@ interface AddExpenseModalProps {
 export const AddExpenseModal: React.FC<AddExpenseModalProps> = ({
   isOpen,
   currency,
-  categories = DEFAULT_TRANSACTION_CATEGORIES,
+  categories = DEFAULT_CATEGORIES,
   onClose,
   onCreated,
 }) => {
