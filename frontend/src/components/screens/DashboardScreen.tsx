@@ -44,6 +44,7 @@ interface DashboardScreenProps {
   onGoToBackup: () => void;
   onGoToBudgets: () => void;
   onGoToProducts: () => void;
+  onGoToCards?: () => void;
   onInspectReceipt: (txnId: string) => void;
   onOpenAddModal: () => void;
 }
@@ -57,6 +58,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
   onGoToBackup,
   onGoToBudgets,
   onGoToProducts,
+  onGoToCards,
   onInspectReceipt,
   onOpenAddModal,
 }) => {
@@ -405,6 +407,52 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
         </Card>
       )}
 
+      {/* 3c. Cards, UPI & Savings Snapshot */}
+      {summary.payment_overview && summary.payment_overview.top_accounts.length > 0 && (
+        <Card>
+          <CardHeader
+            title="Cards, UPI & Discount Savings"
+            subtitle={`Card ${summary.payment_overview.card_share_pct}% (${formatCurrency(summary.payment_overview.card_spent, currency)}) • UPI ${summary.payment_overview.upi_share_pct}% (${formatCurrency(summary.payment_overview.upi_spent, currency)}) • Saved ${formatCurrency(summary.payment_overview.total_saved, currency)}`}
+            action={
+              onGoToCards && (
+                <Button variant="secondary" size="sm" onClick={onGoToCards}>
+                  Explore Cards & UPI <ChevronRight className="w-3.5 h-3.5 inline" />
+                </Button>
+              )
+            }
+            className="mb-4"
+          />
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {summary.payment_overview.top_accounts.map((acc) => (
+              <div
+                key={acc.account_key}
+                className="p-3 rounded-xl border border-border bg-surface-muted/40 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-ink truncate">{acc.label}</span>
+                  <Badge tone={acc.payment_mode === 'Card' ? 'teal' : 'neutral'}>
+                    {acc.payment_mode}
+                  </Badge>
+                </div>
+                <div className="text-base font-bold text-ink tabular-nums">
+                  {formatCurrency(acc.total_spent, currency)}
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-slate tabular-nums">
+                  <span>{acc.txn_count} bills ({acc.share_pct}%)</span>
+                  {acc.total_saved > 0 ? (
+                    <span className="font-semibold text-success">
+                      Saved {formatCurrency(acc.total_saved, currency)}
+                    </span>
+                  ) : (
+                    <span>Avg {formatCurrency(acc.avg_txn, currency)}</span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
       {/* 4. Recent Approved Transactions */}
       <Card>
         <CardHeader
@@ -432,7 +480,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({
                   <div className="min-w-0">
                     <p className="font-semibold text-ink text-sm truncate">{txn.merchant}</p>
                     <p className="text-xs text-slate truncate">
-                      {formatDate(txn.date)} • {txn.category} • {txn.payment_mode}
+                      {formatDate(txn.date)} • {txn.category} • {txn.account_label || txn.payment_mode}
                     </p>
                   </div>
                 </div>

@@ -14,6 +14,7 @@ from backend.core.categories import validate_category_strict, resolve_ai_categor
 from backend.models.models import Transaction, ApprovalHistory, SyncLog
 from backend.repositories.transaction_repository import TransactionRepository
 from backend.repositories.bill_item_repository import BillItemRepository
+from backend.services.sms_parser import normalize_masked_account, resolve_payment_account
 
 
 class ApprovalService:
@@ -28,6 +29,9 @@ class ApprovalService:
         result = []
         for t in items:
             line_items = self.item_repo.get_by_txn_id(t.txn_id)
+            acc_key, acc_label, norm_mode = resolve_payment_account(
+                t.payment_mode, t.bank_name, t.masked_account
+            )
             result.append({
                 "txn_id": t.txn_id,
                 "date": t.transaction_date or (str(t.sms_timestamp)[:10] if t.sms_timestamp else None),
@@ -36,7 +40,11 @@ class ApprovalService:
                 "bill_amount": float(t.bill_amount or 0.0) if t.bill_amount is not None else None,
                 "merchant": t.merchant or "Unknown Merchant",
                 "category": t.category or "Misc",
-                "payment_mode": t.payment_mode or "UPI",
+                "payment_mode": norm_mode,
+                "bank_name": t.bank_name,
+                "masked_account": normalize_masked_account(t.masked_account),
+                "account_key": acc_key,
+                "account_label": acc_label,
                 "raw_sms": t.raw_sms,
                 "user_note": t.user_note,
                 "description": t.description,

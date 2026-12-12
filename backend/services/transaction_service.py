@@ -14,6 +14,7 @@ from backend.core.categories import validate_category_strict, resolve_category_r
 from backend.models.models import Transaction
 from backend.repositories.transaction_repository import TransactionRepository
 from backend.repositories.bill_item_repository import BillItemRepository
+from backend.services.sms_parser import normalize_masked_account, resolve_payment_account
 
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
@@ -45,7 +46,9 @@ class TransactionService:
         month_key: Optional[str] = None,
         search: Optional[str] = None,
         start_date: Optional[str] = None,
-        end_date: Optional[str] = None
+        end_date: Optional[str] = None,
+        payment_mode: Optional[str] = None,
+        account_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         effective_status = status or "APPROVED"
         offset = (page - 1) * page_size
@@ -59,6 +62,8 @@ class TransactionService:
             search=search,
             start_date=start_date,
             end_date=end_date,
+            payment_mode=payment_mode,
+            account_key=account_key,
             is_spend_only=True
         )
         total_amount = self.txn_repo.sum_filtered_amounts(
@@ -69,19 +74,30 @@ class TransactionService:
             search=search,
             start_date=start_date,
             end_date=end_date,
+            payment_mode=payment_mode,
+            account_key=account_key,
             is_spend_only=True,
             approved_only=(effective_status.upper() == "ALL"),
         )
 
         result_items = []
         for t in items:
+            acc_key, acc_label, norm_mode = resolve_payment_account(
+                t.payment_mode, t.bank_name, t.masked_account
+            )
             result_items.append({
                 "txn_id": t.txn_id,
                 "date": t.transaction_date or (str(t.sms_timestamp)[:10] if t.sms_timestamp else None),
                 "amount": float(t.final_amount if t.final_amount is not None else (t.sms_amount or 0.0)),
                 "merchant": t.merchant or "Unknown",
                 "category": t.category or "Misc",
-                "payment_mode": t.payment_mode or "UPI",
+                "payment_mode": norm_mode,
+                "bank_name": t.bank_name,
+                "masked_account": normalize_masked_account(t.masked_account),
+                "account_key": acc_key,
+                "account_label": acc_label,
+                "receipt_fees_total": t.receipt_fees_total,
+                "receipt_discount_total": t.receipt_discount_total,
                 "description": t.description or t.user_note or "",
                 "bill_link": t.bill_link or "",
                 "status": t.status,
@@ -109,6 +125,8 @@ class TransactionService:
         search: Optional[str] = None,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        payment_mode: Optional[str] = None,
+        account_key: Optional[str] = None,
     ) -> str:
         """Generates properly escaped, formula-injection-safe CSV for all matching transactions."""
         rows = self.txn_repo.list_all_for_export(
@@ -119,6 +137,8 @@ class TransactionService:
             search=search,
             start_date=start_date,
             end_date=end_date,
+            payment_mode=payment_mode,
+            account_key=account_key,
             is_spend_only=True,
         )
         buf = io.StringIO()
@@ -132,20 +152,29 @@ class TransactionService:
             "Payment Mode",
             "Status",
             "Description",
+            "Card / Account",
+            "Fees & Taxes",
+            "Discount Saved",
         ])
         for t in rows:
             amt = float(t.final_amount if t.final_amount is not None else (t.sms_amount or 0.0))
             date_val = t.transaction_date or (str(t.sms_timestamp)[:10] if t.sms_timestamp else "")
             desc_val = t.description or t.user_note or ""
+            _, acc_label, norm_mode = resolve_payment_account(t.payment_mode, t.bank_name, t.masked_account)
+            fees_val = float(t.receipt_fees_total or 0.0)
+            disc_val = float(t.receipt_discount_total or 0.0)
             writer.writerow([
                 sanitize_csv_cell(t.txn_id),
                 sanitize_csv_cell(date_val),
                 f"{amt:.2f}",
                 sanitize_csv_cell(t.merchant or "Unknown"),
                 sanitize_csv_cell(t.category or "Misc"),
-                sanitize_csv_cell(t.payment_mode or "UPI"),
+                sanitize_csv_cell(norm_mode),
                 sanitize_csv_cell(t.status),
                 sanitize_csv_cell(desc_val),
+                sanitize_csv_cell(acc_label),
+                f"{fees_val:.2f}",
+                f"{disc_val:.2f}",
             ])
         return buf.getvalue()
 
@@ -154,6 +183,9 @@ class TransactionService:
         if not txn:
             return None
         items = self.item_repo.get_by_txn_id(txn_id)
+        acc_key, acc_label, norm_mode = resolve_payment_account(
+            txn.payment_mode, txn.bank_name, txn.masked_account
+        )
         return {
             "txn_id": txn.txn_id,
             "date": txn.transaction_date,
@@ -163,7 +195,11 @@ class TransactionService:
             "bill_amount": float(txn.bill_amount or 0.0) if txn.bill_amount else None,
             "merchant": txn.merchant,
             "category": txn.category,
-            "payment_mode": txn.payment_mode,
+            "payment_mode": norm_mode,
+            "bank_name": txn.bank_name,
+            "masked_account": normalize_masked_account(txn.masked_account),
+            "account_key": acc_key,
+            "account_label": acc_label,
             "description": txn.description,
             "user_note": txn.user_note,
             "bill_link": txn.bill_link,
@@ -226,6 +262,8 @@ class TransactionService:
             transaction_date=date_str,
             raw_sms=data.get("note", "Manual entry"),
             payment_mode=data.get("payment_mode", "UPI"),
+            bank_name=(data.get("bank_name") or "").strip() or None,
+            masked_account=normalize_masked_account(data.get("masked_account")),
             sms_amount=amount,
             final_amount=amount,
             merchant=data.get("merchant", "Custom Spend"),
@@ -265,6 +303,10 @@ class TransactionService:
             txn.final_amount = float(data["amount"])
         if "payment_mode" in data and data["payment_mode"]:
             txn.payment_mode = data["payment_mode"]
+        if "bank_name" in data:
+            txn.bank_name = (data["bank_name"] or "").strip() or None
+        if "masked_account" in data:
+            txn.masked_account = normalize_masked_account(data["masked_account"])
         if "description" in data:
             txn.description = data["description"]
         if "date" in data and data["date"]:

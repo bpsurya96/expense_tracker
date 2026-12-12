@@ -30,6 +30,8 @@ export const EditExpenseModal: React.FC<EditExpenseModalProps> = ({
   const [merchant, setMerchant] = useState<string>(() => transaction?.merchant || '');
   const [category, setCategory] = useState<string>(() => transaction?.category || 'Misc');
   const [paymentMode, setPaymentMode] = useState<string>(() => transaction?.payment_mode || 'UPI');
+  const [bankName, setBankName] = useState<string>(() => transaction?.bank_name || '');
+  const [maskedAccount, setMaskedAccount] = useState<string>(() => transaction?.masked_account || '');
   const [date, setDate] = useState<string>(() => transaction?.date || '');
   const [description, setDescription] = useState<string>(() => transaction?.description || '');
   const [loading, setLoading] = useState<boolean>(false);
@@ -60,6 +62,8 @@ export const EditExpenseModal: React.FC<EditExpenseModalProps> = ({
         merchant: merchant.trim(),
         ...(categoryChanged || !isLegacyCategory ? { category } : {}),
         payment_mode: paymentMode,
+        bank_name: bankName.trim() || '',
+        masked_account: maskedAccount.trim() || '',
         date: date || undefined,
         description: description.trim() || undefined,
       });
@@ -137,6 +141,23 @@ export const EditExpenseModal: React.FC<EditExpenseModalProps> = ({
               </option>
             ))}
           </Select>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3">
+          <Input
+            label="Bank / Issuer"
+            type="text"
+            value={bankName}
+            onChange={(e) => setBankName(e.target.value)}
+            placeholder="e.g. HDFC Bank"
+          />
+          <Input
+            label="Card / Account Last 4"
+            type="text"
+            value={maskedAccount}
+            onChange={(e) => setMaskedAccount(e.target.value)}
+            placeholder="e.g. XX4725"
+          />
         </div>
 
         <Input

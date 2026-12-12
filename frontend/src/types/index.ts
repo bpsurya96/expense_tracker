@@ -5,6 +5,12 @@ export interface TransactionItem {
   merchant: string;
   category: string;
   payment_mode: string;
+  bank_name?: string | null;
+  masked_account?: string | null;
+  account_key?: string;
+  account_label?: string;
+  receipt_fees_total?: number | null;
+  receipt_discount_total?: number | null;
   description: string;
   bill_link: string;
   status: string;
@@ -80,6 +86,10 @@ export interface InboxItem {
   merchant: string;
   category: string;
   payment_mode: string;
+  bank_name?: string | null;
+  masked_account?: string | null;
+  account_key?: string;
+  account_label?: string;
   raw_sms: string | null;
   user_note: string | null;
   description: string | null;
@@ -174,6 +184,19 @@ export interface DashboardProductOverview {
   }[];
 }
 
+export interface DashboardPaymentOverview {
+  card_spent: number;
+  upi_spent: number;
+  other_spent: number;
+  card_share_pct: number;
+  upi_share_pct: number;
+  total_saved: number;
+  savings_rate_pct: number;
+  gst_total: number;
+  fees_total: number;
+  top_accounts: PaymentAccountBreakdown[];
+}
+
 export interface DashboardSummary {
   month_key: string;
   total_spent: number;
@@ -193,6 +216,7 @@ export interface DashboardSummary {
   available_months: string[];
   data_health?: BackupStatus | null;
   product_overview?: DashboardProductOverview | null;
+  payment_overview?: DashboardPaymentOverview | null;
 }
 
 export interface BudgetHistoryPoint {
@@ -672,4 +696,125 @@ export interface SqlQueryResult {
   count?: number;
   rows_affected?: number;
   elapsed_ms: number;
+}
+
+export interface PaymentAccountBreakdown {
+  account_key: string;
+  label: string;
+  payment_mode: string;
+  bank_name?: string | null;
+  masked_account?: string | null;
+  txn_count: number;
+  total_spent: number;
+  share_pct: number;
+  avg_txn: number;
+  bill_discounts: number;
+  item_discounts: number;
+  total_saved: number;
+  savings_rate_pct: number;
+  gst_total: number;
+  fees_total: number;
+  top_categories: { category: string; spent: number }[];
+  top_merchants: { merchant: string; spent: number }[];
+}
+
+export interface PaymentModeBreakdown {
+  mode: string;
+  txn_count: number;
+  total_spent: number;
+  share_pct: number;
+  avg_txn: number;
+  bill_discounts: number;
+  item_discounts: number;
+  total_saved: number;
+  savings_rate_pct: number;
+  gst_total: number;
+  fees_total: number;
+}
+
+export interface PaymentAnalyticsBill {
+  txn_id: string;
+  date: string | null;
+  merchant: string;
+  category: string;
+  payment_mode: string;
+  bank_name?: string | null;
+  masked_account?: string | null;
+  account_key: string;
+  account_label: string;
+  amount: number;
+  bill_amount?: number | null;
+  gst_total: number;
+  fees_total: number;
+  bill_discounts: number;
+  item_discounts: number;
+  total_saved: number;
+  has_receipt: boolean;
+  has_adjustments: boolean;
+  status: string;
+}
+
+export interface PaymentAnalyticsResponse {
+  summary: {
+    total_spent: number;
+    txn_count: number;
+    avg_txn: number;
+    bill_discounts: number;
+    item_discounts: number;
+    total_saved: number;
+    savings_rate_pct: number;
+    gst_total: number;
+    fees_total: number;
+    taxes_and_fees_total: number;
+    card_spent: number;
+    upi_spent: number;
+    other_spent: number;
+    card_share_pct: number;
+    upi_share_pct: number;
+    top_account: PaymentAccountBreakdown | null;
+    top_saving_account: PaymentAccountBreakdown | null;
+  };
+  mode_breakdown: PaymentModeBreakdown[];
+  account_breakdown: PaymentAccountBreakdown[];
+  monthly_series: {
+    month_key: string;
+    Card: number;
+    UPI: number;
+    Other: number;
+    total_spent: number;
+    total_saved: number;
+    gst_total: number;
+    fees_total: number;
+    txn_count: number;
+  }[];
+  daily_series: {
+    date: string;
+    Card: number;
+    UPI: number;
+    Other: number;
+    total_spent: number;
+    total_saved: number;
+  }[];
+  category_breakdown: {
+    category: string;
+    spent: number;
+    percentage: number;
+    count: number;
+    total_saved: number;
+  }[];
+  bills: PaymentAnalyticsBill[];
+  filter_options: {
+    months: string[];
+    payment_modes: string[];
+    accounts: {
+      account_key: string;
+      label: string;
+      payment_mode: string;
+      bank_name?: string | null;
+      masked_account?: string | null;
+      total_spent: number;
+      txn_count: number;
+    }[];
+    categories: string[];
+  };
 }

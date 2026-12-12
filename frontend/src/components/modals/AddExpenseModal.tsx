@@ -24,6 +24,8 @@ export const AddExpenseModal: React.FC<AddExpenseModalProps> = ({
   const [merchant, setMerchant] = useState<string>('');
   const [category, setCategory] = useState<string>('Groceries');
   const [paymentMode, setPaymentMode] = useState<string>('UPI');
+  const [bankName, setBankName] = useState<string>('');
+  const [maskedAccount, setMaskedAccount] = useState<string>('');
   const [date, setDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
   const [description, setDescription] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
@@ -34,6 +36,8 @@ export const AddExpenseModal: React.FC<AddExpenseModalProps> = ({
     setMerchant('');
     setCategory('Groceries');
     setPaymentMode('UPI');
+    setBankName('');
+    setMaskedAccount('');
     setDate(new Date().toISOString().split('T')[0]);
     setDescription('');
     setError(null);
@@ -59,6 +63,8 @@ export const AddExpenseModal: React.FC<AddExpenseModalProps> = ({
         merchant: merchant.trim(),
         category,
         payment_mode: paymentMode,
+        bank_name: bankName.trim() || undefined,
+        masked_account: maskedAccount.trim() || undefined,
         date,
         description: description.trim() || undefined,
       });
@@ -156,6 +162,23 @@ export const AddExpenseModal: React.FC<AddExpenseModalProps> = ({
               </button>
             ))}
           </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <Input
+            label="Bank / Issuer (Optional)"
+            type="text"
+            value={bankName}
+            onChange={(e) => setBankName(e.target.value)}
+            placeholder="e.g. HDFC Bank, Axis Bank, ICICI Bank"
+          />
+          <Input
+            label="Card / Account Last 4 (Optional)"
+            type="text"
+            value={maskedAccount}
+            onChange={(e) => setMaskedAccount(e.target.value)}
+            placeholder="e.g. 4725 or XX7785"
+          />
         </div>
 
         <Input

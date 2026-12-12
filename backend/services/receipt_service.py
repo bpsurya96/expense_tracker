@@ -28,7 +28,9 @@ from backend.services.product_normalizer import clean_alias_key, normalize_produ
 from backend.services.receipt_intelligence import (
     prepare_receipt_media,
     reconcile_receipt_financials,
+    build_generic_bill_adjustments,
 )
+from backend.services.sms_parser import normalize_masked_account, _detect_bank
 from analytics.merchant_normalizer import matches_merchant, clean_merchant_name
 
 
@@ -572,6 +574,14 @@ class ReceiptService:
             txn.receipt_image_path = primary_file_path
             if payload.get("payment_method"):
                 txn.payment_mode = payload["payment_method"]
+            if payload.get("linked_account_or_card"):
+                raw_acc = str(payload["linked_account_or_card"]).strip()
+                norm_acc = normalize_masked_account(raw_acc)
+                det_bank = _detect_bank(raw_acc)
+                if det_bank and not txn.bank_name:
+                    txn.bank_name = det_bank
+                if norm_acc and not txn.masked_account:
+                    txn.masked_account = norm_acc
             if approve_now and txn.status != "APPROVED":
                 txn.status = "APPROVED"
                 txn.approved_at = txn.approved_at or now_iso
@@ -591,6 +601,8 @@ class ReceiptService:
                 transaction_date=dt_str,
                 raw_sms=f"Receipt upload: {merchant_clean}" + (f" (#{payload.get('receipt_number')})" if payload.get("receipt_number") else ""),
                 payment_mode=payload.get("payment_method") or "UPI",
+                bank_name=_detect_bank(str(payload.get("linked_account_or_card") or "")),
+                masked_account=normalize_masked_account(payload.get("linked_account_or_card")),
                 sms_amount=final_payable,
                 final_amount=final_payable,
                 merchant=merchant_clean,
@@ -614,14 +626,21 @@ class ReceiptService:
             self.db.add(txn)
             self.db.flush()
 
+        # Append generic TAX / FEE / DISCOUNT adjustment rows when not already passed
+        extra_adj_items = build_generic_bill_adjustments(
+            {**reconcile_input, "category": txn.category},
+            reconcile=reconcile,
+        )
+        items_to_save = list(validated_items) + extra_adj_items
+
         # Persist line items + learn user corrections in aliases
         saved_items = self.product_svc.save_transaction_items(
             txn_id=txn_id,
-            raw_items=validated_items,
+            raw_items=items_to_save,
             printed_bill_total=float(grand_total) if grand_total is not None else final_payable,
-            fees_total=reconcile["charges_total"],
-            tax_total=0.0 if reconcile["tax_inclusive"] else reconcile["taxes_total"],
-            discount_total=reconcile["receipt_discounts_total"],
+            fees_total=None if extra_adj_items else reconcile["charges_total"],
+            tax_total=None if extra_adj_items else (0.0 if reconcile["tax_inclusive"] else reconcile["taxes_total"]),
+            discount_total=None if extra_adj_items else reconcile["receipt_discounts_total"],
             round_off=reconcile.get("round_off"),
             receipt_id=receipt_id,
             replace_existing=True,

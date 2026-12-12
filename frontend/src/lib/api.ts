@@ -27,6 +27,7 @@ import {
   ProductAnalyticsResponse,
   ProductHistoryResponse,
   ReceiptMatchCandidate,
+  PaymentAnalyticsResponse,
 } from '../types';
 
 const API_BASE = '/api/v1';
@@ -72,6 +73,8 @@ export const api = {
     search?: string;
     start_date?: string;
     end_date?: string;
+    payment_mode?: string;
+    account?: string;
   }) => {
     const sp = new URLSearchParams();
     if (params?.page) sp.set('page', String(params.page));
@@ -83,6 +86,8 @@ export const api = {
     if (params?.search) sp.set('search', params.search);
     if (params?.start_date) sp.set('start_date', params.start_date);
     if (params?.end_date) sp.set('end_date', params.end_date);
+    if (params?.payment_mode) sp.set('payment_mode', params.payment_mode);
+    if (params?.account) sp.set('account', params.account);
     return fetchJson<TransactionListResponse>(`${API_BASE}/transactions?${sp.toString()}`);
   },
 
@@ -92,6 +97,8 @@ export const api = {
     merchant?: string;
     month?: string;
     search?: string;
+    payment_mode?: string;
+    account?: string;
   }): Promise<string> => {
     const sp = new URLSearchParams();
     if (params?.status) sp.set('status', params.status);
@@ -99,6 +106,8 @@ export const api = {
     if (params?.merchant) sp.set('merchant', params.merchant);
     if (params?.month) sp.set('month', params.month);
     if (params?.search) sp.set('search', params.search);
+    if (params?.payment_mode) sp.set('payment_mode', params.payment_mode);
+    if (params?.account) sp.set('account', params.account);
     const res = await fetch(`${API_BASE}/transactions/export?${sp.toString()}`);
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}: ${res.statusText}`);
@@ -114,6 +123,8 @@ export const api = {
     merchant: string;
     category: string;
     payment_mode?: string;
+    bank_name?: string;
+    masked_account?: string;
     date?: string;
     description?: string;
   }) =>
@@ -599,4 +610,25 @@ export const api = {
       `${API_BASE}/receipts/items/${encodeURIComponent(itemId)}`,
       { method: 'DELETE' }
     ),
+
+  // Payment Mode / Card & UPI Analytics
+  getPaymentAnalytics: (params?: {
+    month?: string;
+    start_date?: string;
+    end_date?: string;
+    payment_mode?: string;
+    account?: string;
+    category?: string;
+    status?: string;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params?.month) sp.set('month', params.month);
+    if (params?.start_date) sp.set('start_date', params.start_date);
+    if (params?.end_date) sp.set('end_date', params.end_date);
+    if (params?.payment_mode) sp.set('payment_mode', params.payment_mode);
+    if (params?.account) sp.set('account', params.account);
+    if (params?.category) sp.set('category', params.category);
+    if (params?.status) sp.set('status', params.status);
+    return fetchJson<PaymentAnalyticsResponse>(`${API_BASE}/payment-analytics?${sp.toString()}`);
+  },
 };

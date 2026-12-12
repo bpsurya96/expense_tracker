@@ -55,6 +55,9 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
   const [appliedSearch, setAppliedSearch] = useState<string>('');
   const [selectedCategory, setSelectedCategory] = useState<string>('All Categories');
   const [selectedStatus, setSelectedStatus] = useState<string>('APPROVED');
+  const [selectedMode, setSelectedMode] = useState<string>('All Modes');
+  const [selectedAccount, setSelectedAccount] = useState<string>('All Accounts');
+  const [accountOptions, setAccountOptions] = useState<{ account_key: string; label: string; payment_mode: string }[]>([]);
   const [scopeMonth, setScopeMonth] = useState<boolean>(false);
   const [startDate, setStartDate] = useState<string>('');
   const [endDate, setEndDate] = useState<string>('');
@@ -78,6 +81,8 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
         search: appliedSearch.trim() || undefined,
         start_date: startDate || undefined,
         end_date: endDate || undefined,
+        payment_mode: selectedMode !== 'All Modes' ? selectedMode : undefined,
+        account: selectedAccount !== 'All Accounts' ? selectedAccount : undefined,
       });
       setTransactions(res.items);
       setTotal(res.total);
@@ -97,12 +102,21 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
     appliedSearch,
     startDate,
     endDate,
+    selectedMode,
+    selectedAccount,
     showToast,
   ]);
 
   useEffect(() => {
     void loadData();
   }, [loadData, refreshTrigger]);
+
+  useEffect(() => {
+    void api
+      .getPaymentAnalytics({ status: selectedStatus === 'PENDING' ? 'PENDING' : 'APPROVED' })
+      .then((res) => setAccountOptions(res?.filter_options?.accounts || []))
+      .catch(() => {});
+  }, [refreshTrigger, selectedStatus]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -115,6 +129,8 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
     setAppliedSearch('');
     setSelectedCategory('All Categories');
     setSelectedStatus('APPROVED');
+    setSelectedMode('All Modes');
+    setSelectedAccount('All Accounts');
     setScopeMonth(false);
     setStartDate('');
     setEndDate('');
@@ -148,6 +164,8 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
     Boolean(appliedSearch) ||
     selectedCategory !== 'All Categories' ||
     selectedStatus !== 'APPROVED' ||
+    selectedMode !== 'All Modes' ||
+    selectedAccount !== 'All Accounts' ||
     scopeMonth ||
     Boolean(startDate) ||
     Boolean(endDate);
@@ -242,7 +260,7 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
           </div>
         </form>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
           <select
             aria-label="Filter by status"
             value={selectedStatus}
@@ -274,6 +292,44 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
             ))}
           </select>
 
+          <select
+            aria-label="Filter by payment mode"
+            value={selectedMode}
+            onChange={(e) => {
+              setSelectedMode(e.target.value);
+              setSelectedAccount('All Accounts');
+              setPage(1);
+            }}
+            className="rounded-xl border border-border bg-surface-muted px-3 py-2 text-xs font-semibold text-ink"
+          >
+            <option value="All Modes">All Modes (Card / UPI)</option>
+            <option value="Card">Card</option>
+            <option value="UPI">UPI</option>
+            <option value="NetBanking">NetBanking</option>
+            <option value="Cash">Cash</option>
+          </select>
+
+          <select
+            aria-label="Filter by card or account"
+            value={selectedAccount}
+            onChange={(e) => {
+              setSelectedAccount(e.target.value);
+              setPage(1);
+            }}
+            className="rounded-xl border border-border bg-surface-muted px-3 py-2 text-xs font-semibold text-ink"
+          >
+            <option value="All Accounts">All Cards & Accounts</option>
+            {accountOptions
+              .filter((a) => selectedMode === 'All Modes' || a.payment_mode === selectedMode)
+              .map((a) => (
+                <option key={a.account_key} value={a.account_key}>
+                  {a.label}
+                </option>
+              ))}
+          </select>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           <select
             aria-label="Month scope"
             value={scopeMonth ? 'month' : 'all'}
@@ -354,7 +410,19 @@ export const ExpensesScreen: React.FC<ExpensesScreenProps> = ({
                           <div className="flex flex-wrap items-center gap-2">
                             <h4 className="font-bold text-ink text-sm truncate">{txn.merchant}</h4>
                             <Badge tone="brand">{txn.category}</Badge>
-                            <Badge tone="neutral">{txn.payment_mode}</Badge>
+                            <Badge tone={txn.payment_mode === 'Card' ? 'teal' : 'neutral'}>
+                              {txn.account_label || txn.payment_mode}
+                            </Badge>
+                            {Number(txn.receipt_discount_total || 0) > 0 && (
+                              <Badge tone="success">
+                                Saved {formatCurrency(Number(txn.receipt_discount_total), currency)}
+                              </Badge>
+                            )}
+                            {Number(txn.receipt_fees_total || 0) > 0 && (
+                              <Badge tone="neutral">
+                                Tax/Fees {formatCurrency(Number(txn.receipt_fees_total), currency)}
+                              </Badge>
+                            )}
                             {selectedStatus !== 'APPROVED' && getStatusBadge(txn.status)}
                           </div>
                           {txn.description && (

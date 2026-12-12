@@ -38,6 +38,10 @@ const TAB_META: Record<string, { title: string; subtitle: string }> = {
     title: 'Products & Item Analytics',
     subtitle: 'Track individual products, item categories, price trends, and merchant comparisons',
   },
+  cards: {
+    title: 'Cards, UPI & Savings',
+    subtitle: 'Track spending, GST, fees, and discount savings across each credit/debit card and UPI account',
+  },
   reports: {
     title: 'Reports & Exports',
     subtitle: 'Category summaries, monthly comparisons, and CSV downloads',

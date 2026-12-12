@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from backend.models.models import Transaction, BillItem
 from backend.repositories.base_repository import BaseRepository
+from backend.services.sms_parser import normalize_masked_account, normalize_payment_mode
 
 PENDING_STATUSES = ("WAITING_INPUT", "READY_FOR_AI", "PROCESSING", "PENDING_APPROVAL")
 
@@ -31,6 +32,8 @@ class TransactionRepository(BaseRepository[Transaction]):
         search: Optional[str] = None,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        payment_mode: Optional[str] = None,
+        account_key: Optional[str] = None,
         is_spend_only: bool = True,
     ):
         effective_status = (status or "APPROVED").strip().upper()
@@ -65,6 +68,37 @@ class TransactionRepository(BaseRepository[Transaction]):
                 func.coalesce(Transaction.transaction_date, func.substr(Transaction.sms_timestamp, 1, 10)) <= end_date
             )
 
+        if payment_mode and payment_mode not in ("All", "All Modes", "All Payment Modes"):
+            norm_pm = normalize_payment_mode(payment_mode)
+            query = query.filter(func.lower(func.coalesce(Transaction.payment_mode, "UPI")) == norm_pm.lower())
+
+        if account_key and account_key not in ("All", "All Accounts", "All Cards & Accounts"):
+            parts = str(account_key).split("|", 2)
+            if len(parts) == 3:
+                k_mode, k_bank, k_mask = parts
+                if k_mode:
+                    query = query.filter(
+                        func.lower(func.coalesce(Transaction.payment_mode, "UPI")) == k_mode.strip().lower()
+                    )
+                if k_bank.strip():
+                    query = query.filter(
+                        func.lower(func.coalesce(Transaction.bank_name, "")) == k_bank.strip().lower()
+                    )
+                else:
+                    query = query.filter(or_(Transaction.bank_name.is_(None), Transaction.bank_name == ""))
+                if k_mask.strip() and k_mask.strip() != "Unlinked":
+                    norm_m = normalize_masked_account(k_mask.strip())
+                    digits = norm_m[2:] if norm_m and norm_m.startswith("XX") else k_mask.strip()
+                    query = query.filter(
+                        or_(
+                            Transaction.masked_account == norm_m,
+                            Transaction.masked_account == k_mask.strip(),
+                            Transaction.masked_account.ilike(f"%{digits}"),
+                        )
+                    )
+                else:
+                    query = query.filter(or_(Transaction.masked_account.is_(None), Transaction.masked_account == ""))
+
         if search and search.strip():
             term = f"%{search.strip()}%"
             line_item_match = exists().where(
@@ -97,6 +131,8 @@ class TransactionRepository(BaseRepository[Transaction]):
         search: Optional[str] = None,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        payment_mode: Optional[str] = None,
+        account_key: Optional[str] = None,
         is_spend_only: bool = True
     ) -> Tuple[List[Transaction], int]:
         """Returns (transactions_list, total_count) matching query filters."""
@@ -109,6 +145,8 @@ class TransactionRepository(BaseRepository[Transaction]):
             search=search,
             start_date=start_date,
             end_date=end_date,
+            payment_mode=payment_mode,
+            account_key=account_key,
             is_spend_only=is_spend_only,
         )
 
@@ -132,6 +170,8 @@ class TransactionRepository(BaseRepository[Transaction]):
         search: Optional[str] = None,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        payment_mode: Optional[str] = None,
+        account_key: Optional[str] = None,
         is_spend_only: bool = True,
         approved_only: bool = False,
     ) -> float:
@@ -149,6 +189,8 @@ class TransactionRepository(BaseRepository[Transaction]):
             search=search,
             start_date=start_date,
             end_date=end_date,
+            payment_mode=payment_mode,
+            account_key=account_key,
             is_spend_only=is_spend_only,
         )
         if approved_only:
@@ -164,6 +206,8 @@ class TransactionRepository(BaseRepository[Transaction]):
         search: Optional[str] = None,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
+        payment_mode: Optional[str] = None,
+        account_key: Optional[str] = None,
         is_spend_only: bool = True,
     ) -> List[Transaction]:
         query = self._apply_filters(
@@ -175,6 +219,8 @@ class TransactionRepository(BaseRepository[Transaction]):
             search=search,
             start_date=start_date,
             end_date=end_date,
+            payment_mode=payment_mode,
+            account_key=account_key,
             is_spend_only=is_spend_only,
         )
         rows = query.order_by(
@@ -234,6 +280,10 @@ class TransactionRepository(BaseRepository[Transaction]):
                 source=data.get("source") or "android_sms",
                 spreadsheet_id=data.get("spreadsheet_id"),
                 month_key=data.get("month_key") or (str(data.get("transaction_date", ""))[:7] or None),
+                bank_name=data.get("bank_name"),
+                masked_account=normalize_masked_account(data.get("masked_account")),
+                sms_txn_type=data.get("sms_txn_type"),
+                sms_txn_time=data.get("sms_txn_time"),
                 created_at=data.get("created_at") or now_iso,
                 updated_at=data.get("updated_at") or now_iso
             )

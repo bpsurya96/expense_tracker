@@ -711,7 +711,7 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
                         </Badge>
                       )}
                       <span className="text-xs text-slate">
-                        {formatDate(item.date)} • {item.payment_mode}
+                        {formatDate(item.date)} • {item.account_label || item.payment_mode}
                       </span>
                     </div>
                     <h4 className="text-base font-bold text-ink">{draft.merchant || item.merchant}</h4>

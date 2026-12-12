@@ -28,6 +28,8 @@ class TransactionCreate(BaseModel):
     merchant: str = Field(min_length=1, description="Merchant or payee name")
     category: str = Field(default="Misc", description="Expense category")
     payment_mode: str = Field(default="UPI", description="Payment mode")
+    bank_name: Optional[str] = None
+    masked_account: Optional[str] = None
     description: Optional[str] = None
     note: Optional[str] = None
     bill_link: Optional[str] = None
@@ -51,6 +53,8 @@ class TransactionUpdate(BaseModel):
     category: Optional[str] = None
     amount: Optional[float] = Field(default=None, gt=0)
     payment_mode: Optional[str] = None
+    bank_name: Optional[str] = None
+    masked_account: Optional[str] = None
     description: Optional[str] = None
     date: Optional[str] = None
     bill_link: Optional[str] = None

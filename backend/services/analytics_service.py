@@ -12,6 +12,8 @@ from backend.models.models import Transaction, MonthlyBudget
 from backend.services.budget_service import BudgetService
 from backend.services.backup_service import BackupDomainService
 from backend.services.product_analytics_service import ProductAnalyticsService
+from backend.services.payment_analytics_service import PaymentAnalyticsService
+from backend.services.sms_parser import resolve_payment_account
 
 
 class AnalyticsService:
@@ -111,18 +113,24 @@ class AnalyticsService:
             desc(Transaction.created_at)
         ).limit(5).all()
 
-        recent_items = [
-            {
+        recent_items = []
+        for t in recent_txns:
+            acc_key, acc_label, norm_mode = resolve_payment_account(
+                t.payment_mode, t.bank_name, t.masked_account
+            )
+            recent_items.append({
                 "txn_id": t.txn_id,
                 "date": t.transaction_date or (str(t.sms_timestamp)[:10] if t.sms_timestamp else None),
                 "merchant": t.merchant or "Unknown",
                 "amount": float(t.final_amount or t.sms_amount or 0.0),
                 "category": t.category or "Misc",
-                "payment_mode": t.payment_mode or "UPI",
+                "payment_mode": norm_mode,
+                "bank_name": t.bank_name,
+                "masked_account": t.masked_account,
+                "account_key": acc_key,
+                "account_label": acc_label,
                 "has_receipt": bool(t.bill_file_id or t.bill_link)
-            }
-            for t in recent_txns
-        ]
+            })
 
         # 8. Available Months for selector
         months = self.db.query(Transaction.month_key).filter(
@@ -148,6 +156,25 @@ class AnalyticsService:
         except Exception:
             product_summary_preview = None
 
+        # 11. Card vs UPI & Savings Overview for this month
+        try:
+            pay_analytics = PaymentAnalyticsService(self.db).get_analytics(month=month_key)
+            p_sum = pay_analytics["summary"]
+            payment_overview = {
+                "card_spent": p_sum["card_spent"],
+                "upi_spent": p_sum["upi_spent"],
+                "other_spent": p_sum["other_spent"],
+                "card_share_pct": p_sum["card_share_pct"],
+                "upi_share_pct": p_sum["upi_share_pct"],
+                "total_saved": p_sum["total_saved"],
+                "savings_rate_pct": p_sum["savings_rate_pct"],
+                "gst_total": p_sum["gst_total"],
+                "fees_total": p_sum["fees_total"],
+                "top_accounts": pay_analytics["account_breakdown"][:4],
+            }
+        except Exception:
+            payment_overview = None
+
         return {
             "month_key": month_key,
             "total_spent": float(this_month_spent),
@@ -167,4 +194,5 @@ class AnalyticsService:
             "available_months": available_months,
             "data_health": backup_health,
             "product_overview": product_summary_preview,
+            "payment_overview": payment_overview,
         }

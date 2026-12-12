@@ -127,6 +127,14 @@ class TestBankSMSParser(unittest.TestCase):
         self.assertTrue(res_unk["ok"])
         self.assertEqual(res_unk["data"]["merchant"], "Unknown")
 
+    def test_05_long_mask_and_debit_credited_to_transfer(self):
+        res = parse_bank_sms(
+            "Your a/c no. XXXXXXXX6705 is debited for Rs.684.00 on 05-12-2026 and credited to a/c no. XXXXXXXX5583 (UPI Ref no 133773423341)"
+        )
+        self.assertTrue(res["is_spend"])
+        self.assertEqual(res["masked_account"], "XX6705")
+        self.assertEqual(res["payment_mode"], "UPI")
+
 
 if __name__ == "__main__":
     unittest.main()

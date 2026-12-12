@@ -64,9 +64,63 @@ _BANK_PATTERNS = [
 
 _MASKED_REF_RE = re.compile(
     r"(?:(?:a/c|acct|account|card(?:\s*no\.?)?|credit\s*card|debit\s*card)\s*(?:no\.?\s*)?(?:ending\s*(?:with|in)?\s*)?)?"
-    r"([Xx*]{2,6}\s*\d{3,4}|(?<=ending\s)\d{4}|(?<=ending\swith\s)\d{4})",
+    r"([Xx*]{2,12}\s*\d{3,4}|(?<=ending\s)\d{4}|(?<=ending\swith\s)\d{4})",
     re.IGNORECASE,
 )
+
+
+def normalize_masked_account(raw_ref: Optional[str]) -> Optional[str]:
+    """Normalize account/card masks like 'XXXXXXXX6705' or '4725' -> 'XX6705' / 'XX4725' (keeping 3-digit masks like 'XX749')."""
+    if not raw_ref:
+        return None
+    cleaned = re.sub(r"\s+", "", str(raw_ref)).upper()
+    if not cleaned:
+        return None
+    m_digits = re.search(r"(\d{3,4})$", cleaned)
+    if m_digits:
+        return f"XX{m_digits.group(1)}"
+    return cleaned
+
+
+def normalize_payment_mode(mode: Optional[str]) -> str:
+    low = (mode or "UPI").strip().lower()
+    if low in ("card", "credit card", "debit card", "credit", "debit"):
+        return "Card"
+    if low in ("upi",):
+        return "UPI"
+    if low in ("netbanking", "net banking", "imps", "neft", "rtgs", "bank transfer"):
+        return "NetBanking"
+    if low in ("cash",):
+        return "Cash"
+    if low in ("wallet",):
+        return "Wallet"
+    return (mode or "UPI").strip() or "UPI"
+
+
+def resolve_payment_account(
+    payment_mode: Optional[str],
+    bank_name: Optional[str],
+    masked_account: Optional[str],
+) -> Tuple[str, str, str]:
+    """
+    Returns (account_key, account_label, normalized_payment_mode) for consistent grouping & filtering.
+    Example labels: 'HDFC Bank ••4725', 'Axis Bank ••7785', 'ICICI Bank ••749', 'UPI ••6705', 'UPI (Unlinked)'.
+    """
+    mode = normalize_payment_mode(payment_mode)
+    bank = (bank_name or "").strip()
+    mask = normalize_masked_account(masked_account)
+    key = f"{mode}|{bank}|{mask or 'Unlinked'}"
+    digits = mask[2:] if (mask and mask.startswith("XX")) else mask
+
+    if bank and digits:
+        label = f"{bank} ••{digits}"
+    elif bank:
+        label = f"{bank} ({mode})"
+    elif digits:
+        label = f"{mode} ••{digits}"
+    else:
+        label = f"{mode} (Unlinked / Manual)"
+    return key, label, mode
 
 _AMOUNT_ACTION_RE = re.compile(
     r"(?:spent|debited(?:\s+(?:by|for|with))?|paid|txn\s+(?:of|for)|purchase\s+of|charged|withdrawn|sent|transferred|credited(?:\s+(?:by|with))?)"
@@ -129,18 +183,15 @@ def _detect_bank(text: str) -> Optional[str]:
 def _detect_masked_account(text: str) -> Optional[str]:
     # Try explicit card/account ref patterns first
     m_explicit = re.search(
-        r"(?:a/c|acct|account|card(?:\s*no\.?)?)\s*(?:no\.?\s*)?(?:ending\s*(?:with|in)?\s*)?([Xx*]{2,6}\s*\d{3,4}|\d{4})",
+        r"(?:a/c|acct|account|card(?:\s*no\.?)?)\s*(?:no\.?\s*)?(?:ending\s*(?:with|in)?\s*)?([Xx*]{2,12}\s*\d{3,4}|\d{4})",
         text,
         re.IGNORECASE,
     )
     if m_explicit:
-        ref = re.sub(r"\s+", "", m_explicit.group(1)).upper()
-        if ref.isdigit():
-            return f"XX{ref}"
-        return ref
+        return normalize_masked_account(m_explicit.group(1))
     m_any = _MASKED_REF_RE.search(text)
     if m_any:
-        return re.sub(r"\s+", "", m_any.group(1)).upper()
+        return normalize_masked_account(m_any.group(1))
     return None
 
 
@@ -293,7 +344,10 @@ def parse_bank_sms(
     if m_tm:
         txn_time = _parse_time_normalized(m_tm.group(1))
 
-    is_credit_or_non_spend = bool(_CREDIT_OR_NON_SPEND_RE.search(text))
+    is_debit_then_credited = bool(
+        re.search(r"\b(?:debited|spent|paid)\b.*?\band\s+credited\s+to\b", text, re.IGNORECASE)
+    )
+    is_credit_or_non_spend = bool(_CREDIT_OR_NON_SPEND_RE.search(text)) and not is_debit_then_credited
     txn_type, payment_mode = _detect_txn_type(text, is_credit_or_non_spend)
     is_spend = (not is_credit_or_non_spend) and (not has_non_txn) and (txn_type not in ("REFUND", "CC_BILL", "CREDIT"))
 

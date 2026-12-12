@@ -12,6 +12,7 @@ import { ReportsScreen } from './components/screens/ReportsScreen';
 import { BudgetsScreen } from './components/screens/BudgetsScreen';
 import { CategoriesScreen } from './components/screens/CategoriesScreen';
 import { ProductsScreen } from './components/screens/ProductsScreen';
+import { CardsUpiScreen } from './components/screens/CardsUpiScreen';
 import { BackupScreen } from './components/screens/BackupScreen';
 import { DatabaseScreen } from './components/screens/DatabaseScreen';
 import { SettingsScreen } from './components/screens/SettingsScreen';
@@ -130,6 +131,7 @@ const AppContent: React.FC = () => {
               onGoToBackup={() => setCurrentTab('backup')}
               onGoToBudgets={() => setCurrentTab('budgets')}
               onGoToProducts={() => setCurrentTab('products')}
+              onGoToCards={() => setCurrentTab('cards')}
               onInspectReceipt={handleInspectReceipt}
               onOpenAddModal={() => setIsAddModalOpen(true)}
             />
@@ -166,6 +168,16 @@ const AppContent: React.FC = () => {
               filterCategories={allCategories}
               onInspectReceipt={handleInspectReceipt}
               onOpenReceiptModal={() => setIsReceiptModalOpen(true)}
+            />
+          )}
+
+          {currentTab === 'cards' && (
+            <CardsUpiScreen
+              currency={currency}
+              currentMonth={selectedMonth}
+              categories={allCategories}
+              refreshTrigger={refreshTick}
+              onInspectReceipt={handleInspectReceipt}
             />
           )}
 

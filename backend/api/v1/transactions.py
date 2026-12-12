@@ -26,6 +26,8 @@ def list_transactions(
     search: Optional[str] = Query(None),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
+    payment_mode: Optional[str] = Query(None),
+    account: Optional[str] = Query(None),
     db: Session = Depends(get_db)
 ):
     service = TransactionService(db)
@@ -38,7 +40,9 @@ def list_transactions(
         month_key=month,
         search=search,
         start_date=start_date,
-        end_date=end_date
+        end_date=end_date,
+        payment_mode=payment_mode,
+        account_key=account,
     )
 
 
@@ -51,6 +55,8 @@ def export_transactions_csv(
     search: Optional[str] = Query(None),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
+    payment_mode: Optional[str] = Query(None),
+    account: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ):
     service = TransactionService(db)
@@ -62,6 +68,8 @@ def export_transactions_csv(
         search=search,
         start_date=start_date,
         end_date=end_date,
+        payment_mode=payment_mode,
+        account_key=account,
     )
     safe_month = "".join(c for c in (month or "all") if c.isalnum() or c in ("-", "_")) or "all"
     filename = f"Expense_Report_{safe_month}.csv"

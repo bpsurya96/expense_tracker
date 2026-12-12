@@ -269,6 +269,18 @@ class SyncWorker:
 
                 t0 = time.time()
 
+                # Always extract bank / card / account metadata from raw_sms regardless of receipt/rule branch
+                sms_meta: Dict[str, Any] = {}
+                if raw_sms and str(raw_sms).strip():
+                    parsed_sms_meta = parse_bank_sms(raw_sms, fallback_amount=sms_amount or None)
+                    sms_meta = {
+                        "bank_name": parsed_sms_meta.get("bank_name"),
+                        "masked_account": parsed_sms_meta.get("masked_account"),
+                        "sms_txn_type": parsed_sms_meta.get("transaction_type"),
+                        "sms_txn_time": parsed_sms_meta.get("transaction_time"),
+                        "payment_mode": parsed_sms_meta.get("payment_mode"),
+                    }
+
                 if matched_rule and not bill_file_id and not user_note:
                     merchant = matched_rule["kw"].title()
                     bill_total = None
@@ -414,7 +426,7 @@ class SyncWorker:
                             tax_total = data.get("tax_total")
                             discount_total = data.get("discount_total")
                             round_off = data.get("round_off")
-                        sms_meta = data.get("sms_metadata") or {}
+                        sms_meta = data.get("sms_metadata") or sms_meta
                         raw_response = str(ai_res)
                     else:
                         merchant = "Unreadable Receipt" if bill_file_id else "Unknown Payee"
@@ -427,7 +439,7 @@ class SyncWorker:
                         tax_total = None
                         discount_total = None
                         round_off = None
-                        sms_meta = {}
+                        sms_meta = sms_meta
                         raw_response = ai_res.get("error") or "AI Extraction failed"
 
                     ext_repo.log_extraction(

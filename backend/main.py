@@ -32,6 +32,7 @@ from backend.api.v1.ai import router as ai_router
 from backend.api.v1.database import router as database_router
 from backend.api.v1.products import router as products_router
 from backend.api.v1.receipts import router as receipts_router
+from backend.api.v1.payment_analytics import router as payment_analytics_router
 
 # Safely initialize tables and run non-destructive migrations
 initialize_database()
@@ -95,6 +96,7 @@ app.include_router(ai_router, prefix="/api/v1")
 app.include_router(database_router, prefix="/api/v1")
 app.include_router(products_router, prefix="/api/v1")
 app.include_router(receipts_router, prefix="/api/v1")
+app.include_router(payment_analytics_router, prefix="/api/v1")
 
 
 @app.get("/api/health", tags=["Health"])
