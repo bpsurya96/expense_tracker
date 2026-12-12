@@ -8,7 +8,8 @@ from sqlalchemy.orm import Session
 
 from backend.core.database import get_db
 from backend.services.approval_service import ApprovalService
-from backend.api.schemas.schemas import ApprovalRequest, RejectRequest
+from backend.services.product_service import ProductService
+from backend.api.schemas.schemas import ApprovalRequest, RejectRequest, BillAdjustmentsRequest
 
 router = APIRouter(prefix="/inbox", tags=["Inbox & Approvals"])
 
@@ -52,6 +53,24 @@ def approve_all_bill_items(
     if not result:
         raise HTTPException(status_code=404, detail="Transaction not found")
     return result
+
+
+@router.put("/{txn_id}/adjustments")
+def update_bill_adjustments(
+    txn_id: str,
+    payload: BillAdjustmentsRequest,
+    db: Session = Depends(get_db),
+):
+    svc = ProductService(db)
+    res = svc.set_bill_adjustments(
+        txn_id=txn_id,
+        gst=payload.gst,
+        fees=payload.fees,
+        discount=payload.discount,
+    )
+    if not res:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+    return res
 
 
 @router.post("/{txn_id}/items/parse-note")

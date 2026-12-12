@@ -9,6 +9,7 @@ import {
   TransactionListResponse,
   TransactionDetail,
   InboxItem,
+  LineItem,
   BudgetOverview,
   CategoriesResponse,
   CategoryItem,
@@ -156,6 +157,31 @@ export const api = {
       `${API_BASE}/inbox/${encodeURIComponent(txnId)}/items/parse-note`,
       { method: 'POST' }
     ),
+
+  updateBillAdjustments: (
+    txnId: string,
+    data: { gst: number; fees: number; discount: number }
+  ) =>
+    fetchJson<{
+      ok: boolean;
+      txn_id: string;
+      bill_amount?: number | null;
+      parse_check?: string;
+      adjustments: { gst: number; fees: number; discount: number };
+      adjustment_items: LineItem[];
+      reconciliation: {
+        products_total: number;
+        fees_total: number;
+        discount_total: number;
+        items_total: number;
+        printed_bill_total: number | null;
+        mismatch_amount: number;
+        mismatch_flag: boolean;
+      };
+    }>(`${API_BASE}/inbox/${encodeURIComponent(txnId)}/adjustments`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
 
   rejectTransaction: (txnId: string, reason?: string) =>
     fetchJson<{ ok: boolean; transaction: any }>(`${API_BASE}/inbox/${encodeURIComponent(txnId)}/reject`, {

@@ -1102,6 +1102,119 @@ class ProductService:
         self.db.commit()
         return {"ok": True, "deleted_item_id": item_id, "txn_id": txn_id, "reconciliation": reconcile}
 
+    def set_bill_adjustments(
+        self,
+        txn_id: str,
+        gst: float = 0.0,
+        fees: float = 0.0,
+        discount: float = 0.0,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Replace non-product adjustment lines (TAX/FEE/DISCOUNT) with up to 3 clean generic
+        buckets (`GST / Taxes`, `Fees & Charges`, `Discounts / Offers`) and recalculate totals.
+        """
+        txn = self.db.query(Transaction).filter(Transaction.txn_id == txn_id).first()
+        if not txn:
+            return None
+
+        self.db.query(BillItem).filter(
+            BillItem.txn_id == txn_id,
+            BillItem.item_type.in_(["TAX", "FEE", "DISCOUNT", "ADJUSTMENT"]),
+        ).delete(synchronize_session=False)
+        self.db.flush()
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cat_name = txn.category or "Misc"
+        crec = resolve_category_record(cat_name, db_or_conn=self.db)
+        cat_id = crec["category_id"] if crec else (txn.category_id or "cat_misc")
+
+        specs = [
+            ("GST / Taxes", "TAX", round(max(0.0, float(gst or 0.0)), 2)),
+            ("Fees & Charges", "FEE", round(max(0.0, float(fees or 0.0)), 2)),
+            ("Discounts / Offers", "DISCOUNT", round(max(0.0, float(discount or 0.0)), 2)),
+        ]
+        created_rows: List[Dict[str, Any]] = []
+        for label, itype, amt in specs:
+            if amt <= 0.0:
+                continue
+            item_id = f"{txn_id}_adj_{itype.lower()}_{uuid.uuid4().hex[:4]}"
+            b_item = BillItem(
+                item_id=item_id,
+                txn_id=txn_id,
+                item_name=label,
+                original_description=label,
+                normalized_name=label,
+                product_id=None,
+                brand=None,
+                variant=None,
+                category=cat_name,
+                category_id=cat_id,
+                quantity=1.0,
+                unit="pcs",
+                normalized_quantity=1.0,
+                normalized_unit="pcs",
+                unit_price=amt,
+                original_amount=amt,
+                item_discount=0.0,
+                item_tax=None,
+                line_price=amt,
+                item_type=itype,
+                ai_confidence=1.0,
+                extraction_source="user_adjusted",
+                uncertain_flag=0,
+                verified_by_user=1,
+                receipt_id=txn.receipt_id,
+                bill_link=txn.bill_link or "",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+            self.db.add(b_item)
+            created_rows.append({
+                "item_id": item_id,
+                "name": label,
+                "original_description": label,
+                "normalized_name": label,
+                "category": cat_name,
+                "quantity": 1.0,
+                "unit": "pcs",
+                "unit_price": amt,
+                "line_price": amt,
+                "price": amt,
+                "item_type": itype,
+                "extraction_source": "user_adjusted",
+                "verified_by_user": True,
+                "uncertain_flag": False,
+            })
+
+        self.db.flush()
+        reconcile = self.recalculate_transaction_receipt(txn_id)
+        # If the user's adjustments (e.g., off-bill card offer / checkout discount / reward redemption)
+        # reconcile the net receipt total to the actual bank SMS debit within ₹1, clear the mismatch.
+        sms_amt = float(txn.sms_amount or 0.0)
+        if sms_amt > 0 and reconcile.get("mismatch_flag"):
+            net_items_total = float(reconcile.get("items_total") or 0.0)
+            if abs(net_items_total - sms_amt) <= 1.0:
+                txn.bill_amount = round(net_items_total, 2)
+                if txn.parse_check == "MISMATCH":
+                    txn.parse_check = "OK"
+                self.db.flush()
+                reconcile = self.recalculate_transaction_receipt(txn_id, printed_bill_total=sms_amt)
+
+        self.db.commit()
+        return {
+            "ok": True,
+            "txn_id": txn_id,
+            "bill_amount": txn.bill_amount,
+            "parse_check": txn.parse_check,
+            "adjustments": {
+                "gst": round(max(0.0, float(gst or 0.0)), 2),
+                "fees": round(max(0.0, float(fees or 0.0)), 2),
+                "discount": round(max(0.0, float(discount or 0.0)), 2),
+            },
+            "adjustment_items": created_rows,
+            "reconciliation": reconcile,
+        }
+
     def get_product_history(
         self,
         product_id: str,

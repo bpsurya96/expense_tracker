@@ -603,6 +603,87 @@ class TestReceiptPipelineAndSettingsAPI(unittest.TestCase):
                 self.assertEqual(out["pages"][0]["rotation_ccw"], 90)
                 self.assertIn("Dry Fruit House", out["full_text"])
 
+    def test_09_ocr_fee_tax_qty_recovery_and_generic_adjustments(self):
+        from backend.ai.agents.receipt_agent import _merge_ocr_and_vision
+        from backend.services.receipt_intelligence import (
+            reconcile_receipt_financials,
+            build_generic_bill_adjustments,
+        )
+
+        # 1. Swiggy/Zaitoon: recover Restaurant Packaging (25) + Platform fee (17.98)
+        swiggy_ocr = (
+            "Zaitoon\n"
+            "Tandoori Chicken 330.00\n"
+            "Restaurant Packaging ₹25.00\n"
+            "Platform fee with GST ₹17.98\n"
+            "Discount Applied (SWIGGYIT) -₹120.00\n"
+            "Extra discount for you -₹25.00\n"
+            "Taxes ₹15.05\n"
+            "Grand Total ₹243.00\n"
+        )
+        swiggy_vision = ReceiptSchema(
+            merchant="Zaitoon",
+            bill_total=243.0,
+            tax_total=15.05,
+            tax_inclusive=False,
+            items=[ParsedItem(name="Tandoori Chicken", category="Food", qty=1, unit="pcs", price=330.0)],
+            discounts=[
+                ParsedDiscount(type="coupon", label="SWIGGYIT", amount=120.0, allocated_to_items=False),
+                ParsedDiscount(type="promo", label="Extra discount", amount=25.0, allocated_to_items=False),
+            ],
+        )
+        _merge_ocr_and_vision(swiggy_vision, swiggy_ocr)
+        self.assertAlmostEqual(swiggy_vision.packaging_charge or 0.0, 25.0, places=2)
+        self.assertAlmostEqual(swiggy_vision.platform_fee or 0.0, 17.98, places=2)
+
+        swiggy_dict = swiggy_vision.model_dump()
+        swiggy_rec = reconcile_receipt_financials(swiggy_dict)
+        self.assertTrue(swiggy_rec["reconciliation_ok"])
+        adj_rows = build_generic_bill_adjustments(swiggy_dict, swiggy_rec)
+        self.assertEqual(len(adj_rows), 3)
+        by_type = {r["item_type"]: r["price"] for r in adj_rows}
+        self.assertAlmostEqual(by_type["TAX"], 15.05, places=2)
+        self.assertAlmostEqual(by_type["FEE"], 42.98, places=2)
+        self.assertAlmostEqual(by_type["DISCOUNT"], 145.0, places=2)
+
+        # 2. Zepto/Grocery: recover Handling Fee (13) and ignore Delivery Fee 35 FREE
+        zepto_ocr = (
+            "Item Total 230\n"
+            "Handling Fee 13\n"
+            "Delivery Fee 35 FREE\n"
+            "To Pay 243\n"
+        )
+        zepto_vision = ReceiptSchema(
+            merchant="Grocery",
+            bill_total=243.0,
+            items=[ParsedItem(name="Curd", category="Groceries", qty=1, unit="pcs", price=230.0)],
+        )
+        _merge_ocr_and_vision(zepto_vision, zepto_ocr)
+        self.assertAlmostEqual(zepto_vision.handling_charge or 0.0, 13.0, places=2)
+        self.assertEqual(zepto_vision.delivery_charge or 0.0, 0.0)
+
+        # 3. Ganga Sweets: recover CGST + SGST (1.31 + 1.31 = 2.62) and fix hallucinated qty=52.38 kg
+        ganga_ocr = (
+            "GANGA SWEETS\n"
+            "Idly (2Nos) 1 52.38 52.38\n"
+            "CGST 2.5% 1.31\n"
+            "SGST 2.5% 1.31\n"
+            "Net Total 55.00\n"
+        )
+        ganga_vision = ReceiptSchema(
+            merchant="Ganga Sweets",
+            bill_total=55.0,
+            tax_total=1.31,
+            tax_inclusive=False,
+            items=[ParsedItem(name="Idly (2Nos)", category="Food", qty=52.38, unit="kg", price=52.38)],
+        )
+        _merge_ocr_and_vision(ganga_vision, ganga_ocr)
+        self.assertAlmostEqual(ganga_vision.cgst or 0.0, 1.31, places=2)
+        self.assertAlmostEqual(ganga_vision.sgst or 0.0, 1.31, places=2)
+        self.assertAlmostEqual(ganga_vision.tax_total or 0.0, 2.62, places=2)
+        self.assertEqual(ganga_vision.items[0].qty, 1.0)
+        self.assertEqual(ganga_vision.items[0].unit, "pcs")
+
 
 if __name__ == "__main__":
     unittest.main()

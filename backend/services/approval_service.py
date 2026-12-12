@@ -45,6 +45,8 @@ class ApprovalService:
                 "status": t.status,
                 "parse_check": t.parse_check or "OK",
                 "receipt_items_total": t.receipt_items_total,
+                "receipt_fees_total": t.receipt_fees_total,
+                "receipt_discount_total": t.receipt_discount_total,
                 "receipt_mismatch_amount": t.receipt_mismatch_amount,
                 "receipt_mismatch_flag": bool(t.receipt_mismatch_flag),
                 "line_items_count": len(line_items),

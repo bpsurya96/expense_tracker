@@ -401,3 +401,69 @@ def reconcile_receipt_financials(receipt: Dict[str, Any]) -> Dict[str, Any]:
         "review_required": len(flags) > 0,
         "flags": flags,
     }
+
+
+def build_generic_bill_adjustments(
+    receipt: Dict[str, Any],
+    reconcile: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Build up to 3 generic non-product adjustment items (`GST / Taxes`, `Fees & Charges`,
+    `Discounts / Offers`) from extracted receipt fields so Inbox Approval stays simple
+    while item totals reconcile cleanly against the net bill amount.
+    """
+    rec = reconcile if reconcile is not None else reconcile_receipt_financials(receipt)
+    items = receipt.get("items") or []
+    has_tax_line = any((i.get("item_type") or "PRODUCT").upper() == "TAX" for i in items)
+    has_fee_line = any((i.get("item_type") or "PRODUCT").upper() in ("FEE", "ADJUSTMENT") for i in items)
+    has_disc_line = any((i.get("item_type") or "PRODUCT").upper() == "DISCOUNT" for i in items)
+
+    cat = str(receipt.get("category") or "Misc").strip() or "Misc"
+    adjustments: List[Dict[str, Any]] = []
+
+    taxes_val = round(float(rec.get("taxes_total") or 0.0), 2)
+    if not rec.get("tax_inclusive") and taxes_val > 0.01 and not has_tax_line:
+        adjustments.append({
+            "name": "GST / Taxes",
+            "original_description": "GST / Taxes",
+            "normalized_name": "GST / Taxes",
+            "category": cat,
+            "qty": 1.0,
+            "unit": "pcs",
+            "unit_price": taxes_val,
+            "price": taxes_val,
+            "item_type": "TAX",
+            "extraction_source": "ocr+ai",
+        })
+
+    fees_val = round(float(rec.get("charges_total") or 0.0), 2)
+    if fees_val > 0.01 and not has_fee_line:
+        adjustments.append({
+            "name": "Fees & Charges",
+            "original_description": "Fees & Charges",
+            "normalized_name": "Fees & Charges",
+            "category": cat,
+            "qty": 1.0,
+            "unit": "pcs",
+            "unit_price": fees_val,
+            "price": fees_val,
+            "item_type": "FEE",
+            "extraction_source": "ocr+ai",
+        })
+
+    disc_val = round(float(rec.get("receipt_discounts_total") or 0.0), 2)
+    if disc_val > 0.01 and not has_disc_line:
+        adjustments.append({
+            "name": "Discounts / Offers",
+            "original_description": "Discounts / Offers",
+            "normalized_name": "Discounts / Offers",
+            "category": cat,
+            "qty": 1.0,
+            "unit": "pcs",
+            "unit_price": disc_val,
+            "price": disc_val,
+            "item_type": "DISCOUNT",
+            "extraction_source": "ocr+ai",
+        })
+
+    return adjustments

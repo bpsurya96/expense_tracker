@@ -89,6 +89,12 @@ class RejectRequest(BaseModel):
     reason: Optional[str] = "Not a spend / Ignored in UI"
 
 
+class BillAdjustmentsRequest(BaseModel):
+    gst: float = Field(default=0.0, ge=0.0)
+    fees: float = Field(default=0.0, ge=0.0)
+    discount: float = Field(default=0.0, ge=0.0)
+
+
 class CategoryCreateRequest(BaseModel):
     category_name: str = Field(min_length=1, max_length=60)
 

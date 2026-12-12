@@ -204,6 +204,14 @@ _ROUND_OFF_RE = re.compile(
     r"(?:round\s*off|rounding)(?:\s*:\s*|\s+)([+-]?\s*\d+(?:\.\d{1,2})?)",
     re.IGNORECASE,
 )
+_OCR_FEE_LINE_PATTERNS = (
+    ("packaging_charge", re.compile(r"(?:restaurant\s*)?packag(?:ing|e)(?:\s*(?:fee|charge|charges))?\b", re.IGNORECASE)),
+    ("platform_fee", re.compile(r"platform\s*(?:fee|charge)(?:\s*with\s*gst)?\b", re.IGNORECASE)),
+    ("handling_charge", re.compile(r"handling\s*(?:fee|charge|charges)\b", re.IGNORECASE)),
+    ("delivery_charge", re.compile(r"delivery\s*(?:fee|charge|charges)\b", re.IGNORECASE)),
+)
+_OCR_CGST_LINE_RE = re.compile(r"\bcgst\b(?:\s*\d+(?:\.\d+)?\s*%?)?[^0-9\n]*?(\d+\.\d{2})\b", re.IGNORECASE)
+_OCR_SGST_LINE_RE = re.compile(r"\bsgst\b(?:\s*\d+(?:\.\d+)?\s*%?)?[^0-9\n]*?(\d+\.\d{2})\b", re.IGNORECASE)
 
 
 def _desc_token_similarity(a: str, b: str) -> float:
@@ -260,7 +268,13 @@ def _extract_ocr_item_row(
                         return desc_part, a_val, u_a, b_val, amt_val
                     if b_sub_match or (u_b and not u_a):
                         return desc_part, b_val, u_b, a_val, amt_val
-                    if rate_before_qty or (abs(b_val - round(b_val)) > 1e-4 and abs(a_val - round(a_val)) <= 1e-4):
+                    if rate_before_qty or (
+                        abs(b_val - round(b_val)) > 1e-4
+                        and abs(a_val - round(a_val)) <= 1e-4
+                        and b_val < a_val
+                        and b_val < 10.0
+                        and a_val >= 20.0
+                    ):
                         return desc_part, b_val, u_b, a_val, amt_val
                     return desc_part, a_val, u_a, b_val, amt_val
 
@@ -353,12 +367,42 @@ def _merge_ocr_and_vision(structured: ReceiptSchema, ocr_text: str) -> None:
         except ValueError:
             pass
 
-    # 3. GST breakup summary fallback (e.g. Indian retail `T: taxable cgst sgst total`)
+    # 3. GST breakup summary fallback (e.g. Indian retail `T: taxable cgst sgst total` or separate CGST/SGST lines)
     if structured.cgst is None and structured.sgst is None and not (structured.tax_total and structured.tax_total > 0):
         mgst = _GST_SUMMARY_ROW_RE.search(ocr_text)
         if mgst:
             structured.cgst = float(mgst.group(1))
             structured.sgst = float(mgst.group(2))
+
+    if structured.cgst is None and structured.sgst is None:
+        m_cgst = _OCR_CGST_LINE_RE.search(ocr_text)
+        m_sgst = _OCR_SGST_LINE_RE.search(ocr_text)
+        if m_cgst and m_sgst:
+            c_val = float(m_cgst.group(1))
+            s_val = float(m_sgst.group(1))
+            if (structured.bill_total is None or (c_val + s_val) < float(structured.bill_total) * 0.4):
+                structured.cgst = c_val
+                structured.sgst = s_val
+                # If Vision only captured one half (e.g. 1.31 instead of 2.62), fix tax_total
+                if structured.tax_total is not None and abs(float(structured.tax_total) - c_val) <= 0.05 and c_val > 0 and s_val > 0:
+                    structured.tax_total = round(c_val + s_val, 2)
+
+    # 3b. Recover packaging, platform, handling, and non-FREE delivery fees from OCR lines if Vision missed them
+    for raw_line in ocr_text.splitlines():
+        clean_ln = re.sub(r"\s+", " ", raw_line).strip()
+        if not clean_ln or re.search(r"\bfree\b", clean_ln, re.IGNORECASE):
+            continue
+        for attr_name, fee_pat in _OCR_FEE_LINE_PATTERNS:
+            m_fee = fee_pat.search(clean_ln)
+            if not m_fee:
+                continue
+            tail_txt = clean_ln[m_fee.end():]
+            nums = re.findall(r"(?:₹|rs\.?|inr)?\s*(\d+(?:\.\d{1,2})?)", tail_txt, re.IGNORECASE)
+            if nums:
+                val = float(nums[-1])
+                cur = getattr(structured, attr_name, None)
+                if val > 0 and (cur is None or float(cur) == 0.0) and (structured.bill_total is None or val <= float(structured.bill_total)):
+                    setattr(structured, attr_name, val)
 
     # 4. Line-item qty / unit / unit_price / self-consistent qty*rate verification
     rate_before_qty = bool(re.search(r"\b(?:price|rate)\b.*\bqty\b", ocr_text, re.IGNORECASE))
@@ -395,8 +439,16 @@ def _merge_ocr_and_vision(structured: ReceiptSchema, ocr_text: str) -> None:
 
         if vision_matches_qr:
             # Vision price is confirmed by OCR's qty * rate (even if OCR misread `a_ocr` like 82 vs 62)
-            if abs(itm.qty - 1.0) <= 1e-4 and abs(q_ocr - 1.0) > 1e-4:
+            qty_disagrees = abs(float(itm.qty) - q_ocr) > 1e-4 and (
+                abs(float(itm.qty) - 1.0) <= 1e-4
+                or abs(float(itm.qty) - float(itm.price)) <= 0.15
+                or (itm.unit_price is not None and abs((float(itm.qty) * float(itm.unit_price)) - float(itm.price)) > 0.5)
+            )
+            if qty_disagrees:
                 itm.qty = q_ocr
+                itm.unit_price = r_ocr
+                if (itm.unit or "pcs").strip().lower() == "kg" and abs(q_ocr - round(q_ocr)) <= 1e-4 and not u_ocr:
+                    itm.unit = "pcs"
             if itm.unit_price is None:
                 itm.unit_price = r_ocr
         elif vision_swapped_rate or (
@@ -502,7 +554,8 @@ class ReceiptProcessingAgent(BaseAgent):
                 "\n- Put the per-kg or per-unit rate (e.g. 1070.00/kg) in `unit_price`, and put the actual line Amount (e.g. 112.35) in `price`."
                 "\n- Always extract exact `qty` and `unit` as printed (e.g. qty=0.105, unit='kg'; or qty=500, unit='g')."
                 "\n- Put `Rounding` / `Round Off` (e.g. -0.05) in `round_off`, NOT in `discounts` or `discount_total`."
-                "\n- Put actual GST/tax value (`Tax Val` or CGST+SGST, e.g. 7.43) in `cgst`/`sgst`/`tax_total`, NOT `Taxable Amt`."
+                "\n- Put actual GST/tax value (`Tax Val` or total CGST+SGST, e.g. 7.43) in `cgst`/`sgst`/`tax_total`, NOT `Taxable Amt`."
+                "\n- Extract all non-FREE fees (`handling_charge`, `packaging_charge`, `platform_fee`, `delivery_charge`) and coupon/offer discounts into `discounts` (skip items marked FREE)."
                 f"\nAssign ONE unified category to the overall bill AND to EVERY extracted item strictly from this active list: {cats_str}."
                 "\nUse 'Groceries' for food staples, dry fruits, seeds, nuts, dairy, produce, and household provisions; 'Food' for restaurant/cafe/ready meals; never invent new categories, and use 'Misc' only if genuinely ambiguous."
                 f"{note_line}"

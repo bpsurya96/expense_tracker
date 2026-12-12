@@ -61,6 +61,62 @@ interface NewItemDraft {
   price: string;
 }
 
+interface AdjustmentDraft {
+  gst: string;
+  fees: string;
+  discount: string;
+  dirty: boolean;
+}
+
+const ADJUSTMENT_TYPES = new Set(['TAX', 'FEE', 'DISCOUNT', 'ADJUSTMENT']);
+
+function isAdjustmentItem(li: LineItem): boolean {
+  return ADJUSTMENT_TYPES.has((li.item_type || '').toUpperCase());
+}
+
+function formatInputNum(val: number): string {
+  const rounded = Math.round(Math.max(0, val) * 100) / 100;
+  return rounded > 0 ? String(rounded) : '';
+}
+
+function makeAdjustmentDraft(itm: InboxItem): AdjustmentDraft {
+  const lines = itm.line_items || [];
+  let gst = 0;
+  let fees = 0;
+  let discount = 0;
+  let hasTaxOrFeeLine = false;
+  let hasDiscountLine = false;
+
+  for (const li of lines) {
+    const itype = (li.item_type || '').toUpperCase();
+    const amt = Math.abs(Number(li.line_price ?? li.price ?? 0));
+    if (itype === 'TAX') {
+      gst += amt;
+      hasTaxOrFeeLine = true;
+    } else if (itype === 'FEE' || itype === 'ADJUSTMENT') {
+      fees += amt;
+      hasTaxOrFeeLine = true;
+    } else if (itype === 'DISCOUNT') {
+      discount += amt;
+      hasDiscountLine = true;
+    }
+  }
+
+  if (!hasTaxOrFeeLine && Number(itm.receipt_fees_total || 0) > 0) {
+    fees = Number(itm.receipt_fees_total || 0);
+  }
+  if (!hasDiscountLine && Number(itm.receipt_discount_total || 0) > 0) {
+    discount = Number(itm.receipt_discount_total || 0);
+  }
+
+  return {
+    gst: formatInputNum(gst),
+    fees: formatInputNum(fees),
+    discount: formatInputNum(discount),
+    dirty: false,
+  };
+}
+
 function makeItemDraft(itm: LineItem): ItemDraftEdit {
   return {
     normalized_name: itm.normalized_name || itm.item_name || itm.name || '',
@@ -141,6 +197,8 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
   const [items, setItems] = useState<InboxItem[]>([]);
   const [drafts, setDrafts] = useState<Record<string, DraftEdit>>({});
   const [itemDrafts, setItemDrafts] = useState<Record<string, ItemDraftEdit>>({});
+  const [adjDrafts, setAdjDrafts] = useState<Record<string, AdjustmentDraft>>({});
+  const [adjSavingTxnId, setAdjSavingTxnId] = useState<string | null>(null);
   const [collapsedItems, setCollapsedItems] = useState<Record<string, boolean>>({});
   const [addingItemTxnId, setAddingItemTxnId] = useState<string | null>(null);
   const [newItemDraft, setNewItemDraft] = useState<NewItemDraft>({
@@ -161,21 +219,24 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
     setItems(inboxItems);
     const nextDrafts: Record<string, DraftEdit> = {};
     const nextItemDrafts: Record<string, ItemDraftEdit> = {};
+    const nextAdjDrafts: Record<string, AdjustmentDraft> = {};
     inboxItems.forEach((itm) => {
-      const hasLineItems = (itm.line_items?.length || 0) > 0;
+      const hasProductItems = (itm.line_items || []).some((li) => !isAdjustmentItem(li));
       nextDrafts[itm.txn_id] = {
         merchant: itm.merchant || 'Unknown Merchant',
-        category: hasLineItems ? IGNORE_BILL_CATEGORY : (itm.category || 'Misc'),
+        category: hasProductItems ? IGNORE_BILL_CATEGORY : (itm.category || 'Misc'),
         amount: String(itm.sms_amount || itm.bill_amount || 0),
       };
+      nextAdjDrafts[itm.txn_id] = makeAdjustmentDraft(itm);
       (itm.line_items || []).forEach((li) => {
-        if (li.item_id) {
+        if (li.item_id && !isAdjustmentItem(li)) {
           nextItemDrafts[li.item_id] = makeItemDraft(li);
         }
       });
     });
     setDrafts(nextDrafts);
     setItemDrafts(nextItemDrafts);
+    setAdjDrafts(nextAdjDrafts);
   }, []);
 
   const loadInbox = useCallback(async () => {
@@ -213,6 +274,82 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
         dirty: true,
       },
     }));
+  };
+
+  const updateAdjDraft = (item: InboxItem, patch: Partial<AdjustmentDraft>) => {
+    setAdjDrafts((prev) => ({
+      ...prev,
+      [item.txn_id]: {
+        ...(prev[item.txn_id] || makeAdjustmentDraft(item)),
+        ...patch,
+        dirty: true,
+      },
+    }));
+  };
+
+  const saveAdjustmentsForBill = async (
+    item: InboxItem,
+    override?: { gst: number; fees: number; discount: number },
+    silent: boolean = false
+  ) => {
+    const cur = adjDrafts[item.txn_id] || makeAdjustmentDraft(item);
+    const gst = Math.max(0, override ? override.gst : parseFloat(cur.gst) || 0);
+    const fees = Math.max(0, override ? override.fees : parseFloat(cur.fees) || 0);
+    const discount = Math.max(0, override ? override.discount : parseFloat(cur.discount) || 0);
+
+    try {
+      setAdjSavingTxnId(item.txn_id);
+      const res = await api.updateBillAdjustments(item.txn_id, {
+        gst: Math.round(gst * 100) / 100,
+        fees: Math.round(fees * 100) / 100,
+        discount: Math.round(discount * 100) / 100,
+      });
+
+      setItems((prev) =>
+        prev.map((bill) => {
+          if (bill.txn_id !== item.txn_id) return bill;
+          const productOnly = (bill.line_items || []).filter((li) => !isAdjustmentItem(li));
+          const nextLines = [...productOnly, ...(res.adjustment_items || [])];
+          return {
+            ...bill,
+            bill_amount: res.bill_amount !== undefined ? res.bill_amount : bill.bill_amount,
+            parse_check: res.parse_check || bill.parse_check,
+            line_items: nextLines,
+            line_items_count: nextLines.length,
+            receipt_items_total: res.reconciliation?.items_total ?? bill.receipt_items_total,
+            receipt_fees_total: res.reconciliation?.fees_total ?? bill.receipt_fees_total,
+            receipt_discount_total: res.reconciliation?.discount_total ?? bill.receipt_discount_total,
+            receipt_mismatch_amount: res.reconciliation?.mismatch_amount ?? bill.receipt_mismatch_amount,
+            receipt_mismatch_flag: res.reconciliation?.mismatch_flag ?? bill.receipt_mismatch_flag,
+          };
+        })
+      );
+
+      setAdjDrafts((prev) => ({
+        ...prev,
+        [item.txn_id]: {
+          gst: formatInputNum(res.adjustments.gst),
+          fees: formatInputNum(res.adjustments.fees),
+          discount: formatInputNum(res.adjustments.discount),
+          dirty: false,
+        },
+      }));
+
+      if (!silent) {
+        showToast(
+          res.reconciliation?.mismatch_flag
+            ? 'Saved bill adjustments.'
+            : 'Saved bill adjustments — bill total is now balanced.',
+          'success'
+        );
+      }
+      onRefreshNeeded();
+    } catch (err) {
+      showToast(friendlyErrorMessage(err, 'Could not save bill adjustments.'), 'danger');
+      throw err;
+    } finally {
+      setAdjSavingTxnId(null);
+    }
   };
 
   const persistSingleItem = async (txnId: string, li: LineItem, verifyNow: boolean) => {
@@ -257,7 +394,10 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
         return {
           ...bill,
           line_items: nextLines,
-          receipt_items_total: saved.reconciliation?.items_sum ?? bill.receipt_items_total,
+          receipt_items_total: saved.reconciliation?.items_total ?? bill.receipt_items_total,
+          receipt_fees_total: saved.reconciliation?.fees_total ?? bill.receipt_fees_total,
+          receipt_discount_total: saved.reconciliation?.discount_total ?? bill.receipt_discount_total,
+          receipt_mismatch_amount: saved.reconciliation?.mismatch_amount ?? bill.receipt_mismatch_amount,
           receipt_mismatch_flag: saved.reconciliation?.mismatch_flag ?? bill.receipt_mismatch_flag,
         };
       })
@@ -294,7 +434,8 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
   const handleApproveAllItems = async (bill: InboxItem) => {
     try {
       setProcessingId(bill.txn_id);
-      for (const li of bill.line_items || []) {
+      const productLines = (bill.line_items || []).filter((li) => !isAdjustmentItem(li));
+      for (const li of productLines) {
         if (li.item_id && itemDrafts[li.item_id]?.dirty) {
           await persistSingleItem(bill.txn_id, li, true);
         }
@@ -314,7 +455,7 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
               }
         )
       );
-      showToast(`Approved all ${bill.line_items.length} item(s) for ${bill.merchant}.`, 'success');
+      showToast(`Approved all ${productLines.length} item(s) for ${bill.merchant}.`, 'success');
       onRefreshNeeded();
     } catch (err) {
       showToast(friendlyErrorMessage(err, 'Could not approve all items.'), 'danger');
@@ -402,9 +543,12 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
 
   const flushDirtyItemsForBill = async (item: InboxItem) => {
     for (const li of item.line_items || []) {
-      if (li.item_id && itemDrafts[li.item_id]?.dirty) {
+      if (!isAdjustmentItem(li) && li.item_id && itemDrafts[li.item_id]?.dirty) {
         await persistSingleItem(item.txn_id, li, true);
       }
+    }
+    if (adjDrafts[item.txn_id]?.dirty) {
+      await saveAdjustmentsForBill(item, undefined, true);
     }
   };
 
@@ -521,20 +665,38 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
         <div className="space-y-4">
           {items.map((item) => {
             const meta = getReviewStatusMeta(item);
-            const hasLineItems = (item.line_items?.length || 0) > 0;
+            const productItems = (item.line_items || []).filter((li) => !isAdjustmentItem(li));
+            const hasLineItems = productItems.length > 0;
             const draft = drafts[item.txn_id] || {
               merchant: item.merchant,
               category: hasLineItems ? IGNORE_BILL_CATEGORY : item.category,
               amount: String(item.sms_amount || 0),
             };
+            const adj = adjDrafts[item.txn_id] || makeAdjustmentDraft(item);
+            const gstVal = Math.max(0, parseFloat(adj.gst) || 0);
+            const feesVal = Math.max(0, parseFloat(adj.fees) || 0);
+            const discountVal = Math.max(0, parseFloat(adj.discount) || 0);
+            const liveProductsSum = productItems.reduce((sum, li) => {
+              const raw = li.item_id && itemDrafts[li.item_id]
+                ? itemDrafts[li.item_id].line_price
+                : String(li.line_price ?? li.price ?? 0);
+              return sum + (parseFloat(raw) || 0);
+            }, 0);
+            const liveNetTotal = Math.round((liveProductsSum + gstVal + feesVal - discountVal) * 100) / 100;
+            const targetAmount = parseFloat(draft.amount) || item.sms_amount || item.bill_amount || 0;
+            const liveDiff = Math.round((liveNetTotal - targetAmount) * 100) / 100;
+            const isBalanced = productItems.length > 0 && targetAmount > 0 && Math.abs(liveDiff) <= 1.0;
+
             const hasMismatch =
               item.bill_amount !== null &&
               item.sms_amount > 0 &&
               Math.abs(item.bill_amount - item.sms_amount) > 1.0;
 
-            const approvedItemCount = (item.line_items || []).filter((li) => li.verified_by_user).length;
-            const totalItemCount = item.line_items?.length || 0;
+            const approvedItemCount = productItems.filter((li) => li.verified_by_user).length;
+            const totalItemCount = productItems.length;
             const isExpanded = !collapsedItems[item.txn_id];
+            const showAdjustmentsSection =
+              totalItemCount > 0 || item.has_receipt || gstVal > 0 || feesVal > 0 || discountVal > 0;
 
             return (
               <Card key={item.txn_id} className="space-y-4">
@@ -801,7 +963,7 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
 
                   {isExpanded && totalItemCount > 0 && (
                     <div className="space-y-2">
-                      {item.line_items.map((li, idx) => {
+                      {productItems.map((li, idx) => {
                         const keyId = li.item_id || `${item.txn_id}_li_${idx}`;
                         const iDraft = (li.item_id && itemDrafts[li.item_id]) || makeItemDraft(li);
                         const isVerified = Boolean(li.verified_by_user) && !iDraft.dirty;
@@ -961,6 +1123,156 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
                       No line items added yet. {item.user_note ? 'Click "Parse Items from Note" or "Add Item".' : 'Click "Add Item" to add individual items.'}
                     </p>
                   )}
+
+                  {/* Generic 3-Bucket Bill Adjustments (GST / Fees / Discounts) */}
+                  {isExpanded && showAdjustmentsSection && (
+                    <div className="pt-2.5 mt-2 border-t border-border/80 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-[11px] font-bold text-ink">
+                            Bill Adjustments
+                          </span>
+                          <span className="text-[11px] text-slate">
+                            Taxes, fees & checkout/card discounts
+                          </span>
+                          {isBalanced && <Badge tone="success">Balanced</Badge>}
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          {productItems.length > 0 && targetAmount > 0 && Math.abs(liveDiff) > 1.0 && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              loading={adjSavingTxnId === item.txn_id}
+                              onClick={() => {
+                                if (liveDiff > 0) {
+                                  void saveAdjustmentsForBill(item, {
+                                    gst: gstVal,
+                                    fees: feesVal,
+                                    discount: Math.round((discountVal + liveDiff) * 100) / 100,
+                                  });
+                                } else {
+                                  void saveAdjustmentsForBill(item, {
+                                    gst: gstVal,
+                                    fees: Math.round((feesVal + Math.abs(liveDiff)) * 100) / 100,
+                                    discount: discountVal,
+                                  });
+                                }
+                              }}
+                            >
+                              {liveDiff > 0
+                                ? `Auto-fill +${formatCurrency(liveDiff, currency)} Discount`
+                                : `Auto-fill +${formatCurrency(Math.abs(liveDiff), currency)} Fee`}
+                            </Button>
+                          )}
+                          {adj.dirty && (
+                            <Button
+                              type="button"
+                              variant="primary"
+                              size="sm"
+                              loading={adjSavingTxnId === item.txn_id}
+                              icon={<Check className="w-3.5 h-3.5" />}
+                              onClick={() => void saveAdjustmentsForBill(item)}
+                            >
+                              Save Adjustments
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                        <div>
+                          <label className="block text-[10px] font-semibold text-slate mb-0.5">
+                            GST / Taxes (+)
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            placeholder="0.00"
+                            value={adj.gst}
+                            onChange={(e) => updateAdjDraft(item, { gst: e.target.value })}
+                            className="w-full px-2.5 py-1.5 rounded-lg border border-border bg-surface text-ink tabular-nums"
+                          />
+                          <p className="text-[10px] text-slate/80 mt-0.5">CGST, SGST, IGST</p>
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] font-semibold text-slate mb-0.5">
+                            Fees & Charges (+)
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            placeholder="0.00"
+                            value={adj.fees}
+                            onChange={(e) => updateAdjDraft(item, { fees: e.target.value })}
+                            className="w-full px-2.5 py-1.5 rounded-lg border border-border bg-surface text-ink tabular-nums"
+                          />
+                          <p className="text-[10px] text-slate/80 mt-0.5">Handling, platform, packaging, delivery</p>
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] font-semibold text-slate mb-0.5">
+                            Discounts / Offers (−)
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            placeholder="0.00"
+                            value={adj.discount}
+                            onChange={(e) => updateAdjDraft(item, { discount: e.target.value })}
+                            className="w-full px-2.5 py-1.5 rounded-lg border border-border bg-surface text-success font-semibold tabular-nums"
+                          />
+                          <p className="text-[10px] text-slate/80 mt-0.5">Coupons, card offers, rewards</p>
+                        </div>
+                      </div>
+
+                      {productItems.length > 0 && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-surface border border-border-subtle text-[11px] tabular-nums">
+                          <div className="flex flex-wrap items-center gap-1.5 text-slate">
+                            <span>
+                              Items <strong className="text-ink">{formatCurrency(liveProductsSum, currency)}</strong>
+                            </span>
+                            {gstVal > 0 && (
+                              <span>
+                                + GST <strong className="text-ink">{formatCurrency(gstVal, currency)}</strong>
+                              </span>
+                            )}
+                            {feesVal > 0 && (
+                              <span>
+                                + Fees <strong className="text-ink">{formatCurrency(feesVal, currency)}</strong>
+                              </span>
+                            )}
+                            {discountVal > 0 && (
+                              <span>
+                                − Discount <strong className="text-success">{formatCurrency(discountVal, currency)}</strong>
+                              </span>
+                            )}
+                            <span>
+                              = Net <strong className="text-ink">{formatCurrency(liveNetTotal, currency)}</strong>
+                            </span>
+                          </div>
+                          {targetAmount > 0 && (
+                            <span
+                              className={
+                                Math.abs(liveDiff) <= 1.0
+                                  ? 'font-semibold text-success'
+                                  : 'font-semibold text-warning'
+                              }
+                            >
+                              {Math.abs(liveDiff) <= 1.0
+                                ? `Matches ${formatCurrency(targetAmount, currency)}`
+                                : `Diff vs ${formatCurrency(targetAmount, currency)}: ${liveDiff > 0 ? '+' : '−'}${formatCurrency(Math.abs(liveDiff), currency)}`}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Supporting Chips + Overall Bill Actions */}
@@ -973,8 +1285,8 @@ export const InboxScreen: React.FC<InboxScreenProps> = ({
                         icon={<ShoppingBag className="w-3.5 h-3.5" />}
                         onClick={() => onInspectReceipt(item.txn_id)}
                       >
-                        {item.line_items_count > 0
-                          ? `View Receipt (${item.line_items_count} items)`
+                        {totalItemCount > 0
+                          ? `View Receipt (${totalItemCount} ${totalItemCount === 1 ? 'item' : 'items'})`
                           : 'View Receipt'}
                       </Button>
                     )}

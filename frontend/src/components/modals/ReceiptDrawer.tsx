@@ -635,6 +635,11 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
                       );
                     }
 
+                    const isDiscount = (item.item_type || '').toUpperCase() === 'DISCOUNT';
+                    const isAdjustment = ['TAX', 'FEE', 'DISCOUNT', 'ADJUSTMENT'].includes(
+                      (item.item_type || '').toUpperCase()
+                    );
+
                     return (
                       <div
                         key={item.item_id || idx}
@@ -643,6 +648,17 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
                         <div className="min-w-0 space-y-1">
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <p className="font-semibold text-ink">{displayName}</p>
+                            {isAdjustment && (
+                              <Badge tone={isDiscount ? 'success' : 'neutral'}>
+                                {item.item_type === 'TAX'
+                                  ? 'GST / Tax'
+                                  : item.item_type === 'FEE'
+                                  ? 'Fee'
+                                  : item.item_type === 'DISCOUNT'
+                                  ? 'Discount'
+                                  : item.item_type}
+                              </Badge>
+                            )}
                             {item.variant && (
                               <Badge tone="neutral">{item.variant}</Badge>
                             )}
@@ -661,19 +677,26 @@ export const ReceiptDrawer: React.FC<ReceiptDrawerProps> = ({
                             <p className="text-[11px] text-muted truncate">Printed on receipt: {origDesc}</p>
                           )}
                           <p className="text-[11px] text-slate">
-                            {item.quantity} {item.unit} • {item.category || 'Misc'}
+                            {isAdjustment
+                              ? 'Bill adjustment'
+                              : `${item.quantity} ${item.unit} • ${item.category || 'Misc'}`}
                             {item.item_discount && item.item_discount > 0
                               ? ` • Saved ${formatCurrency(item.item_discount, currency)}`
                               : ''}
-                            {item.unit_price != null && item.quantity && item.quantity > 1
+                            {!isAdjustment && item.unit_price != null && item.quantity && item.quantity > 1
                               ? ` • ${formatCurrency(item.unit_price, currency)}/${item.unit}`
                               : ''}
                           </p>
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
-                          <span className="font-bold text-ink tabular-nums mr-1">
-                            {formatCurrency(Number(item.line_price ?? item.price ?? 0), currency)}
+                          <span
+                            className={`font-bold tabular-nums mr-1 ${
+                              isDiscount ? 'text-success' : 'text-ink'
+                            }`}
+                          >
+                            {isDiscount ? '−' : ''}
+                            {formatCurrency(Math.abs(Number(item.line_price ?? item.price ?? 0)), currency)}
                           </span>
                           {item.item_id && (
                             <>

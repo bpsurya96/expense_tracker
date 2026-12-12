@@ -283,6 +283,83 @@ class TestItemLevelAndBillApproval(unittest.TestCase):
         if res.status_code == 200:
             self.assertIn("no-store", res.headers.get("cache-control", ""))
 
+    def test_bill_adjustments_endpoint_resolves_mismatch_and_excludes_from_product_analytics(self):
+        from backend.services.product_analytics_service import ProductAnalyticsService
+
+        db = self.Session()
+        try:
+            txn = Transaction(
+                txn_id="tx_adj_1",
+                sms_timestamp="2026-12-08T19:00:00Z",
+                transaction_date="2026-12-08",
+                sms_amount=511.0,
+                bill_amount=684.0,
+                final_amount=511.0,
+                merchant="Ganga Sweets",
+                category="Food",
+                payment_mode="Card",
+                is_spend=1,
+                status="PENDING_APPROVAL",
+                parse_check="MISMATCH",
+            )
+            db.add(txn)
+            db.commit()
+
+            ps = ProductService(db)
+            ps.save_transaction_items(
+                txn_id="tx_adj_1",
+                raw_items=[
+                    {"name": "Masala Dosa", "category": "Food", "qty": 2, "unit": "pcs", "price": 300.0},
+                    {"name": "Ghee Pongal", "category": "Food", "qty": 2, "unit": "pcs", "price": 384.0},
+                ],
+                printed_bill_total=684.0,
+                replace_existing=True,
+            )
+        finally:
+            db.close()
+
+        # Apply off-bill EazyDiner / card discount of ₹173 -> reconciles 684 - 173 = 511 (SMS debit)
+        adj_res = self.client.put(
+            "/api/v1/inbox/tx_adj_1/adjustments",
+            json={"gst": 0.0, "fees": 0.0, "discount": 173.0},
+        )
+        self.assertEqual(adj_res.status_code, 200)
+        payload = adj_res.json()
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["bill_amount"], 511.0)
+        self.assertEqual(payload["parse_check"], "OK")
+        self.assertFalse(payload["reconciliation"]["mismatch_flag"])
+        self.assertEqual(payload["reconciliation"]["items_total"], 511.0)
+        self.assertEqual(len(payload["adjustment_items"]), 1)
+        self.assertEqual(payload["adjustment_items"][0]["item_type"], "DISCOUNT")
+
+        # Update adjustments again (verifies clean replacement without duplicates)
+        adj_res2 = self.client.put(
+            "/api/v1/inbox/tx_adj_1/adjustments",
+            json={"gst": 10.0, "fees": 15.0, "discount": 198.0},
+        )
+        self.assertEqual(adj_res2.status_code, 200)
+        self.assertEqual(len(adj_res2.json()["adjustment_items"]), 3)
+        self.assertFalse(adj_res2.json()["reconciliation"]["mismatch_flag"])
+
+        # Approve bill and verify ProductAnalyticsService excludes TAX/FEE/DISCOUNT rows
+        approve_res = self.client.post(
+            "/api/v1/inbox/tx_adj_1/approve",
+            json={"merchant": "Ganga Sweets", "category": "Food", "final_amount": 511.0},
+        )
+        self.assertEqual(approve_res.status_code, 200)
+
+        db = self.Session()
+        try:
+            analytics = ProductAnalyticsService(db).get_analytics()
+            top_names = [p.get("product_name") or p.get("canonical_name") for p in analytics["products"]]
+            self.assertIn("Masala Dosa", top_names)
+            self.assertNotIn("GST / Taxes", top_names)
+            self.assertNotIn("Fees & Charges", top_names)
+            self.assertNotIn("Discounts / Offers", top_names)
+        finally:
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

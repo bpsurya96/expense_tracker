@@ -48,7 +48,10 @@ from backend.ai.supervisor import agent_supervisor
 from backend.core.categories import resolve_ai_category
 from backend.ocr.ocr_service import shared_ocr_service
 from backend.ocr.pdf_processor import rotate_image_in_place
-from backend.services.receipt_intelligence import reconcile_receipt_financials
+from backend.services.receipt_intelligence import (
+    build_generic_bill_adjustments,
+    reconcile_receipt_financials,
+)
 from backend.services.sms_parser import parse_bank_sms
 
 SCOPES = [
@@ -372,9 +375,39 @@ class SyncWorker:
                             )
                         if bill_file_id:
                             rec_fin = reconcile_receipt_financials(data)
-                            fees_total = rec_fin["charges_total"]
-                            tax_total = 0.0 if rec_fin["tax_inclusive"] else rec_fin["taxes_total"]
-                            discount_total = rec_fin["receipt_discounts_total"]
+                            if (
+                                bill_total is not None
+                                and sms_amount > 0
+                                and abs(float(bill_total) - float(sms_amount)) > 1.0
+                                and rec_fin["receipt_discounts_total"] > 0
+                                and abs((float(bill_total) - rec_fin["receipt_discounts_total"]) - float(sms_amount)) <= 1.0
+                            ):
+                                # Printed bill showed pre-discount gross amount; net paid matches SMS debit
+                                bill_total = round(float(bill_total) - rec_fin["receipt_discounts_total"], 2)
+                            if not line_items and bill_total is not None and rec_fin["receipt_discounts_total"] > 0:
+                                gross_amt = round(float(bill_total) + rec_fin["receipt_discounts_total"], 2)
+                                line_items = [{
+                                    "name": f"{merchant} Booking / Order",
+                                    "original_description": f"{merchant} Booking / Order",
+                                    "normalized_name": f"{merchant} Booking / Order",
+                                    "category": category,
+                                    "qty": 1.0,
+                                    "unit": "pcs",
+                                    "unit_price": gross_amt,
+                                    "price": gross_amt,
+                                    "item_type": "PRODUCT",
+                                    "extraction_source": "ocr+ai",
+                                }]
+                            adj_items = build_generic_bill_adjustments(
+                                {**data, "category": category, "items": line_items},
+                                reconcile=rec_fin,
+                            )
+                            if adj_items:
+                                line_items = list(line_items) + adj_items
+                            # Adjustments are now persisted as explicit TAX/FEE/DISCOUNT BillItems
+                            fees_total = None
+                            tax_total = None
+                            discount_total = None
                             round_off = rec_fin["round_off"]
                         else:
                             fees_total = data.get("fees_total")

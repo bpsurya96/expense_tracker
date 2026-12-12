@@ -88,6 +88,8 @@ export interface InboxItem {
   status: string;
   parse_check: string;
   receipt_items_total?: number | null;
+  receipt_fees_total?: number | null;
+  receipt_discount_total?: number | null;
   receipt_mismatch_amount?: number | null;
   receipt_mismatch_flag?: boolean;
   line_items_count: number;
